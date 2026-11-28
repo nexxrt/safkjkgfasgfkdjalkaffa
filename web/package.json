@@ -14,7 +14,7 @@
     "test:e2e:file": "vite build e2e/server-file-transfer --outDir ../../.e2e-file --emptyOutDir && node e2e/server-file-transfer/run-firefox.mjs"
   },
   "dependencies": {
-    "@noble/ciphers": "^1.2.1",
+    "@noble/ciphers": "^2.4.0",
     "@noble/curves": "^1.8.1",
     "@noble/hashes": "^1.7.1",
     "hash-wasm": "4.13.0",
