@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.1](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.1.0...v1.1.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **deploy:** enable safe immutable production rollouts ([#24](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/24)) ([312eae9](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/312eae9cec5b78d8f1ced09b845f37bf70e3f625))
+* **release:** accept GitHub Actions app identity ([#26](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/26)) ([049a8a5](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/049a8a5bab3923232231ad7d6643f82588f02d92))
+
 ## 2026-11-29 — Automated SemVer release management
 
 - Added Release Please with a `1.1.0` bootstrap baseline, Conventional Commit PR-title enforcement (including `[no-release]` maintenance titles), automatic version/CHANGELOG Release PRs and synchronized version manifest.
