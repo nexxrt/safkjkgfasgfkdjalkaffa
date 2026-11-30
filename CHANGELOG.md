@@ -11,6 +11,7 @@
 
 - Added the existing Firefox P2P, media, server-file-transfer and chat-virtualization scenarios to nightly Web regression. Ubuntu-hosted runners provide Firefox and geckodriver; the workflow verifies both and adds no duplicate browser installation.
 - Preserved existing Web tests, typecheck and dependency audit; expanded the Web job timeout to 45 minutes and bounded the browser E2E step to 20 minutes. Local Web validation passed: 107 Vitest tests, 14 Node security tests, typecheck, npm audit (0 vulnerabilities), and all four Firefox E2E scenarios.
+- Corrected the three pinned `softprops/action-gh-release` version comments to `v3.0.4`, matching their verified immutable commit SHA without changing the pins.
 
 ## [1.1.1](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.1.0...v1.1.1) (2026-11-29)
 

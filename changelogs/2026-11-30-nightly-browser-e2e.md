@@ -8,6 +8,7 @@ The existing Firefox browser E2E scenarios were not part of nightly CI, leaving 
 
 - Added the existing `test:e2e:p2p`, `test:e2e:media`, `test:e2e:file` and `test:e2e:chat-virtualization` npm scripts to the nightly Web job.
 - Verified Firefox and geckodriver before the browser tests. GitHub-hosted Ubuntu runner images include both; no browser installation step was added.
+- Corrected the three `softprops/action-gh-release` version comments in the existing release workflow to `v3.0.4`, the upstream version tag resolving to the already pinned commit; SHA pins were not changed. This removes stale audit metadata without changing the release action used.
 - Kept existing Web tests, typecheck and dependency audit; set a 20-minute browser step timeout and expanded the Web job timeout to 45 minutes.
 - Updated the nightly workflow summary in `docs/CI_CD.md`.
 
