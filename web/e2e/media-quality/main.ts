@@ -4,6 +4,7 @@ import {
   getVideoDimensions,
 } from "@/lib/media-quality";
 import { getMediaE2EEVideoCodecPreferences } from "@/lib/call-media-capabilities";
+import { replaceMediaTrackAcrossPeerConnections } from "@/lib/media-track-replacement";
 
 const ROOM_KEY = Uint8Array.from({ length: 32 }, (_, index) => index + 1);
 const WRONG_ROOM_KEY = Uint8Array.from({ length: 32 }, (_, index) => 255 - index);
@@ -297,6 +298,55 @@ function cleanupPeerRun(run: PeerRun): void {
   run.video.remove();
 }
 
+async function verifyMeshTrackReplacement(localStream: MediaStream) {
+  const replacementStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+  const previousAudioTrack = localStream.getAudioTracks()[0];
+  const previousVideoTrack = localStream.getVideoTracks()[0];
+  const replacementAudioTrack = replacementStream.getAudioTracks()[0];
+  const replacementVideoTrack = replacementStream.getVideoTracks()[0];
+  assert(previousAudioTrack && previousVideoTrack, "Initial fake media stream is incomplete");
+  assert(replacementAudioTrack && replacementVideoTrack, "Replacement fake media stream is incomplete");
+  assert(previousAudioTrack !== replacementAudioTrack, "Fake microphone capture did not create a new track");
+  assert(previousVideoTrack !== replacementVideoTrack, "Fake camera capture did not create a new track");
+
+  const peerConnections = [
+    new RTCPeerConnection({ iceServers: [] }),
+    new RTCPeerConnection({ iceServers: [] }),
+  ];
+
+  try {
+    for (const peerConnection of peerConnections) {
+      peerConnection.addTrack(previousAudioTrack, localStream);
+      peerConnection.addTrack(previousVideoTrack, localStream);
+    }
+
+    const audioSendersReplaced = await replaceMediaTrackAcrossPeerConnections(
+      peerConnections,
+      [previousAudioTrack],
+      replacementAudioTrack,
+    );
+    const videoSendersReplaced = await replaceMediaTrackAcrossPeerConnections(
+      peerConnections,
+      [previousVideoTrack],
+      replacementVideoTrack,
+    );
+
+    assert(audioSendersReplaced === 2, `Expected to replace two microphone senders, got ${audioSendersReplaced}`);
+    assert(videoSendersReplaced === 2, `Expected to replace two camera senders, got ${videoSendersReplaced}`);
+    for (const peerConnection of peerConnections) {
+      const senders = peerConnection.getSenders();
+      assert(senders.some((sender) => sender.track === replacementAudioTrack), "A mesh peer retained the old microphone track");
+      assert(senders.some((sender) => sender.track === replacementVideoTrack), "A mesh peer retained the old camera track");
+      assert(peerConnection.signalingState === "stable", "replaceTrack unexpectedly required SDP renegotiation");
+    }
+
+    return { peerConnections: peerConnections.length, audioSendersReplaced, videoSendersReplaced, renegotiationRequired: false };
+  } finally {
+    for (const peerConnection of peerConnections) peerConnection.close();
+    for (const track of replacementStream.getTracks()) track.stop();
+  }
+}
+
 async function runMediaQualityE2E() {
   const requestedDimensions = getVideoDimensions("720p");
   const captureConstraints = buildVideoCaptureConstraints("720p", 60);
@@ -305,6 +355,7 @@ async function runMediaQualityE2E() {
   const audioTrack = localStream.getAudioTracks()[0];
   assert(videoTrack, "Fake capture did not provide a video track");
   assert(audioTrack, "Fake capture did not provide an audio track");
+  const meshTrackReplacement = await verifyMeshTrackReplacement(localStream);
   const actualSettings = videoTrack.getSettings();
   const actualCapture = {
     width: Number(actualSettings.width ?? requestedDimensions.width),
@@ -335,6 +386,7 @@ async function runMediaQualityE2E() {
     assert(wrongKeyDecodedFrames === 0, `Wrong-key receiver decoded ${wrongKeyDecodedFrames} plaintext video frames`);
 
     return {
+      meshTrackReplacement,
       capture: {
         requested: { width: requestedDimensions.width, height: requestedDimensions.height, frameRate: 60 },
         actual: actualCapture,
