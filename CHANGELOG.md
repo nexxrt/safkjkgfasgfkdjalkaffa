@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.3.0...v1.4.0) (2026-11-30)
+
+
+### Features
+
+* **security:** manage active device sessions ([#38](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/38)) ([8f5b783](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/8f5b783b8dc91b5f24210d693beece6f044d0976))
+
 ## [1.3.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.2.0...v1.3.0) (2026-11-30)
 
 
