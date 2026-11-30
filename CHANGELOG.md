@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.1.1...v1.2.0) (2026-11-30)
+
+
+### Features
+
+* **ui:** show installed version in tamagotchi monitor ([#33](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/33)) ([6601685](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/6601685bc1447bb3a25a41a93e810ab361b6d14a))
+
 ## [1.1.1](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.1.0...v1.1.1) (2026-11-29)
 
 
