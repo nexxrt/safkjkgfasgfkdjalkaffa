@@ -1,62 +1,253 @@
-# HyperCord
+![HyperCord](hypercord_banner.png)
 
-Приватный мессенджер (текстовые каналы, голосовые и видеозвонки, демонстрация экрана, файлы, реакции, доска и общий медиаплеер) со сквозным шифрованием (E2EE) для доверенной группы от 2 до 10 пользователей.
+HyperCord is a private messenger for a crew of 2–10. It's self-hosted, invite-only, and end-to-end encrypted. Text, voice and video calls, screen sharing, file sharing, reactions, a shared whiteboard, and a media player — all in one place.
 
-## Структура проекта
+Your conversations stay with your crew. No public sign-up; access stays invite-only. Keep it locked.
 
-- `server/` — бэкенд на Go (`coder/websocket`, `modernc.org/sqlite`, без CGO): HTTP API, WebSocket hub, E2EE relay, FCM push-уведомления и RFC 6238 TOTP.
-- `web/` — Next.js Web-клиент и статический export (`web/out`), обслуживаемый сервером и используемый в WebView-оболочках.
-- `android/` — Android/Kotlin WebView-клиент (`HyperCordAndroid`) с поддержкой Firebase Cloud Messaging (FCM) и фоновых push-уведомлений.
-- `windows/` — Windows desktop-клиент (.NET 10 / WinForms + WebView2) с треем, нативными уведомлениями и автозапуском в фоне.
-- `deploy/` — production `docker-compose.yml`, `Caddyfile` и конфиг `coturn` для Ubuntu VPS.
-- `SPEC.md` — техническая спецификация и криптографические инварианты.
-- `docs/CI_CD.md` — CI/CD, security checks и процедура релизов.
-- `SECURITY.md` — порядок сообщения об уязвимостях.
+## Table of Contents
 
-## Ключевые возможности
+- [Project Layout](#project-layout)
+- [Features](#features)
+  - [Security and Authentication](#security-and-authentication)
+  - [Chat and Channels](#chat-and-channels)
+  - [Calls and Notifications](#calls-and-notifications)
+  - [MCP and Bots](#mcp-and-bots)
+- [Getting Started](#getting-started)
+- [Production Deployment](#production-deployment)
+- [Testing](#testing)
+- [Documentation](#documentation)
 
-- **E2EE и авторизация**: вход по логину и 6-значному TOTP-коду (Google Authenticator), инвайт-регистрация, сброс TOTP администратором с выдачей одноразового 6-значного кода и привязкой нового TOTP по QR-коду, авто-ротация ключа комнаты при подключении нового участника.
-- **Каналы и доступ**: текстовые каналы с настройкой имени и списка допущенных участников (`allowed_users`), индикатор прочитанного (`✓` / `✓✓`), тихие сообщения (`/silent`), встроенный плеер видео/аудио и просмотр изображений, контекстное меню по ПКМ (как в Discord/Telegram).
-- **Звонки и уведомления**: WebRTC аудио/видео и screen sharing, приоритет десктопных клиентов, буферизация входящего вызова для оффлайн-пользователей с доставкой при открытии приложения, FCM-пуши на Android и tray-уведомления на Windows, кастомные звуки уведомлений и звонков, статусы присутствия (`В сети`, `Отошёл`, `Не беспокоить`) и отображение типа устройства (ПК/мобильный).
-- **MCP-сервер и чат-боты**: встроенный Streamable HTTP MCP (`POST /mcp`) и локальный `stdio`-мост (`server/cmd/mcp`) с авторизацией по scoped API-ключам (`hcmcp_...`), управлением Kanban-доской, пользователями, каналами, E2EE-чатом (с опциональным локальным клиентским шифрованием в `cmd/mcp`), чат-ботами (отдельная квота `MAX_BOTS`), whiteboard, файлами и soundpad.
+---
 
-## Локальный запуск на Windows
+## Project Layout
 
-### 1. Сервер и Web-клиент
-Скопируйте `.env.example` в `.env` в корне репозитория и при необходимости измените `SETUP_TOKEN`:
+Here's the quick map of the repo. Each part has a clear job.
+
+| Path | What's in there |
+|:---|:---|
+| `server/` | Go backend handling the HTTP API, WebSocket hub, E2EE relay, FCM notifications, and RFC 6238 TOTP. Runs `coder/websocket` and `modernc.org/sqlite` without CGO. |
+| `web/` | Next.js web client with static export (`web/out`). The backend serves it directly, and WebView clients use the same build. |
+| `android/` | Kotlin Android client (`HyperCordAndroid`) with Firebase Cloud Messaging (FCM) and background push notifications. |
+| `windows/` | Windows desktop client built with .NET 10, WinForms, and WebView2. Comes with system tray integration, native notifications, and background startup. |
+| `deploy/` | Production Docker Compose setup, Caddyfile, and coturn configuration for Ubuntu VPS deployments. |
+| `SPEC.md` | Technical specs and cryptographic invariants. |
+| `docs/CI_CD.md` | CI/CD setup, security checks, and release procedures. |
+| `SECURITY.md` | How to report security vulnerabilities. |
+
+## Features
+
+### Security and Authentication
+
+Invite-only access, TOTP-backed login, and end-to-end encryption keep the circle tight.
+
+- End-to-end encrypted messaging.
+- Username login with six-digit TOTP verification (RFC 6238).
+- Invite-only registration. No public signup.
+- Admin-controlled TOTP reset with a one-time six-digit recovery code.
+- QR-code enrollment when setting up a new TOTP authenticator.
+- Active device sessions: review devices signed into your account and revoke a device, its sessions, push registration, and WebSocket access.
+- Automatic room-key rotation whenever somebody new joins.
+
+When someone new joins, the room key rotates automatically so everyone stays in sync.
+
+### Chat and Channels
+
+Set up channels around how your crew works.
+
+- Text channels with configurable names and participant access lists (`allowed_users`).
+- Read receipts (`✓` / `✓✓`) so you can see when somebody got your message.
+- Silent messages using `/silent` when you don't want to ping the crew.
+- Built-in audio and video player.
+- Image viewer for checking out shared pictures.
+- Context menus with Discord- and Telegram-style interactions.
+
+Share files, media, and reactions without jumping between apps.
+
+### Calls and Notifications
+
+Desktop and mobile users can both catch incoming calls.
+
+- WebRTC voice and video calls.
+- Screen sharing.
+- Desktop-client prioritization for incoming calls.
+- Incoming-call buffering for offline users. If someone is offline when a call comes in, the notification is delivered when they next open the app.
+- FCM push notifications on Android.
+- System tray notifications on Windows.
+- Custom notification sounds and ringtones.
+- Presence states: `Online`, `Away`, and `Do Not Disturb`.
+- Device type indicators (desktop/mobile).
+
+### MCP and Bots
+
+Got agents handling the busywork? Connect them through MCP and keep permissions scoped.
+
+- Streamable HTTP MCP endpoint (`POST /mcp`).
+- Local `stdio` bridge (`server/cmd/mcp`).
+- Scoped API-key authentication (`hcmcp_...`).
+- Kanban board management.
+- User and channel management.
+- E2EE chat access, with optional local client-side encryption in `cmd/mcp`.
+- Chatbot integration with a separate `MAX_BOTS` quota.
+- Whiteboard management.
+- File operations.
+- Soundpad functionality.
+
+Agents can use only the tools their scoped API keys permit.
+
+---
+
+## Getting Started
+
+Bruh, let's get HyperCord running locally.
+
+### Requirements
+
+Before you start, make sure you have:
+
+- Go
+- Node.js and npm
+- .NET 10 SDK
+- Android SDK (if you're building the Android app)
+
+### Backend and Web Client
+
+First, grab the environment config. Copy `.env.example` to `.env` in the repository root:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Set `SETUP_TOKEN` in `.env` if you need to change it.
+
+Build the web client:
+
 ```powershell
 cd web
 npm ci
 npm run build
+```
 
+Start the backend:
+
+```powershell
 cd ..\server
 go run ./cmd/server
 ```
-Сервер запустится на `http://localhost:8080`, раздаст статику из `web/out` и создаст SQLite-базу в `./data`.
 
-### 2. Windows Desktop (.NET / WebView2)
+The server will be up at `http://localhost:8080`. It'll serve the web client from `web/out` and create the SQLite database under `./data`.
+
+### Windows Desktop
+
+To build the Windows client, restore dependencies and publish it:
+
 ```powershell
 dotnet restore windows/HyperCord.csproj -r win-x64 --locked-mode
+
 dotnet publish windows/HyperCord.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true
 ```
 
-### 3. Android APK
+That'll produce a self-contained Windows build.
+
+### Android
+
+To build the Android debug APK, run:
+
 ```powershell
 cd android
 .\gradlew.bat :app:assembleDebug --no-daemon
 ```
 
-## Развёртывание на Ubuntu VPS
+---
 
-Production использует `deploy/docker-compose.yml` (сервер + Caddy + coturn). Подробная инструкция по конфигурации, volumes, резервным копиям и GHCR находится в [`deploy/README.md`](deploy/README.md).
+## Production Deployment
 
-Откройте порты: `80/tcp`, `443/tcp`, `3478/tcp+udp`, `5349/tcp`, `49160-49200/udp`.
+The production stack runs through `deploy/docker-compose.yml`.
+The host needs Docker Engine, the Docker Compose v2 plugin, and `flock` from `util-linux`.
 
-## Проверки и тесты
+The stack has three main services:
 
-- **Go**: `cd server && gofmt -l . && go vet ./... && go test -race ./...`
-- **Web**: `cd web && npm ci && npm run typecheck && npm test && npm run build`
-- **Android**: `cd android && ./gradlew --dependency-verification=strict :app:lintDebug :app:testDebugUnitTest :app:assembleDebug --no-daemon`
-- **Windows**: `dotnet test windows/HyperCord.Tests/HyperCord.Tests.csproj --configuration Release`
+| Component | What it does |
+|:---|:---|
+| HyperCord Server | Runs the backend and application API. |
+| Caddy | Handles the reverse proxy and HTTPS. |
+| coturn | Handles TURN/STUN traffic for WebRTC connections. |
 
-Подробная инструкция: [`docs/CI_CD.md`](docs/CI_CD.md). История изменений: [`CHANGELOG.md`](CHANGELOG.md).
+For the full rundown, check [`deploy/README.md`](deploy/README.md). It's got the environment variables, persistent volumes, backup setup, and GitHub Container Registry (GHCR) configuration.
+
+### Network Ports
+
+Allow these ports through your firewall:
+
+| Port | Protocol |
+|:---|:---|
+| `80` | TCP |
+| `443` | TCP |
+| `3478` | TCP / UDP |
+| `5349` | TCP |
+| `49160–49200` | UDP |
+
+These rules allow WebRTC traffic to reach the TURN service.
+
+---
+
+## Testing
+
+No cap: run the checks for each part of the stack before merging or releasing.
+
+### Go
+
+```bash
+set -euo pipefail
+cd server
+unformatted=$(gofmt -l .)
+if [ -n "$unformatted" ]; then
+  echo "$unformatted"
+  exit 1
+fi
+go vet ./...
+go test -race ./...
+```
+
+### Web
+
+```bash
+set -euo pipefail
+cd web
+npm ci
+npm run typecheck
+npm test
+npm run build
+```
+
+### Android
+
+```bash
+cd android
+./gradlew \
+  --dependency-verification=strict \
+  :app:lintDebug \
+  :app:testDebugUnitTest \
+  :app:assembleDebug \
+  --no-daemon
+```
+
+### Windows
+
+```powershell
+dotnet test windows/HyperCord.Tests/HyperCord.Tests.csproj `
+  --configuration Release
+```
+
+---
+
+## Documentation
+
+Need the full technical picture? Start here:
+
+| Document | What's covered |
+|:---|:---|
+| [`SPEC.md`](SPEC.md) | Technical specification and cryptographic invariants. |
+| [`SECURITY.md`](SECURITY.md) | Security vulnerability reporting. |
+| [`docs/CI_CD.md`](docs/CI_CD.md) | CI/CD, security checks, and release procedures. |
+| [`deploy/README.md`](deploy/README.md) | Production deployment instructions. |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release history and changes. |
