@@ -7,6 +7,11 @@
 
 * **ui:** show installed version in tamagotchi monitor ([#33](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/33)) ([6601685](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/6601685bc1447bb3a25a41a93e810ab361b6d14a))
 
+## 2026-11-30 — Nightly browser E2E
+
+- Added the existing Firefox P2P, media, server-file-transfer and chat-virtualization scenarios to nightly Web regression. Ubuntu-hosted runners provide Firefox and geckodriver; the workflow verifies both and adds no duplicate browser installation.
+- Preserved existing Web tests, typecheck and dependency audit; expanded the Web job timeout to 45 minutes and bounded the browser E2E step to 20 minutes. Local Web validation passed: 107 Vitest tests, 14 Node security tests, typecheck, npm audit (0 vulnerabilities), and all four Firefox E2E scenarios.
+
 ## [1.1.1](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.1.0...v1.1.1) (2026-11-29)
 
 

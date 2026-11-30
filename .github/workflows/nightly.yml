@@ -41,7 +41,7 @@ jobs:
   web-regression:
     name: Web / Nightly regression
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,6 +66,20 @@ jobs:
       - name: Run full dependency audit
         working-directory: web
         run: npm audit --audit-level=high
+
+      - name: Verify Firefox E2E prerequisites
+        run: |
+          firefox --version
+          geckodriver --version
+
+      - name: Run Firefox browser E2E scenarios
+        working-directory: web
+        timeout-minutes: 20
+        run: |
+          npm run test:e2e:p2p
+          npm run test:e2e:media
+          npm run test:e2e:file
+          npm run test:e2e:chat-virtualization
 
   android-regression:
     name: Android / Nightly regression

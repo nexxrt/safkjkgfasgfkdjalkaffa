@@ -6,7 +6,7 @@
 |---|---|---|
 | `ci.yml` | Pull request, pushes to `main`, merge queue, manual, reusable call | Canonical version consistency, Go, Web, Android, .NET Windows, server/Web E2E, Docker build/healthcheck/scan, QEMU multi-platform OCI build and aggregate quality gate |
 | `security.yml` | Pull request, pushes to `main`, merge queue, weekly schedule, manual, reusable call | Gitleaks, govulncheck, npm audit, Trivy, CodeQL, zizmor and actionlint |
-| `nightly.yml` | Daily schedule or manual | Five-minute TOTP fuzz run; Go, Web, Android, and Windows regression |
+| `nightly.yml` | Daily schedule or manual | Five-minute TOTP fuzz run; Go, Web unit/type checks and Firefox E2E (P2P, media, server file transfer, chat virtualization), Android, and Windows regression |
 | `release-management.yml` | Push to `main` or manual dispatch from `main` | Release Please Conventional Commit analysis, Release PR/version/CHANGELOG updates, exact-head CI/Security dispatch, immutable tag creation and release-workflow dispatch |
 | `release.yml` | `v*` tag or explicit `workflow_dispatch` from Release management | Signed Android APK, WebView2 Windows executable, checksums, SBOM, attestations, scanned GHCR image and optional production rollout; repeats the SSH smoke gate when auto-deploy is enabled |
 | `production-smoke.yml` | Manual `workflow_dispatch` against an existing `v*` tag | Validate the immutable release ref and test the restricted production SSH path without deploying or publishing artifacts |
