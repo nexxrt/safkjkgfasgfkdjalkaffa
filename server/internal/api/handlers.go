@@ -1633,10 +1633,14 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(ctxUserID).(string)
-	devs, err := s.store.ListUserDevices(userID)
+	currentDeviceID, _ := r.Context().Value(ctxDeviceID).(string)
+	devs, err := s.store.ListActiveUserDevices(userID, time.Now().Unix())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
+	}
+	for i := range devs {
+		devs[i].IsCurrent = devs[i].DeviceID == currentDeviceID
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"devices": devs})
 }

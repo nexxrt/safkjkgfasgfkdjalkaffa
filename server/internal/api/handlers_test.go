@@ -340,6 +340,97 @@ func TestRevokedDevicesAndDisabledUsersCannotReceivePush(t *testing.T) {
 	}
 }
 
+func TestActiveDeviceListAndCrossUserRevokeAuthorization(t *testing.T) {
+	srv, h := newTestServer(t, 3)
+	aliceToken := createTestSession(t, srv, "device-alice", "member")
+	bobToken := createTestSession(t, srv, "device-bob", "member")
+	aliceID, aliceDeviceID, err := srv.store.ValidateSession(auth.HashString(aliceToken), time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, bobDeviceID, err := srv.store.ValidateSession(auth.HashString(bobToken), time.Now().Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	secondSessionToken, secondSessionHash, err := auth.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.CreateSession(secondSessionHash, aliceID, aliceDeviceID, time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+
+	secondDeviceID := uuid.NewString()
+	now := time.Now().Unix()
+	if err := srv.store.UpsertDevice(store.Device{
+		DeviceID: secondDeviceID, UserID: aliceID, DeviceName: "Alice laptop",
+		CreatedAt: now, LastSeenAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, expiredHash, err := auth.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.CreateSession(expiredHash, aliceID, secondDeviceID, time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.store.DB.Exec(`UPDATE sessions SET expires_at = ? WHERE token_hash = ?`, time.Now().Add(-time.Hour).Unix(), expiredHash); err != nil {
+		t.Fatal(err)
+	}
+
+	list := doRaw(t, h, http.MethodGet, "/api/devices", aliceToken, nil)
+	if list.Code != http.StatusOK {
+		t.Fatalf("active device list failed: %d %s", list.Code, list.Body.String())
+	}
+	var result struct {
+		Devices []store.Device `json:"devices"`
+	}
+	if err := json.Unmarshal(list.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Devices) != 1 {
+		t.Fatalf("active device count = %d, want 1: %s", len(result.Devices), list.Body.String())
+	}
+	if result.Devices[0].DeviceID != aliceDeviceID || !result.Devices[0].IsCurrent || result.Devices[0].ActiveSessions != 2 {
+		t.Fatalf("unexpected active device payload: %+v", result.Devices[0])
+	}
+
+	foreign := doRaw(t, h, http.MethodDelete, "/api/devices/"+aliceDeviceID, bobToken, nil)
+	if foreign.Code != http.StatusNotFound {
+		t.Fatalf("cross-user revoke should be not found, got %d", foreign.Code)
+	}
+	if _, _, err := srv.store.ValidateSession(auth.HashString(aliceToken), time.Now().Unix()); err != nil {
+		t.Fatalf("foreign revoke changed Alice's session: %v", err)
+	}
+
+	revokeSecondSession := doRaw(t, h, http.MethodDelete, "/api/devices/"+aliceDeviceID, aliceToken, nil)
+	if revokeSecondSession.Code != http.StatusOK {
+		t.Fatalf("self device revoke failed: %d %s", revokeSecondSession.Code, revokeSecondSession.Body.String())
+	}
+	if _, _, err := srv.store.ValidateSession(auth.HashString(aliceToken), time.Now().Unix()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("original Alice session survived revoke: %v", err)
+	}
+	if _, _, err := srv.store.ValidateSession(auth.HashString(secondSessionToken), time.Now().Unix()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("second Alice session survived revoke: %v", err)
+	}
+
+	listBob := doRaw(t, h, http.MethodGet, "/api/devices", bobToken, nil)
+	if listBob.Code != http.StatusOK {
+		t.Fatalf("Bob device list failed: %d %s", listBob.Code, listBob.Body.String())
+	}
+	var bobResult struct {
+		Devices []store.Device `json:"devices"`
+	}
+	if err := json.Unmarshal(listBob.Body.Bytes(), &bobResult); err != nil {
+		t.Fatal(err)
+	}
+	if len(bobResult.Devices) != 1 || bobResult.Devices[0].DeviceID != bobDeviceID || !bobResult.Devices[0].IsCurrent {
+		t.Fatalf("Bob's device list leaked or missed devices: %+v", bobResult.Devices)
+	}
+}
+
 func TestMemberListNeverExposesPushTokensAndMetricsAreAdminOnly(t *testing.T) {
 	srv, h := newTestServer(t, 2)
 	aliceToken := createTestSession(t, srv, "push-alice", "admin")

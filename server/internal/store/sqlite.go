@@ -56,14 +56,16 @@ type User struct {
 }
 
 type Device struct {
-	DeviceID     string `json:"device_id"`
-	UserID       string `json:"user_id"`
-	DeviceName   string `json:"device_name"`
-	PushPlatform string `json:"push_platform"`
-	PushToken    string `json:"-"` // FCM credentials are server-side secrets; never serialize them.
-	CreatedAt    int64  `json:"created_at"`
-	LastSeenAt   int64  `json:"last_seen_at"`
-	Revoked      bool   `json:"revoked"`
+	DeviceID       string `json:"device_id"`
+	UserID         string `json:"user_id"`
+	DeviceName     string `json:"device_name"`
+	PushPlatform   string `json:"push_platform"`
+	PushToken      string `json:"-"` // FCM credentials are server-side secrets; never serialize them.
+	CreatedAt      int64  `json:"created_at"`
+	LastSeenAt     int64  `json:"last_seen_at"`
+	Revoked        bool   `json:"revoked"`
+	ActiveSessions int    `json:"active_sessions"`
+	IsCurrent      bool   `json:"is_current"`
 }
 
 type RoomKey struct {
@@ -799,6 +801,38 @@ func (s *Store) ListUserDevices(userID string) ([]Device, error) {
 		var d Device
 		var revoked int
 		if err := rows.Scan(&d.DeviceID, &d.UserID, &d.DeviceName, &d.PushPlatform, &d.PushToken, &d.CreatedAt, &d.LastSeenAt, &revoked); err != nil {
+			return nil, err
+		}
+		d.Revoked = revoked != 0
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListActiveUserDevices(userID string, now int64) ([]Device, error) {
+	rows, err := s.DB.Query(
+		`SELECT d.device_id, d.user_id, d.device_name, d.push_platform, d.push_token,
+		        d.created_at, d.last_seen_at, d.revoked, COUNT(s.token_hash)
+		 FROM devices d
+		 JOIN sessions s ON s.device_id = d.device_id AND s.user_id = d.user_id
+		 WHERE d.user_id = ? AND d.revoked = 0 AND s.expires_at >= ?
+		 GROUP BY d.device_id, d.user_id, d.device_name, d.push_platform, d.push_token,
+		          d.created_at, d.last_seen_at, d.revoked
+		 ORDER BY d.last_seen_at DESC, d.created_at ASC`,
+		userID, now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Device
+	for rows.Next() {
+		var d Device
+		var revoked int
+		if err := rows.Scan(
+			&d.DeviceID, &d.UserID, &d.DeviceName, &d.PushPlatform, &d.PushToken,
+			&d.CreatedAt, &d.LastSeenAt, &revoked, &d.ActiveSessions,
+		); err != nil {
 			return nil, err
 		}
 		d.Revoked = revoked != 0

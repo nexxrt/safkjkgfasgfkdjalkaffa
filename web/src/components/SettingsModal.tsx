@@ -32,6 +32,7 @@ import { logger, type LogLevel } from "@/lib/logger";
 import { AdminMcpKeysTab } from "@/components/AdminMcpKeysTab";
 import { AdminBotsTab } from "@/components/AdminBotsTab";
 import type { AdminChannelOption, AdminMemberOption } from "@/lib/mcp-admin";
+import { fetchActiveDevices, type ActiveDevice } from "@/lib/device-sessions";
 
 export type SettingsTab =
   | "profile"
@@ -165,6 +166,10 @@ export function SettingsModal({
   const [logEntries, setLogEntries] = useState(() => logger.getEntries());
   const [uploadedFiles, setUploadedFiles] = useState<{ blob_id: string; uploader_user_id: string; size: number; created_at: number }[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
+  const [activeDevices, setActiveDevices] = useState<ActiveDevice[]>([]);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
+  const [revokingDeviceID, setRevokingDeviceID] = useState("");
 
   useEffect(() => {
     if (!isOpen) return;
@@ -193,6 +198,25 @@ export function SettingsModal({
   useEffect(() => {
     if (isOpen && activeTab === "files") {
       loadFiles();
+    }
+  }, [isOpen, activeTab]);
+
+  const loadActiveDevices = async () => {
+    if (!token) return;
+    setDevicesLoading(true);
+    setDevicesError(null);
+    try {
+      setActiveDevices(await fetchActiveDevices(token));
+    } catch (error) {
+      setDevicesError(error instanceof Error ? error.message : "Не удалось загрузить список устройств.");
+    } finally {
+      setDevicesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isOpen && activeTab === "security") {
+      void loadActiveDevices();
     }
   }, [isOpen, activeTab]);
 
@@ -1298,6 +1322,95 @@ export function SettingsModal({
                 <div>
                   <div className="text-xs font-bold uppercase text-zinc-400 mb-1">Текущая эпоха ключа</div>
                   <div className="text-sm font-semibold text-white">Эпоха #{currentEpoch || 1}</div>
+                </div>
+
+                <div className="border-t border-zinc-800 pt-4">
+                  <div className="mb-3 flex items-center justify-between">
+                    <div>
+                      <div className="text-xs font-bold uppercase text-zinc-400">Активные устройства</div>
+                      <div className="mt-1 text-xs text-zinc-500">Устройства с действующими сессиями для вашего аккаунта</div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="refresh-devices"
+                      onClick={() => void loadActiveDevices()}
+                      disabled={devicesLoading}
+                      className="rounded-lg bg-zinc-700 px-3 py-1.5 text-xs font-semibold text-zinc-200 hover:bg-zinc-600 disabled:opacity-50"
+                    >
+                      Обновить
+                    </button>
+                  </div>
+
+                  {devicesError && (
+                    <div role="alert" className="mb-2 rounded-lg border border-rose-500/30 bg-rose-950/20 p-3 text-xs text-rose-300">
+                      {devicesError}
+                    </div>
+                  )}
+                  {devicesLoading && activeDevices.length === 0 ? (
+                    <div className="text-xs text-zinc-500">Загрузка...</div>
+                  ) : activeDevices.length === 0 ? (
+                    devicesError ? null : (
+                      <div className="rounded-lg border border-zinc-700/70 bg-[#1e1f22] p-3 text-xs text-zinc-400">
+                        Активных сессий не найдено
+                      </div>
+                    )
+                  ) : (
+                    <div className="space-y-2">
+                      {activeDevices.map((device) => (
+                        <div
+                          key={device.device_id}
+                          data-testid={`device-${device.device_id}`}
+                          className="flex items-center justify-between gap-3 rounded-lg border border-zinc-700/70 bg-[#1e1f22] p-3"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                              <Monitor className="h-4 w-4 shrink-0 text-indigo-400" />
+                              <span className="truncate">{device.device_name}</span>
+                              {device.is_current && (
+                                <span className="rounded-full bg-emerald-600/20 px-2 py-0.5 text-[10px] font-bold text-emerald-400">
+                                  Текущее
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-1 text-xs text-zinc-500">
+                              Сессий: {device.active_sessions} · Последняя активность: {new Date(device.last_seen_at * 1000).toLocaleString()}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            data-testid={`revoke-device-${device.device_id}`}
+                            disabled={revokingDeviceID === device.device_id}
+                            onClick={async () => {
+                              if (!confirm(`Отозвать доступ для устройства "${device.device_name}"?`)) return;
+                              setRevokingDeviceID(device.device_id);
+                              try {
+                                const response = await fetch(`/api/devices/${encodeURIComponent(device.device_id)}`, {
+                                  method: "DELETE",
+                                  headers: { Authorization: `Bearer ${token}` },
+                                });
+                                if (!response.ok) {
+                                  throw new Error(`Не удалось отозвать устройство (${response.status})`);
+                                }
+                                if (device.is_current) {
+                                  onLogout();
+                                  return;
+                                }
+                                setActiveDevices((current) => current.filter((item) => item.device_id !== device.device_id));
+                                await loadActiveDevices();
+                              } catch (error) {
+                                alert((error as Error).message);
+                              } finally {
+                                setRevokingDeviceID("");
+                              }
+                            }}
+                            className="shrink-0 rounded-lg bg-rose-600/20 px-3 py-1.5 text-xs font-semibold text-rose-300 hover:bg-rose-600 hover:text-white disabled:opacity-50"
+                          >
+                            Отозвать
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {role === "admin" && (
