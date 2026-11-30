@@ -100,6 +100,7 @@ import {
 } from "@/lib/media-quality";
 import { SerialTaskQueue } from "@/lib/serial_task_queue";
 import { attemptIceRestart } from "@/lib/ice-restart";
+import { getCallConnectionInfo } from "@/lib/call-diagnostics";
 import {
   MEDIA_E2EE_PROTOCOL_VERSION,
   getMediaE2EEVideoCodecPreferences,
@@ -543,6 +544,8 @@ export default function HyperCordPage() {
   const [iceState, setIceState] = useState<string>("new");
   const [callError, setCallError] = useState<string | null>(null);
   const [showStreamSettings, setShowStreamSettings] = useState(false);
+  const [callInputDevices, setCallInputDevices] = useState<MediaDeviceInfo[]>([]);
+  const [callDeviceError, setCallDeviceError] = useState<string | null>(null);
   const [streamAudioPrefs, setStreamAudioPrefs] = useState<Record<string, { volume: number; muted: boolean }>>(() => {
     if (typeof window === "undefined") return {};
     try {
@@ -667,9 +670,14 @@ export default function HyperCordPage() {
   const [screenStream, setScreenStream] = useState<MediaStream | null>(null);
   const [remoteStreams, setRemoteStreams] = useState<{ id: string; stream: MediaStream }[]>([]);
   const [fullscreenStream, setFullscreenStream] = useState<MediaStream | null>(null);
+  const callConnectionInfo = getCallConnectionInfo(iceState);
 
   const wsRef = useRef<WebSocket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const callInputSwitchRef = useRef<Record<"audioinput" | "videoinput", boolean>>({
+    audioinput: false,
+    videoinput: false,
+  });
   const fileDcRef = useRef<RTCDataChannel | null>(null);
   const p2pReplayGuardRef = useRef(new P2PTransferReplayGuard());
   const callIdRef = useRef<string | null>(null);
@@ -915,6 +923,38 @@ export default function HyperCordPage() {
     clientSettingsRef.current = clientSettings;
     getAndroidBridge()?.setCallNotifyMode?.(clientSettings.callNotifyMode || "always");
   }, [clientSettings]);
+
+  useEffect(() => {
+    if (!showStreamSettings) return;
+    const mediaDevices = navigator.mediaDevices;
+    if (!mediaDevices?.enumerateDevices) {
+      setCallDeviceError("Браузер не поддерживает список медиоустройств.");
+      setCallInputDevices([]);
+      return;
+    }
+
+    let active = true;
+    const refreshDevices = async () => {
+      try {
+        const devices = await mediaDevices.enumerateDevices();
+        if (active) {
+          setCallInputDevices(devices.filter((device) =>
+            device.kind === "audioinput" || device.kind === "videoinput",
+          ));
+          setCallDeviceError(null);
+        }
+      } catch {
+        if (active) setCallDeviceError("Не удалось прочитать список устройств. Проверьте разрешения браузера.");
+      }
+    };
+
+    void refreshDevices();
+    mediaDevices.addEventListener("devicechange", refreshDevices);
+    return () => {
+      active = false;
+      mediaDevices.removeEventListener("devicechange", refreshDevices);
+    };
+  }, [showStreamSettings]);
 
   useEffect(() => {
     screenStreamRef.current = screenStream;
@@ -3076,6 +3116,98 @@ export default function HyperCordPage() {
     }
     if (callStatusRef.current === "connected") {
       sendEncryptedSignal({ kind: "media.state", mic: next });
+    }
+  };
+
+  const saveCallDeviceSetting = (next: ClientSettings) => {
+    clientSettingsRef.current = next;
+    setClientSettings(next);
+    try {
+      localStorage.setItem("hc_client_settings", JSON.stringify(next));
+    } catch {
+      setCallError("Устройство выбрано только до закрытия страницы: не удалось сохранить настройку локально.");
+    }
+  };
+
+  const changeCallInputDevice = async (kind: "audioinput" | "videoinput", deviceId: string) => {
+    const currentSettings = clientSettingsRef.current;
+    const settingKey = kind === "audioinput" ? "audioInputId" : "videoInputId";
+    if (currentSettings[settingKey] === deviceId) return;
+
+    const pc = pcRef.current;
+    const stream = localStream;
+    const sender = kind === "audioinput"
+      ? pc?.getSenders().find((candidate) =>
+          candidate.track?.kind === "audio" && stream?.getTracks().includes(candidate.track),
+        )
+      : camSenderRef.current;
+    const previousTrack = sender?.track ?? null;
+
+    if (!pc || !stream || !sender || !previousTrack) {
+      saveCallDeviceSetting({ ...currentSettings, [settingKey]: deviceId });
+      return;
+    }
+
+    if (callInputSwitchRef.current[kind]) {
+      setCallError("Подождите завершения текущего переключения устройства.");
+      return;
+    }
+
+    callInputSwitchRef.current[kind] = true;
+    let replacement: MediaStreamTrack | undefined;
+    try {
+      const captureSettings = { ...currentSettings, [settingKey]: deviceId };
+      const media = kind === "audioinput"
+        ? await navigator.mediaDevices.getUserMedia({
+            audio: {
+              ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+              echoCancellation: captureSettings.echoCancellation,
+              noiseSuppression: captureSettings.noiseSuppression,
+              autoGainControl: captureSettings.autoGainControl,
+              channelCount: captureSettings.stereoAudio ? 2 : 1,
+              sampleRate: 48000,
+            },
+            video: false,
+          })
+        : await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: {
+              ...(deviceId
+                ? { deviceId: { exact: deviceId } }
+                : /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+                  ? { facingMode: { ideal: "user" } }
+                  : {}),
+              ...buildVideoCaptureConstraints(
+                captureSettings.cameraResolution,
+                Number(captureSettings.cameraFps),
+              ),
+            },
+          });
+      replacement = media.getTracks()[0];
+      if (!replacement) throw new Error("Устройство не предоставило медиапоток.");
+      if (pcRef.current !== pc || sender.track !== previousTrack) {
+        replacement.stop();
+        return;
+      }
+
+      replacement.enabled = kind === "audioinput" ? micOn : camOn;
+      await sender.replaceTrack(replacement);
+      if (pcRef.current !== pc || sender.track !== replacement) {
+        replacement.stop();
+        return;
+      }
+      stream.removeTrack(previousTrack);
+      stream.addTrack(replacement);
+      previousTrack.stop();
+      setLocalStream(new MediaStream(stream.getTracks()));
+      saveCallDeviceSetting({ ...currentSettings, [settingKey]: deviceId });
+    } catch (error) {
+      replacement?.stop();
+      const deviceName = kind === "audioinput" ? "микрофон" : "камеру";
+      logger.warn("MEDIA", `Could not switch call ${deviceName}`, error instanceof Error ? error.message : String(error));
+      setCallError(`Не удалось переключить ${deviceName}; текущий медиопоток оставлен без изменений. Проверьте разрешение браузера и доступность устройства.`);
+    } finally {
+      callInputSwitchRef.current[kind] = false;
     }
   };
 
@@ -5979,6 +6111,22 @@ export default function HyperCordPage() {
                 </button>
               </div>
             </div>
+            <div
+              data-testid="call-connection-status"
+              role="status"
+              className={`mb-2 rounded-md border px-2.5 py-1.5 text-[11px] ${
+                callConnectionInfo.tone === "good"
+                  ? "border-emerald-800/70 bg-emerald-950/30 text-emerald-200"
+                  : callConnectionInfo.tone === "error"
+                    ? "border-rose-800/70 bg-rose-950/30 text-rose-200"
+                    : callConnectionInfo.tone === "warning"
+                      ? "border-amber-800/70 bg-amber-950/30 text-amber-200"
+                      : "border-zinc-700 bg-zinc-900/70 text-zinc-300"
+              }`}
+            >
+              <span className="font-semibold">{callConnectionInfo.label}</span>
+              <span className="ml-1.5">{callConnectionInfo.hint}</span>
+            </div>
             <div style={{ height: floatingCall ? 150 : callStageHeight }} className="flex gap-2">
               {remoteStreams.map((rs, idx) => {
                 const hasVideo = rs.stream.getVideoTracks().some((t) => t.readyState === "live");
@@ -6108,7 +6256,8 @@ export default function HyperCordPage() {
                 <button
                   data-testid="stream-settings-btn"
                   onClick={() => setShowStreamSettings((v) => !v)}
-                  title="Настройки трансляции"
+                  title="Устройства и настройки трансляции"
+                  aria-expanded={showStreamSettings}
                   className="rounded-r-full border-l border-zinc-800 bg-zinc-700 p-2.5 hover:bg-zinc-600"
                 >
                   <Sliders className="h-4 w-4" />
@@ -6116,11 +6265,60 @@ export default function HyperCordPage() {
                 {showStreamSettings && (
                   <div
                     data-testid="stream-settings-popover"
-                    className="absolute bottom-12 left-1/2 z-50 w-72 -translate-x-1/2 rounded-xl border border-zinc-700 bg-[#2b2d31] p-3 shadow-2xl space-y-2.5 text-xs"
+                    className="absolute bottom-12 left-1/2 z-50 max-h-[75vh] w-80 -translate-x-1/2 space-y-2.5 overflow-y-auto rounded-xl border border-zinc-700 bg-[#2b2d31] p-3 text-xs shadow-2xl"
                   >
                     <div className="flex items-center justify-between">
-                      <span className="font-bold uppercase text-zinc-400 text-[11px]">Параметры трансляции</span>
+                      <span className="font-bold uppercase text-zinc-400 text-[11px]">Устройства и трансляция</span>
                       <button onClick={() => setShowStreamSettings(false)}><X className="h-3.5 w-3.5 text-zinc-400" /></button>
+                    </div>
+                    <div className="space-y-2 border-b border-zinc-700 pb-2.5">
+                      <div>
+                        <label htmlFor="call-audio-input" className="mb-0.5 block text-[10px] text-zinc-400">Микрофон</label>
+                        <select
+                          id="call-audio-input"
+                          data-testid="call-audio-input"
+                          value={clientSettings.audioInputId}
+                          onChange={(event) => void changeCallInputDevice("audioinput", event.target.value)}
+                          className="w-full rounded border border-zinc-700 bg-[#1e1f22] px-2 py-1 text-white"
+                        >
+                          {clientSettings.audioInputId && !callInputDevices.some((device) =>
+                            device.kind === "audioinput" && device.deviceId === clientSettings.audioInputId,
+                          ) && <option value={clientSettings.audioInputId}>Ранее выбранный микрофон недоступен</option>}
+                          <option value="">Микрофон по умолчанию</option>
+                          {callInputDevices.filter((device) => device.kind === "audioinput").map((device, index) => (
+                            <option key={`${device.deviceId}:${index}`} value={device.deviceId}>
+                              {device.label || `Микрофон ${index + 1}`}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label htmlFor="call-video-input" className="mb-0.5 block text-[10px] text-zinc-400">Камера</label>
+                        <select
+                          id="call-video-input"
+                          data-testid="call-video-input"
+                          value={clientSettings.videoInputId}
+                          onChange={(event) => void changeCallInputDevice("videoinput", event.target.value)}
+                          className="w-full rounded border border-zinc-700 bg-[#1e1f22] px-2 py-1 text-white"
+                        >
+                          {clientSettings.videoInputId && !callInputDevices.some((device) =>
+                            device.kind === "videoinput" && device.deviceId === clientSettings.videoInputId,
+                          ) && <option value={clientSettings.videoInputId}>Ранее выбранная камера недоступна</option>}
+                          <option value="">Камера по умолчанию</option>
+                          {callInputDevices.filter((device) => device.kind === "videoinput").map((device, index) => (
+                            <option key={`${device.deviceId}:${index}`} value={device.deviceId}>
+                              {device.label || `Камера ${index + 1}`}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      {callDeviceError ? (
+                        <p role="status" className="text-[10px] text-amber-300">{callDeviceError}</p>
+                      ) : (
+                        <p className="text-[10px] text-zinc-500">
+                          Если разрешение ещё не выдано, названия устройств могут быть скрыты браузером. Выбор сохраняется только на этом устройстве.
+                        </p>
+                      )}
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       <div>
