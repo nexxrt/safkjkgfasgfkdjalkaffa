@@ -150,11 +150,21 @@ jobs:
           sha="$(jq -r '.headRefOid' <<<"$pr_json")"
           author="$(jq -r '.author.login' <<<"$pr_json")"
           author_is_bot="$(jq -r '.author.is_bot' <<<"$pr_json")"
+          owner="${GITHUB_REPOSITORY%%/*}"
+          author_is_trusted=false
+          if [[ "$author_is_bot" == true &&
+                ( "$author" == 'app/github-actions' || "$author" == 'github-actions[bot]' ) ]]; then
+            author_is_trusted=true
+          elif [[ "${author,,}" == "${owner,,}" ]]; then
+            # RELEASE_PLEASE_TOKEN may be a repository owner's PAT, which
+            # makes GitHub attribute the automation PR to that owner.
+            author_is_trusted=true
+          fi
+
           if [[ "$branch" != release-please--branches--main ||
                 ! "$sha" =~ ^[0-9a-f]{40}$ ||
-                "$author_is_bot" != true ||
-                ( "$author" != 'app/github-actions' && "$author" != 'github-actions[bot]' ) ]]; then
-            echo '::error::Release Please returned an unexpected branch, commit SHA or bot author.'
+                "$author_is_trusted" != true ]]; then
+            echo '::error::Release Please returned an unexpected branch, commit SHA or author.'
             exit 1
           fi
 
