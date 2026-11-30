@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import packageJson from "../../package.json";
 import QRCode from "qrcode";
 import {
   AlertCircle,
@@ -7939,6 +7940,12 @@ export default function HyperCordPage() {
                 <div className="text-zinc-400">Аптайм</div>
                 <div className="mt-1 text-sm font-bold text-white">
                   {serverMetrics ? formatDuration(serverMetrics.uptime_sec) : "—"}
+                </div>
+              </div>
+              <div className="rounded-xl border border-zinc-700/70 bg-[#1e1f22] p-3">
+                <div className="text-zinc-400">Установленная версия</div>
+                <div data-testid="monitor-app-version" className="mt-1 text-sm font-bold font-mono text-white">
+                  v{packageJson.version}
                 </div>
               </div>
               <div className="col-span-2 rounded-xl border border-zinc-700/70 bg-[#1e1f22] p-3">
