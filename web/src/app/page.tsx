@@ -102,6 +102,10 @@ import { SerialTaskQueue } from "@/lib/serial_task_queue";
 import { attemptIceRestart } from "@/lib/ice-restart";
 import { getCallConnectionInfo } from "@/lib/call-diagnostics";
 import {
+  MediaTrackReplacementError,
+  replaceMediaTrackAcrossPeerConnections,
+} from "@/lib/media-track-replacement";
+import {
   MEDIA_E2EE_PROTOCOL_VERSION,
   getMediaE2EEVideoCodecPreferences,
   mediaE2EEAgreementMatches,
@@ -663,8 +667,18 @@ export default function HyperCordPage() {
     mediaE2EE: boolean;
     mediaE2EEVersion: number;
   } | null>(null);
-  const [micOn, setMicOn] = useState(true);
-  const [camOn, setCamOn] = useState(false);
+  const [micOn, setMicOnState] = useState(true);
+  const [camOn, setCamOnState] = useState(false);
+  const micOnRef = useRef(true);
+  const camOnRef = useRef(false);
+  const setMicOn = useCallback((enabled: boolean) => {
+    micOnRef.current = enabled;
+    setMicOnState(enabled);
+  }, []);
+  const setCamOn = useCallback((enabled: boolean) => {
+    camOnRef.current = enabled;
+    setCamOnState(enabled);
+  }, []);
   const [screenOn, setScreenOn] = useState(false);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [screenStream, setScreenStream] = useState<MediaStream | null>(null);
@@ -3130,26 +3144,33 @@ export default function HyperCordPage() {
   };
 
   const changeCallInputDevice = async (kind: "audioinput" | "videoinput", deviceId: string) => {
-    const currentSettings = clientSettingsRef.current;
     const settingKey = kind === "audioinput" ? "audioInputId" : "videoInputId";
+    const currentSettings = clientSettingsRef.current;
     if (currentSettings[settingKey] === deviceId) return;
-
-    const pc = pcRef.current;
-    const stream = localStream;
-    const sender = kind === "audioinput"
-      ? pc?.getSenders().find((candidate) =>
-          candidate.track?.kind === "audio" && stream?.getTracks().includes(candidate.track),
-        )
-      : camSenderRef.current;
-    const previousTrack = sender?.track ?? null;
-
-    if (!pc || !stream || !sender || !previousTrack) {
-      saveCallDeviceSetting({ ...currentSettings, [settingKey]: deviceId });
-      return;
-    }
 
     if (callInputSwitchRef.current[kind]) {
       setCallError("Подождите завершения текущего переключения устройства.");
+      return;
+    }
+
+    const pc = pcRef.current;
+    const stream = localStream;
+    const mediaKind = kind === "audioinput" ? "audio" : "video";
+    const previousTracks = (stream?.getTracks() ?? []).filter(
+      (track) => track.kind === mediaKind && track.readyState === "live",
+    );
+    const activePeerConnections = [
+      ...(pc ? [pc] : []),
+      ...Array.from(extraPeersRef.current.values(), (peer) => peer.pc),
+    ];
+    const hasActiveSender = previousTracks.some((track) =>
+      activePeerConnections.some((peer) =>
+        peer.connectionState !== "closed" && peer.getSenders().some((sender) => sender.track === track),
+      ),
+    );
+
+    if (!pc || !stream || previousTracks.length === 0 || !hasActiveSender) {
+      saveCallDeviceSetting({ ...clientSettingsRef.current, [settingKey]: deviceId });
       return;
     }
 
@@ -3184,34 +3205,121 @@ export default function HyperCordPage() {
             },
           });
       replacement = media.getTracks()[0];
-      if (!replacement) throw new Error("Устройство не предоставило медиапоток.");
-      if (pcRef.current !== pc || sender.track !== previousTrack) {
+      if (!replacement || replacement.kind !== mediaKind) {
+        throw new Error("Устройство не предоставило медиапоток нужного типа.");
+      }
+
+      const referenceTrack = kind === "audioinput"
+        ? pc.getSenders().find((sender) => sender.track?.kind === "audio" && previousTracks.includes(sender.track))?.track ?? previousTracks[0]
+        : camSenderRef.current?.track && previousTracks.includes(camSenderRef.current.track)
+          ? camSenderRef.current.track
+          : previousTracks[0];
+      replacement.enabled = kind === "audioinput" ? micOnRef.current : camOnRef.current;
+      if (kind === "videoinput" && "contentHint" in referenceTrack && "contentHint" in replacement) {
+        (replacement as MediaStreamTrack & { contentHint: string }).contentHint =
+          (referenceTrack as MediaStreamTrack & { contentHint: string }).contentHint;
+      }
+
+      const stillActiveTracks = previousTracks.filter(
+        (track) => track.readyState === "live" && stream.getTracks().includes(track),
+      );
+      if (pcRef.current !== pc || stillActiveTracks.length === 0) {
         replacement.stop();
         return;
       }
 
-      replacement.enabled = kind === "audioinput" ? micOn : camOn;
-      await sender.replaceTrack(replacement);
-      if (pcRef.current !== pc || sender.track !== replacement) {
+      const currentPeerConnections = [
+        pc,
+        ...Array.from(extraPeersRef.current.values(), (peer) => peer.pc),
+      ];
+      let replacedSenders = await replaceMediaTrackAcrossPeerConnections(
+        currentPeerConnections,
+        stillActiveTracks,
+        replacement,
+      );
+      if (pcRef.current !== pc) {
         replacement.stop();
         return;
       }
-      stream.removeTrack(previousTrack);
+
+      // A mesh peer can join while getUserMedia/replaceTrack is awaiting. Make
+      // one final pass over the current peer set before stopping the old track.
+      const latestPeerConnections = [
+        pc,
+        ...Array.from(extraPeersRef.current.values(), (peer) => peer.pc),
+      ];
+      const tracksStillSent = stillActiveTracks.filter((track) =>
+        latestPeerConnections.some((peer) =>
+          peer.connectionState !== "closed" && peer.getSenders().some((sender) => sender.track === track),
+        ),
+      );
+      if (tracksStillSent.length > 0) {
+        replacedSenders += await replaceMediaTrackAcrossPeerConnections(
+          latestPeerConnections,
+          tracksStillSent,
+          replacement,
+        );
+      }
+      if (pcRef.current !== pc) {
+        replacement.stop();
+        return;
+      }
+
+      const unresolvedTracks = stillActiveTracks.filter((track) =>
+        latestPeerConnections.some((peer) =>
+          peer.connectionState !== "closed" && peer.getSenders().some((sender) => sender.track === track),
+        ),
+      );
+      if (unresolvedTracks.length > 0) {
+        throw new MediaTrackReplacementError(
+          new Error("A mesh peer retained the previous media track during device switching."),
+          [],
+        );
+      }
+      if (replacedSenders === 0) {
+        replacement.stop();
+        return;
+      }
+
+      // A mute/unmute action may happen while replaceTrack is awaiting. Reapply
+      // the latest state immediately before committing the new local stream.
+      replacement.enabled = kind === "audioinput" ? micOnRef.current : camOnRef.current;
+
+      for (const previousTrack of stillActiveTracks) {
+        if (stream.getTracks().includes(previousTrack)) stream.removeTrack(previousTrack);
+        previousTrack.stop();
+      }
       stream.addTrack(replacement);
-      previousTrack.stop();
       setLocalStream(new MediaStream(stream.getTracks()));
-      saveCallDeviceSetting({ ...currentSettings, [settingKey]: deviceId });
+      saveCallDeviceSetting({ ...clientSettingsRef.current, [settingKey]: deviceId });
     } catch (error) {
+      if (error instanceof MediaTrackReplacementError && replacement) {
+        logger.warn("MEDIA", "Call input switch only partially rolled back; ending call", {
+          kind,
+          rollbackErrors: error.rollbackErrors.length,
+        });
+        // Fail closed: do not leave different participants receiving different
+        // microphone/camera tracks after a failed rollback.
+        cleanupCall(true);
+        replacement.stop();
+        setCallError("Не удалось безопасно переключить устройство для всех участников. Звонок завершён; переподключитесь и повторите попытку.");
+        return;
+      }
+
       replacement?.stop();
       const deviceName = kind === "audioinput" ? "микрофон" : "камеру";
       logger.warn("MEDIA", `Could not switch call ${deviceName}`, error instanceof Error ? error.message : String(error));
-      setCallError(`Не удалось переключить ${deviceName}; текущий медиопоток оставлен без изменений. Проверьте разрешение браузера и доступность устройства.`);
+      setCallError(`Не удалось переключить ${deviceName}; текущий медиапоток оставлен без изменений. Проверьте разрешение браузера и доступность устройства.`);
     } finally {
       callInputSwitchRef.current[kind] = false;
     }
   };
 
   const toggleCam = async () => {
+    if (callInputSwitchRef.current.videoinput) {
+      setCallError("Подождите завершения текущего переключения камеры.");
+      return;
+    }
     const next = !camOn;
     setCamOn(next);
     if (!localStream || !pcRef.current) return;
