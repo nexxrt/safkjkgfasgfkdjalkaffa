@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.2.0...v1.3.0) (2026-11-30)
+
+
+### Features
+
+* **web:** improve call diagnostics UX ([#37](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/37)) ([c4da189](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/c4da1891b27cbebff422d6998043b07cec3851f4))
+
 ## [1.2.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.1.1...v1.2.0) (2026-11-30)
 
 
