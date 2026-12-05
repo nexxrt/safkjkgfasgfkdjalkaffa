@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.4.0...v1.5.0) (2026-12-05)
+
+
+### Features
+
+* **web/kanban:** modularize web client, fix 5 kanban bugs, and add kanban history bot ([#45](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/45)) ([22ae22b](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/22ae22be8eccc3934cb069c054ca80242eca064d))
+
 ## [1.4.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.3.0...v1.4.0) (2026-11-30)
 
 
