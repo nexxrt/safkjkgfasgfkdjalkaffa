@@ -238,6 +238,14 @@ import { UserProfileModal } from "@/components/modals/UserProfileModal";
 import { ChannelSettingsModal } from "@/components/modals/ChannelSettingsModal";
 import { MobileMessageSheet } from "@/components/chat/MobileMessageSheet";
 import { MessageContextMenu } from "@/components/chat/MessageContextMenu";
+import { ChatComposer, type ChatComposerHandle } from "@/components/chat/ChatComposer";
+import { TypingIndicatorBar } from "@/components/chat/TypingIndicatorBar";
+import { AppSidebar } from "@/components/sidebar/AppSidebar";
+import { ChatHeader } from "@/components/chat/ChatHeader";
+import { FilesPanel } from "@/components/chat/FilesPanel";
+import { CallStage } from "@/components/call/CallStage";
+import { MessageRow } from "@/components/chat/MessageRow";
+import { useDragResize } from "@/hooks/useDragResize";
 
 const DateCalendarModal = dynamic(
   () => import("@/components/DateCalendarModal").then((m) => m.DateCalendarModal),
@@ -353,11 +361,9 @@ export default function HyperCordPage() {
   const [searchQuery, setSearchQuery] = useState("");
 
   // Composer & UI state
-  const [input, setInput] = useState("");
   const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
   const [editingMsg, setEditingMsg] = useState<ChatMessage | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
-  const [showGiphy, setShowGiphy] = useState(false);
   const [emojiPickerMsgId, setEmojiPickerMsgId] = useState<string | null>(null);
   const [recentEmojis, setRecentEmojis] = useState<string[]>(() => getRecentEmojis().slice(0, 5));
 
@@ -395,11 +401,6 @@ export default function HyperCordPage() {
   const [showPinnedModal, setShowPinnedModal] = useState(false);
   const [inviteModalCode, setInviteModalCode] = useState<string | null>(null);
   const [inviteCopied, setInviteCopied] = useState(false);
-  const [pastedImage, setPastedImage] = useState<{ file: File; previewUrl: string } | null>(null);
-  useEffect(() => {
-    if (!pastedImage) return;
-    return () => URL.revokeObjectURL(pastedImage.previewUrl);
-  }, [pastedImage]);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [peeActive, setPeeActive] = useState(false);
   const [doodooActive, setDoodooActive] = useState(false);
@@ -454,7 +455,6 @@ export default function HyperCordPage() {
   const [mobileMsgSheet, setMobileMsgSheet] = useState<ChatMessage | null>(null);
   const [mobileSheetLinkUrl, setMobileSheetLinkUrl] = useState<string | null>(null);
   const mobileSheetOpenedAtRef = useRef(0);
-  const [showMobileExtras, setShowMobileExtras] = useState(false);
   const [myPresenceStatus, setMyPresenceStatus] = useState<"online" | "idle" | "dnd">("online");
   const myPresenceStatusRef = useRef<"online" | "idle" | "dnd">("online");
   const [readUpToByChannelPeer, setReadUpToByChannelPeer] = useState<Record<string, Record<string, number>>>({});
@@ -490,7 +490,6 @@ export default function HyperCordPage() {
   // WebRTC call state
   const [callStatus, setCallStatus] = useState<"idle" | "calling" | "ringing" | "connected">("idle");
   const [callConnectedAt, setCallConnectedAt] = useState<number | null>(null);
-  const [callElapsedSec, setCallElapsedSec] = useState(0);
   const [iceState, setIceState] = useState<string>("new");
   const [callError, setCallError] = useState<string | null>(null);
   const [showStreamSettings, setShowStreamSettings] = useState(false);
@@ -545,7 +544,6 @@ export default function HyperCordPage() {
   const p2pTransferSlotRef = useRef(new P2PTransferSlot());
   const p2pIncomingOfferRateLimiterRef = useRef(new P2PIncomingOfferRateLimiter());
   const p2pReceiverDecisionRef = useRef<((accepted: boolean) => void) | null>(null);
-  const p2pInputRef = useRef<HTMLInputElement | null>(null);
   const [streamStats, setStreamStats] = useState<{
     outFps: number;
     inFps: number;
@@ -569,7 +567,6 @@ export default function HyperCordPage() {
     inCodec: "",
     encoder: "",
   });
-  const [micLevel, setMicLevel] = useState(0);
   const callConnectedAtRef = useRef<number | null>(null);
   const screenAudioSenderRef = useRef<RTCRtpSender | null>(null);
   const prevRtpRef = useRef<{ ts: number; outFrames: number; inFrames: number; outBytes: number; inBytes: number } | null>(null);
@@ -658,29 +655,12 @@ export default function HyperCordPage() {
   const feedContentRef = useRef<HTMLDivElement | null>(null);
   const virtualizedMessageListRef =
     useRef<VirtualizedMessageListHandle | null>(null);
-  const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  const sentHistoryRef = useRef<string[]>(
-    typeof window !== "undefined"
-      ? (() => {
-          try {
-            const raw = localStorage.getItem("hc_sent_history");
-            return raw ? (JSON.parse(raw) as string[]) : [];
-          } catch {
-            return [];
-          }
-        })()
-      : []
-  );
-  const historyIdxRef = useRef<number>(-1);
-  const draftBeforeHistoryRef = useRef<string>("");
+  const composerRef = useRef<ChatComposerHandle | null>(null);
   const isAtBottomRef = useRef(true);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const msgRefs = useRef<Record<string, HTMLDivElement | null>>({});
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bcRef = useRef<BroadcastChannel | null>(null);
-  const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastTypingSentAtRef = useRef<number>(0);
-  const typingActiveChannelRef = useRef<string | null>(null);
+  const startDragResize = useDragResize();
 
   useEffect(() => {
     if (!hasAnyTypingEntries(typingState)) return;
@@ -705,25 +685,8 @@ export default function HyperCordPage() {
   const needInitialScrollRef = useRef(true);
 
   useEffect(() => {
-    if (typingTimeoutRef.current) {
-      clearTimeout(typingTimeoutRef.current);
-      typingTimeoutRef.current = null;
-    }
-    if (typingActiveChannelRef.current && typingActiveChannelRef.current !== activeChannelId) {
-      sendWsEvent(wsRef.current, "typing", {
-        channel_id: typingActiveChannelRef.current,
-        active: false,
-      });
-      typingActiveChannelRef.current = null;
-      lastTypingSentAtRef.current = 0;
-    }
     activeChannelRef.current = activeChannelId;
     needInitialScrollRef.current = true;
-    // Restore per-channel draft
-    try {
-      const savedDraft = localStorage.getItem(`hc_draft_${activeChannelId}`) || "";
-      setInput(savedDraft);
-    } catch {}
     // Fetch active shared media state for late joiners
     const tok = sessionRef.current?.token;
     if (tok && activeChannelId) {
@@ -751,18 +714,6 @@ export default function HyperCordPage() {
         .catch(() => {});
     }
   }, [activeChannelId]);
-
-  // Save per-channel draft
-  useEffect(() => {
-    if (editingMsg) return;
-    try {
-      if (input) {
-        localStorage.setItem(`hc_draft_${activeChannelId}`, input);
-      } else {
-        localStorage.removeItem(`hc_draft_${activeChannelId}`);
-      }
-    } catch {}
-  }, [input, activeChannelId, editingMsg]);
 
   // Global keyboard shortcuts: Ctrl+K quick switcher, Esc closes lightbox/quick switcher
   useEffect(() => {
@@ -829,52 +780,7 @@ export default function HyperCordPage() {
 
   useEffect(() => {
     callConnectedAtRef.current = callConnectedAt;
-    if (callStatus !== "connected" || !callConnectedAt) {
-      setCallElapsedSec(0);
-      return;
-    }
-    const tick = () => setCallElapsedSec(Math.max(0, Math.floor((Date.now() - callConnectedAt) / 1000)));
-    tick();
-    const id = setInterval(tick, 1000);
-    return () => clearInterval(id);
-  }, [callStatus, callConnectedAt]);
-
-  // Own microphone voice level indicator (0..100) for mic button fill
-  useEffect(() => {
-    if (!localStream || !micOn || callStatus === "idle") {
-      setMicLevel(0);
-      return;
-    }
-    const audioTracks = localStream.getAudioTracks();
-    if (audioTracks.length === 0) return;
-    let raf = 0;
-    let ctx: AudioContext | null = null;
-    try {
-      const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      ctx = new AC({ latencyHint: "interactive" });
-      const src = ctx.createMediaStreamSource(new MediaStream([audioTracks[0]]));
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      src.connect(analyser);
-      const buf = new Uint8Array(analyser.frequencyBinCount);
-      const sample = () => {
-        analyser.getByteTimeDomainData(buf);
-        let sum = 0;
-        for (let i = 0; i < buf.length; i++) {
-          const v = (buf[i] - 128) / 128;
-          sum += v * v;
-        }
-        const rms = Math.sqrt(sum / buf.length);
-        setMicLevel(Math.min(100, Math.round(rms * 350)));
-        raf = requestAnimationFrame(sample);
-      };
-      sample();
-    } catch {}
-    return () => {
-      if (raf) cancelAnimationFrame(raf);
-      ctx?.close().catch(() => {});
-    };
-  }, [localStream, micOn, callStatus]);
+  }, [callConnectedAt]);
 
   useEffect(() => {
     if (!audioContextMenu && !contextMenu) return;
@@ -947,14 +853,6 @@ export default function HyperCordPage() {
   useEffect(() => {
     screenOnRef.current = screenOn;
   }, [screenOn]);
-
-  // Auto-expand multiline composer
-  useEffect(() => {
-    const el = composerRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-  }, [input]);
 
   // Android background call signal delivery bridge
   const acceptCallRef = useRef<(video: boolean) => Promise<void>>(async () => {});
@@ -1408,7 +1306,6 @@ export default function HyperCordPage() {
         setTypingState({});
         setMessages([]);
         outboxRef.current = [];
-        sentHistoryRef.current = [];
         setSession(null);
       } else if (ev.data?.type === "channel") {
         setActiveChannelId(ev.data.channelId);
@@ -1430,7 +1327,6 @@ export default function HyperCordPage() {
       setTypingState({});
       setMessages([]);
       outboxRef.current = [];
-      sentHistoryRef.current = [];
       bcRef.current?.postMessage({ type: "logout" });
     }
   }, [setMessages]);
@@ -4527,27 +4423,6 @@ export default function HyperCordPage() {
     const trimmed = textToSend.trim();
     if (!trimmed || !session) return;
 
-    if (typingTimeoutRef.current) {
-      clearTimeout(typingTimeoutRef.current);
-      typingTimeoutRef.current = null;
-    }
-    if (typingActiveChannelRef.current) {
-      sendWsEvent(wsRef.current, "typing", {
-        channel_id: typingActiveChannelRef.current,
-        active: false,
-      });
-      typingActiveChannelRef.current = null;
-      lastTypingSentAtRef.current = 0;
-    }
-
-    // Record in Up-arrow history
-    sentHistoryRef.current = [...sentHistoryRef.current.slice(-49), trimmed];
-    historyIdxRef.current = -1;
-    draftBeforeHistoryRef.current = "";
-    try {
-      localStorage.setItem("hc_sent_history", JSON.stringify(sentHistoryRef.current));
-    } catch {}
-
     if (trimmed === "/pee" || trimmed === "/doodoo" || trimmed === "/megadoodoo" || trimmed === "/goyda") {
       const effect = trimmed.slice(1);
       sendWsEvent(wsRef.current, "fx.trigger", { effect, channel_id: activeChannelId });
@@ -4558,7 +4433,7 @@ export default function HyperCordPage() {
       return;
     }
     if (trimmed === "/clear") {
-      setInput("");
+      composerRef.current?.clear();
       return;
     }
     if (trimmed === "/cipher") {
@@ -4832,23 +4707,6 @@ export default function HyperCordPage() {
       fileKey?.fill(0);
       setUploadingFile(false);
     }
-  };
-
-  const handleComposerSubmit = async () => {
-    const plan = resolveComposerSubmitPlan(input, Boolean(pastedImage), uploadingFile);
-    if (plan.kind === "none") return;
-    if (plan.kind === "file-with-caption") {
-      if (!pastedImage) return;
-      const ok = await uploadEncryptedFile(pastedImage.file, plan.caption);
-      if (ok) {
-        setPastedImage(null);
-        setInput("");
-      }
-      return;
-    }
-    const txt = plan.text;
-    setInput("");
-    await sendTextMessage(txt);
   };
 
   const fetchDecryptedFile = useCallback(
@@ -5135,27 +4993,6 @@ export default function HyperCordPage() {
     }
   };
 
-  // Global Ctrl+V clipboard image paste
-  useEffect(() => {
-    const onPaste = (e: ClipboardEvent) => {
-      if (!sessionRef.current) return;
-      const items = e.clipboardData?.items;
-      if (!items) return;
-      for (const item of Array.from(items)) {
-        if (item.type.startsWith("image/")) {
-          const file = item.getAsFile();
-          if (file) {
-            e.preventDefault();
-            setPastedImage({ file, previewUrl: URL.createObjectURL(file) });
-            break;
-          }
-        }
-      }
-    };
-    window.addEventListener("paste", onPaste);
-    return () => window.removeEventListener("paste", onPaste);
-  }, []);
-
   const jumpToMessage = (id: string, targetChannelId?: string) => {
     const scrollAndHighlight = async () => {
       const scrolled =
@@ -5254,14 +5091,6 @@ export default function HyperCordPage() {
   const typingNames = getActiveTypingUserIds(typingState, activeChannelId, session.userId, typingNowMs).map(
     (uid) => memberMap[uid]?.username || uid,
   );
-
-  const slashSuggestions = input.startsWith("/") && !input.includes(" ")
-    ? SLASH_COMMANDS.filter((c) => c.cmd.startsWith(input.toLowerCase()))
-    : [];
-  const mentionMatch = input.match(/@([a-zA-Z0-9_-]*)$/);
-  const mentionSuggestions = mentionMatch
-    ? members.filter((m) => m.username.toLowerCase().startsWith(mentionMatch[1].toLowerCase()))
-    : [];
 
   return (
     <div
@@ -5410,421 +5239,114 @@ export default function HyperCordPage() {
       )}
       <FxOverlay pee={peeActive} doodoo={doodooActive} megadoodoo={megadoodooActive} goyda={goydaActive} />
 
-      {/* Mobile backdrop */}
-      {mobileMenuOpen && (
-        <div
-          onClick={() => setMobileMenuOpen(false)}
-          className="fixed inset-0 z-30 bg-black/60 md:hidden"
-        />
-      )}
-
-      {/* Sidebar */}
-      <aside
-        data-testid="sidebar-panel"
-        style={{ width: typeof window !== "undefined" && window.innerWidth >= 768 ? sidebarWidth : undefined }}
-        className={`${
-          mobileMenuOpen ? "fixed inset-y-0 left-0 z-40 flex w-72" : "hidden md:flex"
-        } shrink-0 flex-col bg-[#2b2d31] ${
-          sidebarSide === "right" ? "border-l border-zinc-800" : "border-r border-zinc-800"
-        }`}
-      >
-        <div className="flex items-center justify-between border-b border-zinc-800 px-3 py-3">
-          <div className="flex items-center gap-2 min-w-0" title={wsConnected ? "Подключено (WebSocket)" : "Подключение к серверу..."}>
-            <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${wsConnected ? "bg-emerald-500" : "bg-amber-500 animate-pulse"}`} />
-            <span className="truncate font-semibold text-sm">{session.username}</span>
-            {isStagingHost && (
-              <span
-                data-testid="staging-env-badge"
-                title="Тестовый контур (общая база с hc.nexxrt.com)"
-                className="shrink-0 rounded bg-amber-500/20 border border-amber-500/40 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-amber-300"
-              >
-                STAGING
-              </span>
-            )}
-            {!wsConnected && showReconnectingBanner && <span className="text-[10px] text-amber-400">Подключение...</span>}
-          </div>
-          <div className="flex items-center gap-1">
-            <button
-              data-testid="swap-sidebar-btn"
-              onClick={() => {
-                const next = sidebarSide === "left" ? "right" : "left";
-                setSidebarSide(next);
-                try { localStorage.setItem("hc_sidebar_side", next); } catch {}
-              }}
-              title="Переместить панель влево/вправо"
-              className="rounded p-1.5 text-zinc-400 hover:bg-zinc-700 hover:text-white"
-            >
-              <ArrowLeftRight className="h-3.5 w-3.5" />
-            </button>
-            {session.role === "admin" && (
-              <button
-                data-testid="open-admin-panel-btn"
-                onClick={() => {
-                  setSettingsInitialTab("mcp_keys");
-                  setShowSettings(true);
-                }}
-                title="Администрирование (MCP-ключи и чат-боты)"
-                className="rounded p-1.5 text-indigo-400 hover:bg-zinc-700 hover:text-indigo-200"
-              >
-                <Shield className="h-4 w-4" />
-              </button>
-            )}
-            <button
-              onClick={() => {
-                setSettingsInitialTab("profile");
-                setShowSettings(true);
-              }}
-              title="Настройки"
-              className="rounded p-1.5 text-zinc-400 hover:bg-zinc-700 hover:text-white"
-            >
-              <Settings className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
-
-        {/* Presence Status Selector */}
-        <div className="flex items-center gap-1 border-b border-zinc-800 px-3 py-1.5 text-[11px]">
-          {(
-            [
-              { id: "online", label: "В сети", dot: "bg-emerald-500" },
-              { id: "dnd", label: "Не беспокоить", dot: "bg-rose-500" },
-            ] as const
-          ).map((st) => (
-            <button
-              key={st.id}
-              data-testid={`presence-btn-${st.id}`}
-              onClick={() => {
-                setMyPresenceStatus(st.id);
-                sendWsEvent(wsRef.current, "presence.status", { status: st.id });
-              }}
-              className={`flex flex-1 items-center justify-center gap-1 rounded px-1.5 py-1 font-medium transition ${
-                myPresenceStatus === st.id
-                  ? "bg-zinc-700/80 text-white"
-                  : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
-              }`}
-              title={`Статус: ${st.label}`}
-            >
-              <span className={`h-2 w-2 shrink-0 rounded-full ${st.dot}`} />
-              <span className="truncate">{st.label}</span>
-            </button>
-          ))}
-        </div>
-
-        <div className="flex flex-1 flex-col overflow-hidden">
-          {sidebarOrder.map((sec) => {
-            const onDragStart = () => setDragSection(sec);
-            const onDropSection = () => {
-              if (!dragSection || dragSection === sec) return;
-              setSidebarOrder((prev) => {
-                const next = [...prev];
-                const fromIdx = next.indexOf(dragSection);
-                const toIdx = next.indexOf(sec);
-                if (fromIdx === -1 || toIdx === -1) return prev;
-                next.splice(fromIdx, 1);
-                next.splice(toIdx, 0, dragSection);
-                try { localStorage.setItem("hc_sidebar_order", JSON.stringify(next)); } catch {}
-                return next;
-              });
-              setDragSection(null);
-            };
-
-            if (sec === "channels") {
-              return (
-                <div
-                  key="channels"
-                  data-testid="section-channels"
-                  draggable
-                  onDragStart={onDragStart}
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={onDropSection}
-                  className="shrink-0"
-                >
-                  <div className="px-3 pt-3 pb-1 flex items-center justify-between text-[11px] font-semibold uppercase text-zinc-400 cursor-grab active:cursor-grabbing">
-                    <span className="flex items-center gap-1">
-                      <GripVertical className="h-3 w-3 text-zinc-500" />
-                      Текстовые каналы
-                    </span>
-                    {session.role === "admin" && (
-                      <button
-                        onClick={async () => {
-                          const name = prompt("Название канала:");
-                          if (name?.trim()) {
-                            await apiFetch("/api/channels", { method: "POST", body: JSON.stringify({ name: name.trim() }) });
-                            await refreshChannels();
-                          }
-                        }}
-                        className="hover:text-white"
-                        title="Создать канал"
-                      >
-                        <Plus className="h-4 w-4" />
-                      </button>
-                    )}
-                  </div>
-                  <div className="space-y-0.5 px-2">
-                    {channels.map((c) => (
-                      <div
-                        key={c.channel_id}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          setContextMenu({ x: e.clientX, y: e.clientY, kind: "channel", channel: c });
-                        }}
-                        className={`group/ch flex items-center rounded-md pr-1 transition ${
-                          activeChannelId === c.channel_id ? "bg-zinc-700/80 text-white font-medium" : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
-                        }`}
-                      >
-                        <button
-                          onClick={() => {
-                            setActiveChannelId(c.channel_id);
-                            setUnreadBelow(0);
-                            setUnreadByChannel((prev) => ({ ...prev, [c.channel_id]: 0 }));
-                            isAtBottomRef.current = true;
-                            setIsAtBottom(true);
-                            bcRef.current?.postMessage({ type: "channel", channelId: c.channel_id });
-                            loadChannelMessages(c.channel_id, 0).catch(() => {});
-                            setTimeout(() => {
-                              if (feedRef.current) feedRef.current.scrollTop = feedRef.current.scrollHeight;
-                            }, 40);
-                          }}
-                          className="flex flex-1 min-w-0 items-center justify-between gap-2 px-2 py-1.5 text-sm"
-                        >
-                          <span className="flex min-w-0 items-center gap-2">
-                            <Hash className="h-4 w-4 shrink-0 text-zinc-400" />
-                            <span className="truncate">{c.name}</span>
-                            {c.allowed_users && c.allowed_users.length > 0 && (
-                              <span title="Ограниченный доступ" className="text-amber-400 text-[10px]">🔒</span>
-                            )}
-                          </span>
-                          {(unreadByChannel[c.channel_id] || 0) > 0 && activeChannelId !== c.channel_id && (
-                            <span
-                              data-testid={`unread-badge-${c.channel_id}`}
-                              className="rounded-full bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white"
-                            >
-                              {unreadByChannel[c.channel_id]}
-                            </span>
-                          )}
-                        </button>
-                        {session?.role === "admin" && (
-                          <button
-                            data-testid={`channel-settings-btn-${c.channel_id}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setEditingChannel(c);
-                              setEditChannelName(c.name);
-                              setEditChannelAllowed(c.allowed_users || []);
-                            }}
-                            title="Настройки канала"
-                            className="hidden shrink-0 rounded p-1 text-zinc-400 hover:bg-zinc-600 hover:text-white group-hover/ch:block"
-                          >
-                            <Settings className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                  {/* Collaborative tools placed directly under Text Channels */}
-                  <div className="mt-2 space-y-0.5 border-t border-zinc-800/80 px-2 pt-2">
-                    <button
-                      data-testid="sidebar-whiteboard-btn"
-                      onClick={() => {
-                        setShowBoard(true);
-                        setMobileMenuOpen(false);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm text-zinc-300 transition hover:bg-zinc-800 hover:text-white"
-                    >
-                      <PenTool className="h-4 w-4 shrink-0 text-indigo-400" />
-                      <span className="truncate">Доска (Whiteboard)</span>
-                    </button>
-                    <button
-                      data-testid="sidebar-kanban-btn"
-                      onClick={() => {
-                        setShowKanban(true);
-                        setMobileMenuOpen(false);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm text-zinc-300 transition hover:bg-zinc-800 hover:text-white"
-                    >
-                      <KanbanSquare className="h-4 w-4 shrink-0 text-emerald-400" />
-                      <span className="truncate">Задачи (Kanban)</span>
-                    </button>
-                  </div>
-                </div>
-              );
-            }
-
-            if (sec === "members") {
-              return (
-                <div
-                  key="members"
-                  data-testid="section-members"
-                  draggable
-                  onDragStart={onDragStart}
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={onDropSection}
-                  className="flex min-h-0 flex-1 flex-col"
-                >
-                  <div className="mt-3 px-3 pb-1 flex items-center justify-between text-[11px] font-semibold uppercase text-zinc-400 cursor-grab active:cursor-grabbing">
-                    <span className="flex items-center gap-1">
-                      <GripVertical className="h-3 w-3 text-zinc-500" />
-                      Участники ({members.length})
-                    </span>
-                    {session.role === "admin" && (
-                      <button
-                        onClick={async () => {
-                          const res = await apiFetch("/api/invites", { method: "POST" });
-                          setInviteModalCode(res.invite_code);
-                        }}
-                        className="flex items-center gap-1 text-indigo-400 hover:text-indigo-300"
-                      >
-                        <UserPlus className="h-3.5 w-3.5" /> Инвайт
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex-1 overflow-y-auto px-2 space-y-1">
-                    {members.map((m) => {
-                      const isSelf = m.user_id === session.userId;
-                      return (
-                        <div
-                          key={m.user_id}
-                          data-testid={`member-item-${m.username}`}
-                          onClick={() => setProfileModalUser(m)}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setContextMenu({ x: e.clientX, y: e.clientY, kind: "member", member: m });
-                          }}
-                          className="flex cursor-pointer items-center justify-between rounded-md px-2 py-1.5 hover:bg-zinc-800/60"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <div className="relative h-6 w-6 shrink-0">
-                                <div
-                                  style={{ backgroundColor: m.avatar_color || "#5865F2" }}
-                                  className="flex h-full w-full items-center justify-center overflow-hidden rounded-full text-[10px] font-bold text-white"
-                                >
-                                  {m.avatar_url ? (
-                                    <img src={m.avatar_url} alt="" className="h-full w-full object-cover" />
-                                  ) : (
-                                    (m.display_name || m.username)[0]?.toUpperCase()
-                                  )}
-                                </div>
-                                <span
-                                  className={`absolute -bottom-0.5 -right-0.5 z-10 h-2.5 w-2.5 rounded-full ring-2 ring-[#2b2d31] ${
-                                    !m.online
-                                      ? "bg-zinc-600"
-                                      : m.presence_status === "dnd"
-                                        ? "bg-rose-500"
-                                        : m.presence_status === "idle"
-                                          ? "bg-amber-400"
-                                          : "bg-emerald-500"
-                                  }`}
-                                />
-                              </div>
-                              <span className="truncate text-sm font-medium">{isSelf ? `${m.display_name || m.username} (Вы)` : (m.display_name || m.username)}</span>
-                              {m.is_bot && (
-                                <span
-                                  data-testid={`bot-badge-${m.username}`}
-                                  className="shrink-0 rounded bg-emerald-600/25 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-emerald-300"
-                                >
-                                  BOT
-                                </span>
-                              )}
-                              {m.online && m.platforms?.includes("desktop") && (
-                                <span title="Компьютер / Браузер" className="shrink-0 text-zinc-400">
-                                  <Monitor className="h-3 w-3" />
-                                </span>
-                              )}
-                              {m.online && m.platforms?.includes("mobile") && (
-                                <span title="Мобильное устройство" className="shrink-0 text-zinc-400">
-                                  <Smartphone className="h-3 w-3" />
-                                </span>
-                              )}
-                              {m.status_text && (
-                                <span
-                                  style={{ backgroundColor: m.status_color || "#5865F2" }}
-                                  className="shrink-0 max-w-[110px] truncate rounded-full px-2 py-0.5 text-[10px] font-semibold text-white"
-                                >
-                                  {m.status_text}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          {!isSelf && !m.is_bot && callStatus === "idle" && (
-                            <div className="flex items-center gap-1 ml-1" onClick={(e) => e.stopPropagation()}>
-                              <button
-                                data-testid={`call-audio-${m.username}`}
-                                onClick={() => startCall(m.user_id, false)}
-                                title={m.online ? "Аудиозвонок" : "Позвонить (офлайн — отправит push)"}
-                                className={`rounded p-1 hover:bg-zinc-700 hover:text-emerald-400 ${m.online ? "text-zinc-400" : "text-zinc-500"}`}
-                              >
-                                <Phone className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                data-testid={`call-video-${m.username}`}
-                                onClick={() => startCall(m.user_id, true)}
-                                title={m.online ? "Видеозвонок" : "Видеозвонок (офлайн — отправит push)"}
-                                className={`rounded p-1 hover:bg-zinc-700 hover:text-indigo-400 ${m.online ? "text-zinc-400" : "text-zinc-500"}`}
-                              >
-                                <Video className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            }
-
-            return (
-              <div
-                key="tamagotchi"
-                data-testid="section-tamagotchi"
-                draggable
-                onDragStart={onDragStart}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={onDropSection}
-                className="shrink-0 border-t border-zinc-800 p-2 cursor-grab active:cursor-grabbing"
-              >
-                <TamagotchiPet
-                  lastMessageAt={lastMessageAt}
-                  scared={peeActive || doodooActive || megadoodooActive}
-                  wsConnected={wsConnected}
-                  pingMs={pingMs}
-                  serverLoadHigh={Boolean(serverMetrics?.load_high)}
-                  onClick={() => setShowMonitor(true)}
-                />
-              </div>
-            );
-          })}
-        </div>
-      </aside>
-
-      {/* Resizable Sidebar Border */}
-      <div
-        data-testid="sidebar-resizer"
-        title="Потяните, чтобы изменить ширину панели"
-        onMouseDown={(e) => {
+      <AppSidebar
+        username={session.username}
+        userId={session.userId}
+        userRole={session.role}
+        isStagingHost={isStagingHost}
+        wsConnected={wsConnected}
+        showReconnectingBanner={showReconnectingBanner}
+        mobileMenuOpen={mobileMenuOpen}
+        sidebarSide={sidebarSide}
+        sidebarWidth={sidebarWidth}
+        sidebarOrder={sidebarOrder}
+        dragSection={dragSection}
+        myPresenceStatus={myPresenceStatus}
+        channels={channels}
+        activeChannelId={activeChannelId}
+        unreadByChannel={unreadByChannel}
+        members={members}
+        callStatus={callStatus}
+        lastMessageAt={lastMessageAt}
+        petScared={peeActive || doodooActive || megadoodooActive}
+        pingMs={pingMs}
+        serverLoadHigh={Boolean(serverMetrics?.load_high)}
+        onCloseMobileMenu={() => setMobileMenuOpen(false)}
+        onSwapSidebarSide={() => {
+          const next = sidebarSide === "left" ? "right" : "left";
+          setSidebarSide(next);
+          try {
+            localStorage.setItem("hc_sidebar_side", next);
+          } catch {}
+        }}
+        onOpenSettings={(tab) => {
+          setSettingsInitialTab(tab);
+          setShowSettings(true);
+        }}
+        onPresenceChange={(st) => {
+          setMyPresenceStatus(st);
+          sendWsEvent(wsRef.current, "presence.status", { status: st });
+        }}
+        onDragSectionStart={(sec) => setDragSection(sec)}
+        onDropSection={(sec) => {
+          if (!dragSection || dragSection === sec) return;
+          setSidebarOrder((prev) => {
+            const next = [...prev];
+            const fromIdx = next.indexOf(dragSection);
+            const toIdx = next.indexOf(sec);
+            if (fromIdx === -1 || toIdx === -1) return prev;
+            next.splice(fromIdx, 1);
+            next.splice(toIdx, 0, dragSection);
+            try {
+              localStorage.setItem("hc_sidebar_order", JSON.stringify(next));
+            } catch {}
+            return next;
+          });
+          setDragSection(null);
+        }}
+        onCreateChannel={async () => {
+          const name = prompt("Название канала:");
+          if (name?.trim()) {
+            await apiFetch("/api/channels", { method: "POST", body: JSON.stringify({ name: name.trim() }) });
+            await refreshChannels();
+          }
+        }}
+        onSelectChannel={(channelId) => {
+          setActiveChannelId(channelId);
+          setUnreadBelow(0);
+          setUnreadByChannel((prev) => ({ ...prev, [channelId]: 0 }));
+          isAtBottomRef.current = true;
+          setIsAtBottom(true);
+          bcRef.current?.postMessage({ type: "channel", channelId });
+          loadChannelMessages(channelId, 0).catch(() => {});
+          setTimeout(() => {
+            if (feedRef.current) feedRef.current.scrollTop = feedRef.current.scrollHeight;
+          }, 40);
+        }}
+        onEditChannel={(c) => {
+          setEditingChannel(c);
+          setEditChannelName(c.name);
+          setEditChannelAllowed(c.allowed_users || []);
+        }}
+        onOpenBoard={() => setShowBoard(true)}
+        onOpenKanban={() => setShowKanban(true)}
+        onCreateInvite={async () => {
+          const res = await apiFetch("/api/invites", { method: "POST" });
+          setInviteModalCode(res.invite_code);
+        }}
+        onOpenProfile={(m) => setProfileModalUser(m)}
+        onStartCall={(uid, video) => void startCall(uid, video)}
+        onContextMenu={(menu) => setContextMenu(menu)}
+        onOpenMonitor={() => setShowMonitor(true)}
+        onStartWidthResize={(e) => {
           e.preventDefault();
           const startX = e.clientX;
           const startW = sidebarWidth;
-          const onMove = (ev: MouseEvent) => {
-            const dx = sidebarSide === "right" ? startX - ev.clientX : ev.clientX - startX;
-            const next = Math.max(200, Math.min(480, startW + dx));
-            setSidebarWidth(next);
-          };
-          const onUp = () => {
-            window.removeEventListener("mousemove", onMove);
-            window.removeEventListener("mouseup", onUp);
-            setSidebarWidth((w) => {
-              try { localStorage.setItem("hc_sidebar_width", String(w)); } catch {}
-              return w;
-            });
-          };
-          window.addEventListener("mousemove", onMove);
-          window.addEventListener("mouseup", onUp);
+          startDragResize(
+            (ev) => {
+              const dx = sidebarSide === "right" ? startX - ev.clientX : ev.clientX - startX;
+              setSidebarWidth(Math.max(200, Math.min(480, startW + dx)));
+            },
+            () => {
+              setSidebarWidth((w) => {
+                try {
+                  localStorage.setItem("hc_sidebar_width", String(w));
+                } catch {}
+                return w;
+              });
+            },
+          );
         }}
-        className="hidden md:block w-1.5 shrink-0 cursor-col-resize bg-transparent hover:bg-indigo-500/60 transition-colors"
       />
 
       {/* Main Column */}
@@ -5904,119 +5426,40 @@ export default function HyperCordPage() {
           </div>
         )}
 
-        {/* Top Header */}
-        <header className="sticky top-0 z-30 flex h-12 shrink-0 items-center justify-between border-b border-zinc-800 bg-[#313338]/95 px-3 md:px-4 gap-2 backdrop-blur-sm">
-          <div className="flex items-center gap-2 font-semibold min-w-0">
-            <button
-              data-testid="mobile-menu-btn"
-              onClick={() => setMobileMenuOpen((v) => !v)}
-              className="rounded p-1.5 text-zinc-300 hover:bg-zinc-700 md:hidden"
-              title="Меню"
-            >
-              <Menu className="h-5 w-5" />
-            </button>
-            <Hash className="h-4 w-4 shrink-0 text-zinc-400" />
-            <span className="truncate">{channels.find((c) => c.channel_id === activeChannelId)?.name || "общий"}</span>
-          </div>
-          <div className="flex items-center gap-2 shrink-0 relative">
-            <button
-              data-testid="media-player-btn"
-              onClick={() => setShowMediaPlayer((v) => !v)}
-              title="Общий плеер (YouTube / mp3)"
-              className={`flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition ${
-                showMediaPlayer ? "bg-indigo-600 text-white" : "text-zinc-300 hover:bg-zinc-700 hover:text-white"
-              }`}
-            >
-              <Music className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Плеер</span>
-            </button>
-            <button
-              data-testid="files-drawer-btn"
-              onClick={() => setShowFilesDrawer((v) => !v)}
-              title="Файлы"
-              className={`flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition ${
-                showFilesDrawer ? "bg-indigo-600 text-white" : "text-zinc-300 hover:bg-zinc-700 hover:text-white"
-              }`}
-            >
-              <FolderOpen className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Файлы</span>
-            </button>
-            <button
-              onClick={() => setShowPinnedModal(true)}
-              title="Закреплённые сообщения"
-              className="relative rounded p-1.5 text-zinc-400 hover:bg-zinc-700 hover:text-white"
-            >
-              <Pin className="h-4 w-4" />
-              {pinnedMsgs.length > 0 && (
-                <span className="absolute -right-1 -top-1 rounded-full bg-indigo-600 px-1 text-[10px] text-white">
-                  {pinnedMsgs.length}
-                </span>
-              )}
-            </button>
-            <div className="relative flex items-center gap-1">
-              <div className="relative">
-                <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-400" />
-                <input
-                  value={searchQuery}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setSearchQuery(val);
-                    setSearchMatchIdx(0);
-                    pendingSearchJumpRef.current = Boolean(val.trim());
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && searchMatches.length > 0) {
-                      e.preventDefault();
-                      const nextIdx = (searchMatchIdx + 1) % searchMatches.length;
-                      setSearchMatchIdx(nextIdx);
-                      jumpToMessage(searchMatches[searchMatches.length - 1 - nextIdx].message_id);
-                    }
-                  }}
-                  placeholder="Поиск..."
-                  className="w-28 sm:w-44 rounded-md border border-zinc-700 bg-[#1e1f22] py-1 pl-8 pr-2 text-xs text-zinc-100 outline-none focus:border-indigo-500"
-                />
-              </div>
-              {searchQuery.trim() && (
-                <div className="flex items-center gap-0.5 rounded-md border border-zinc-700 bg-[#1e1f22] px-1.5 py-0.5 text-[11px] text-zinc-300">
-                  <span>{searchMatches.length > 0 ? `${searchMatchIdx + 1}/${searchMatches.length}` : "0/0"}</span>
-                  {searchMatches.length > 0 && (
-                    <>
-                      <button
-                        onClick={() => {
-                          const nextIdx = (searchMatchIdx + 1) % searchMatches.length;
-                          setSearchMatchIdx(nextIdx);
-                          jumpToMessage(searchMatches[searchMatches.length - 1 - nextIdx].message_id);
-                        }}
-                        title="Предыдущее совпадение"
-                        className="rounded p-0.5 hover:bg-zinc-700"
-                      >
-                        <ChevronUp className="h-3 w-3" />
-                      </button>
-                      <button
-                        onClick={() => {
-                          const nextIdx = (searchMatchIdx - 1 + searchMatches.length) % searchMatches.length;
-                          setSearchMatchIdx(nextIdx);
-                          jumpToMessage(searchMatches[searchMatches.length - 1 - nextIdx].message_id);
-                        }}
-                        title="Следующее совпадение"
-                        className="rounded p-0.5 hover:bg-zinc-700"
-                      >
-                        <ChevronDown className="h-3 w-3" />
-                      </button>
-                    </>
-                  )}
-                  <button
-                    onClick={() => { setSearchQuery(""); setSearchMatchIdx(0); }}
-                    title="Сбросить поиск"
-                    className="rounded p-0.5 text-zinc-400 hover:bg-zinc-700 hover:text-white"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </header>
+        <ChatHeader
+          channelName={channels.find((c) => c.channel_id === activeChannelId)?.name || "общий"}
+          showMediaPlayer={showMediaPlayer}
+          showFilesDrawer={showFilesDrawer}
+          pinnedCount={pinnedMsgs.length}
+          searchQuery={searchQuery}
+          searchMatchCount={searchMatches.length}
+          searchMatchIdx={searchMatchIdx}
+          onOpenMobileMenu={() => setMobileMenuOpen((v) => !v)}
+          onToggleMediaPlayer={() => setShowMediaPlayer((v) => !v)}
+          onToggleFilesDrawer={() => setShowFilesDrawer((v) => !v)}
+          onOpenPinnedModal={() => setShowPinnedModal(true)}
+          onSearchChange={(val) => {
+            setSearchQuery(val);
+            setSearchMatchIdx(0);
+            pendingSearchJumpRef.current = Boolean(val.trim());
+          }}
+          onSearchPrev={() => {
+            if (searchMatches.length === 0) return;
+            const nextIdx = (searchMatchIdx + 1) % searchMatches.length;
+            setSearchMatchIdx(nextIdx);
+            jumpToMessage(searchMatches[searchMatches.length - 1 - nextIdx].message_id);
+          }}
+          onSearchNext={() => {
+            if (searchMatches.length === 0) return;
+            const nextIdx = (searchMatchIdx - 1 + searchMatches.length) % searchMatches.length;
+            setSearchMatchIdx(nextIdx);
+            jumpToMessage(searchMatches[searchMatches.length - 1 - nextIdx].message_id);
+          }}
+          onSearchClear={() => {
+            setSearchQuery("");
+            setSearchMatchIdx(0);
+          }}
+        />
 
         {/* Shared Media Player (Audio / Video / YouTube) */}
         {showMediaPlayer && (
@@ -6039,125 +5482,22 @@ export default function HyperCordPage() {
           />
         )}
 
-        {/* Files Right-Side Panel with Search, Filters & List/Tile Toggle */}
         {showFilesDrawer && (
-          <div
-            data-testid="files-drawer"
-            className="animate-drawer-right fixed right-0 top-12 bottom-0 z-40 flex w-80 sm:w-96 flex-col border-l border-zinc-800 bg-[#2b2d31] p-4 shadow-2xl"
-          >
-            <div className="mb-3 flex items-center justify-between">
-              <span className="text-xs font-bold uppercase text-zinc-300">Файлы в чате</span>
-              <div className="flex items-center gap-1">
-                <button
-                  data-testid="files-view-list"
-                  onClick={() => setFilesViewMode("list")}
-                  title="Список"
-                  className={`rounded p-1 ${filesViewMode === "list" ? "bg-indigo-600 text-white" : "bg-[#1e1f22] text-zinc-400 hover:text-white"}`}
-                >
-                  <List className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  data-testid="files-view-grid"
-                  onClick={() => setFilesViewMode("grid")}
-                  title="Плитка"
-                  className={`rounded p-1 ${filesViewMode === "grid" ? "bg-indigo-600 text-white" : "bg-[#1e1f22] text-zinc-400 hover:text-white"}`}
-                >
-                  <LayoutGrid className="h-3.5 w-3.5" />
-                </button>
-                <button onClick={() => setShowFilesDrawer(false)} className="ml-1 rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-white">
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-            <input
-              data-testid="files-search-input"
-              value={filesSearch}
-              onChange={(e) => setFilesSearch(e.target.value)}
-              placeholder="Поиск по файлам..."
-              className="mb-2 w-full rounded-md border border-zinc-700 bg-[#1e1f22] px-2.5 py-1.5 text-xs text-white outline-none focus:border-indigo-500"
-            />
-            <div className="mb-3 flex flex-wrap items-center gap-1.5">
-              {(["all", "image", "doc", "media"] as const).map((flt) => (
-                <button
-                  key={flt}
-                  onClick={() => setFilesFilter(flt)}
-                  className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                    filesFilter === flt ? "bg-indigo-600 text-white" : "bg-[#1e1f22] text-zinc-400 hover:text-white"
-                  }`}
-                >
-                  {flt === "all" ? "Все" : flt === "image" ? "Картинки" : flt === "doc" ? "Документы" : "Аудио/Видео"}
-                </button>
-              ))}
-            </div>
-            <div className={`flex-1 overflow-y-auto ${filesViewMode === "grid" ? "grid grid-cols-2 gap-2 content-start" : "space-y-1.5"}`}>
-              {(() => {
-                const fileMsgs = messages.filter((m) => {
-                  if (!m.file_blob_id) return false;
-                  const name = (m.file_name || "").toLowerCase();
-                  if (filesSearch && !name.includes(filesSearch.toLowerCase())) return false;
-                  if (filesFilter === "image") return isImageName(m.file_name);
-                  if (filesFilter === "media") return /\.(mp3|wav|ogg|mp4|webm|mov)$/i.test(name);
-                  if (filesFilter === "doc") return !isImageName(m.file_name) && !/\.(mp3|wav|ogg|mp4|webm|mov)$/i.test(name);
-                  return true;
-                });
-                if (fileMsgs.length === 0) {
-                  return <div className="col-span-2 py-6 text-center text-xs text-zinc-500">Файлы не найдены</div>;
-                }
-                return fileMsgs.map((fm) => {
-                  const isDel = allFilesDeleted || deletedBlobIds.has(fm.file_blob_id!);
-                  if (filesViewMode === "grid") {
-                    return (
-                      <div key={fm.message_id} data-testid="files-grid-item" className="flex flex-col justify-between rounded-lg border border-zinc-700/70 bg-[#1e1f22] p-2 text-xs">
-                        <div className="mb-1.5 flex h-20 items-center justify-center overflow-hidden rounded bg-zinc-900">
-                          {isImageName(fm.file_name) && !isDel ? (
-                            <FileGridThumb msg={fm} loader={() => fetchDecryptedFile(fm)} />
-                          ) : (
-                            <FolderOpen className="h-6 w-6 text-zinc-500" />
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="truncate font-medium text-zinc-200" title={fm.file_name}>{fm.file_name}</div>
-                          <div className="text-[10px] text-zinc-500">{formatBytes(fm.file_size)}</div>
-                          {isDel && <div className="text-[10px] text-rose-400">Файл удалён</div>}
-                        </div>
-                        <div className="mt-1.5 flex items-center gap-1">
-                          <button onClick={() => jumpToMessage(fm.message_id, fm.channel_id)} className="flex-1 rounded bg-zinc-700 px-1.5 py-0.5 text-[10px] text-zinc-200 hover:bg-zinc-600">
-                            Чат
-                          </button>
-                          {!isDel && (
-                            <button onClick={() => saveFileAs(fm)} className="flex-1 rounded bg-indigo-600 px-1.5 py-0.5 text-[10px] text-white hover:bg-indigo-500">
-                              Скачать
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  }
-                  return (
-                    <div key={fm.message_id} data-testid="files-list-item" className="flex items-center justify-between gap-2 rounded-lg border border-zinc-700/70 bg-[#1e1f22] px-3 py-2 text-xs">
-                      <div className="min-w-0 flex-1">
-                        <div className="font-medium text-zinc-200 truncate" title={fm.file_name}>{fm.file_name}</div>
-                        <div className="text-[10px] text-zinc-500">
-                          {formatBytes(fm.file_size)}
-                          {isDel && <span className="ml-2 text-rose-400">(Файл удалён)</span>}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button onClick={() => jumpToMessage(fm.message_id, fm.channel_id)} className="rounded bg-zinc-700 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-600">
-                          К сообщению
-                        </button>
-                        {!isDel && (
-                          <button onClick={() => saveFileAs(fm)} className="rounded bg-indigo-600 px-2 py-0.5 text-[11px] text-white hover:bg-indigo-500">
-                            Скачать
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                });
-              })()}
-            </div>
-          </div>
+          <FilesPanel
+            messages={messages}
+            filesViewMode={filesViewMode}
+            filesSearch={filesSearch}
+            filesFilter={filesFilter}
+            allFilesDeleted={allFilesDeleted}
+            deletedBlobIds={deletedBlobIds}
+            onChangeViewMode={setFilesViewMode}
+            onChangeSearch={setFilesSearch}
+            onChangeFilter={setFilesFilter}
+            onJumpToMessage={jumpToMessage}
+            onFetchDecryptedFile={fetchDecryptedFile}
+            onSaveFileAs={saveFileAs}
+            onClose={() => setShowFilesDrawer(false)}
+          />
         )}
 
         {/* Pinned Message Banner (hidden during active call!) */}
@@ -6179,523 +5519,70 @@ export default function HyperCordPage() {
           </div>
         )}
 
-        {/* Active Call Stage (Docked or Floating PiP Window) */}
-        {callStatus !== "idle" && (
-          <div
-            data-testid="active-call-stage"
-            data-floating={floatingCall ? "true" : "false"}
-            style={floatingCall ? { right: floatingPos.x, bottom: floatingPos.y } : undefined}
-            className={
-              floatingCall
-                ? "fixed z-40 w-80 sm:w-96 rounded-2xl border border-zinc-700 bg-[#111214]/95 p-3 shadow-2xl backdrop-blur"
-                : "relative border-b border-zinc-800 bg-[#111214] p-3"
-            }
-          >
-            <div
-              onMouseDown={
-                floatingCall
-                  ? (e) => {
-                      const sx = e.clientX;
-                      const sy = e.clientY;
-                      const start = { ...floatingPos };
-                      const onMove = (ev: MouseEvent) => {
-                        setFloatingPos({
-                          x: Math.max(8, start.x - (ev.clientX - sx)),
-                          y: Math.max(8, start.y - (ev.clientY - sy)),
-                        });
-                      };
-                      const onUp = () => {
-                        window.removeEventListener("mousemove", onMove);
-                        window.removeEventListener("mouseup", onUp);
-                      };
-                      window.addEventListener("mousemove", onMove);
-                      window.addEventListener("mouseup", onUp);
-                    }
-                  : undefined
-              }
-              className={`mb-2 flex items-center justify-between text-xs text-zinc-400 ${floatingCall ? "cursor-move" : ""}`}
-            >
-              <span className="flex items-center gap-1.5 font-medium text-emerald-400">
-                <span className={`h-2 w-2 rounded-full ${callStatus === "connected" ? "bg-emerald-500" : "bg-amber-400 animate-pulse"}`} />
-                {callStatus === "calling"
-                  ? "Вызов..."
-                  : callStatus === "ringing"
-                  ? "Входящий..."
-                  : mediaE2eeActive
-                  ? "Звонок (E2EE Media v4 + DTLS-SRTP)"
-                  : mediaE2EEForCallRef.current
-                    ? "Звонок (проверка E2EE + DTLS-SRTP)"
-                    : "Звонок (DTLS-SRTP)"}
-              </span>
-              <div className="flex items-center gap-2 text-[11px] text-zinc-400">
-                <span>ICE: {iceState}</span>
-                {(iceState === "checking" || iceState === "disconnected" || iceState === "failed") && (
-                  <button
-                    onClick={async () => {
-                      const pc = pcRef.current;
-                      if (!pc) return;
-                      try {
-                        pc.restartIce();
-                        const offer = await pc.createOffer({ iceRestart: true });
-                        await pc.setLocalDescription(offer);
-                        sendEncryptedSignal({ kind: "call.offer", sdp: offer.sdp, sdpType: offer.type, video: camOn || screenOnRef.current });
-                      } catch {}
-                    }}
-                    className="rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-amber-300 hover:bg-zinc-700"
-                  >
-                    Переподключить ICE
-                  </button>
-                )}
-                {callStatus === "connected" && (
-                  <span data-testid="call-timer" className="rounded bg-zinc-800/90 px-2 py-0.5 font-mono text-xs font-semibold text-emerald-300">
-                    {formatDuration(callElapsedSec)}
-                  </span>
-                )}
-                <button
-                  data-testid="floating-call-btn"
-                  onClick={async () => {
-                    // 1) Native Android Picture-in-Picture
-                    const android = getAndroidBridge() as (ReturnType<typeof getAndroidBridge> & { enterPip?: () => void }) | null;
-                    if (android?.enterPip) {
-                      android.enterPip();
-                      setFloatingCall(true);
-                      return;
-                    }
-                    // 2) Native Windows WebView2 Always-on-Top Mini Window
-                    const wv = (window as unknown as { chrome?: { webview?: { postMessage?: (m: unknown) => void } } }).chrome?.webview;
-                    if (wv?.postMessage) {
-                      const next = !floatingCall;
-                      wv.postMessage({ type: "pip.toggle", active: next });
-                      setFloatingCall(next);
-                      return;
-                    }
-                    // 3) Desktop Browser OS-level Picture-in-Picture for active video
-                    if (typeof document !== "undefined" && document.pictureInPictureEnabled) {
-                      try {
-                        if (document.pictureInPictureElement) {
-                          await document.exitPictureInPicture();
-                          setFloatingCall(false);
-                          return;
-                        }
-                        const vid = document.querySelector('[data-testid="call-stage"] video') as HTMLVideoElement | null;
-                        if (vid && vid.readyState >= 1 && vid.videoWidth > 0) {
-                          await vid.requestPictureInPicture();
-                          return;
-                        }
-                      } catch {}
-                    }
-                    // 4) Fallback compact in-app floating call window
-                    setFloatingCall((v) => !v);
-                  }}
-                  title={floatingCall ? "Закрепить обратно" : "Картинка в картинке (PiP)"}
-                  className="rounded p-1 text-zinc-300 hover:bg-zinc-800 hover:text-white"
-                >
-                  <PictureInPicture2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
-            <div
-              data-testid="call-connection-status"
-              role="status"
-              className={`mb-2 rounded-md border px-2.5 py-1.5 text-[11px] ${
-                callConnectionInfo.tone === "good"
-                  ? "border-emerald-800/70 bg-emerald-950/30 text-emerald-200"
-                  : callConnectionInfo.tone === "error"
-                    ? "border-rose-800/70 bg-rose-950/30 text-rose-200"
-                    : callConnectionInfo.tone === "warning"
-                      ? "border-amber-800/70 bg-amber-950/30 text-amber-200"
-                      : "border-zinc-700 bg-zinc-900/70 text-zinc-300"
-              }`}
-            >
-              <span className="font-semibold">{callConnectionInfo.label}</span>
-              <span className="ml-1.5">{callConnectionInfo.hint}</span>
-            </div>
-            <div style={{ height: floatingCall ? 150 : callStageHeight }} className="flex gap-2">
-              {remoteStreams.map((rs, idx) => {
-                const hasVideo = rs.stream.getVideoTracks().some((t) => t.readyState === "live");
-                const peerMember = peerUserIdRef.current ? memberMap[peerUserIdRef.current] : undefined;
-                const peerName = peerMember?.display_name || peerMember?.username || "Собеседник";
-                const lbl = idx === 0 ? peerName : `Экран (${peerName})`;
-                const peerPref = peerUserIdRef.current ? streamAudioPrefs[peerUserIdRef.current] : undefined;
-                const streamPref = streamAudioPrefs[rs.id];
-                const effMuted = Boolean(streamPref?.muted || (idx === 0 && peerPref?.muted));
-                const effVol = streamPref?.volume ?? (idx === 0 ? peerPref?.volume : undefined) ?? 1;
-                const rxDebug = [
-                  streamStats.inRes || "",
-                  `${streamStats.inFps} FPS`,
-                  `${streamStats.inBitrateMbps} Mbps`,
-                  streamStats.inCodec || "",
-                  `${streamStats.rttMs ?? pingMs} ms`,
-                ].filter(Boolean).join(" • ");
-                return hasVideo ? (
-                  <div
-                    key={rs.id}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      setAudioContextMenu({ x: e.clientX, y: e.clientY, targetId: rs.id, label: lbl });
-                    }}
-                    className="relative flex-1 overflow-hidden rounded-lg bg-black"
-                  >
-                    <VideoTile
-                      stream={rs.stream}
-                      mirror={false}
-                      muted={effMuted}
-                      volume={effVol}
-                      audioOutputId={clientSettings.audioOutputId}
-                      label={lbl}
-                      statsText={rxDebug}
-                      onFullscreen={() => setFullscreenStream(rs.stream)}
-                    />
-                  </div>
-                ) : (
-                  <AudioStreamTile
-                    key={rs.id}
-                    stream={rs.stream}
-                    muted={effMuted}
-                    volume={effVol}
-                    avatarUrl={peerMember?.avatar_url}
-                    audioOutputId={clientSettings.audioOutputId}
-                    label={lbl}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      setAudioContextMenu({ x: e.clientX, y: e.clientY, targetId: rs.id, label: lbl });
-                    }}
-                  />
-                );
-              })}
-              {screenOn && screenStream && screenStream.getVideoTracks().some((t) => t.readyState === "live") && (
-                <div className="relative flex-1 overflow-hidden rounded-lg bg-black">
-                  <VideoTile
-                    stream={screenStream}
-                    mirror={false}
-                    muted={true}
-                    label="Ваш экран"
-                    statsText={[
-                      streamStats.outRes || "",
-                      `${streamStats.outFps} FPS`,
-                      `${streamStats.outBitrateMbps} Mbps`,
-                      streamStats.outCodec || clientSettings.videoCodec,
-                      streamStats.encoder || "",
-                      `${streamStats.rttMs ?? pingMs} ms`,
-                    ].filter(Boolean).join(" • ")}
-                    onFullscreen={() => setFullscreenStream(screenStream)}
-                  />
-                </div>
-              )}
-              {camOn && localStream && localStream.getVideoTracks().some((t) => t.readyState === "live") && (
-                <div
-                  style={{
-                    backgroundColor: clientSettings.callBgColor || "#000000",
-                    backgroundImage: clientSettings.callBgImage ? `url(${clientSettings.callBgImage})` : undefined,
-                    backgroundSize: "cover",
-                    backgroundPosition: "center",
-                    borderColor: clientSettings.callBorderColor || "#5865F2",
-                  }}
-                  className={`relative w-52 overflow-hidden rounded-lg border-2 transition-shadow ${
-                    micLevel > 12 ? "ring-2 ring-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.45)]" : ""
-                  }`}
-                >
-                  <VideoTile
-                    stream={localStream}
-                    mirror={true}
-                    label="Вы"
-                    onFullscreen={() => setFullscreenStream(localStream)}
-                  />
-                </div>
-              )}
-              {remoteStreams.length === 0 && !screenStream && !(camOn && localStream) && (
-                <div className="flex flex-1 items-center justify-center rounded-lg bg-zinc-900/80 text-xs text-zinc-400">
-                  Ожидание медиапотока...
-                </div>
-              )}
-            </div>
-            <div className="mt-2 flex items-center justify-center gap-2">
-              <button
-                data-testid="toggle-mic-btn"
-                onClick={toggleMic}
-                className={`relative overflow-hidden rounded-full p-2.5 ${micOn ? "bg-zinc-700" : "bg-rose-600"}`}
-              >
-                {micOn && (
-                  <div
-                    data-testid="mic-level-fill"
-                    style={{ height: `${Math.max(8, micLevel)}%` }}
-                    className="pointer-events-none absolute inset-x-0 bottom-0 overflow-hidden transition-all duration-100"
-                  >
-                    <svg viewBox="0 0 120 20" preserveAspectRatio="none" className="h-2 w-[200%] animate-water-wave fill-emerald-400/70">
-                      <path d="M0 10 Q 15 0 30 10 T 60 10 T 90 10 T 120 10 L 120 20 L 0 20 Z" />
-                    </svg>
-                    <div className="h-full w-full bg-emerald-400/60" />
-                  </div>
-                )}
-                <span className="relative z-10">{micOn ? <Mic className="h-4 w-4" /> : <MicOff className="h-4 w-4" />}</span>
-              </button>
-              <button data-testid="toggle-cam-btn" onClick={toggleCam} className={`rounded-full p-2.5 ${camOn ? "bg-indigo-600" : "bg-zinc-700"}`}>
-                {camOn ? <Video className="h-4 w-4" /> : <VideoOff className="h-4 w-4" />}
-              </button>
-              <div className="relative flex items-center">
-                <button data-testid="toggle-screen-btn" onClick={toggleScreenShare} className={`rounded-l-full p-2.5 ${screenOn ? "bg-emerald-600" : "bg-zinc-700"}`}>
-                  <Monitor className="h-4 w-4" />
-                </button>
-                <button
-                  data-testid="stream-settings-btn"
-                  onClick={() => setShowStreamSettings((v) => !v)}
-                  title="Устройства и настройки трансляции"
-                  aria-expanded={showStreamSettings}
-                  className="rounded-r-full border-l border-zinc-800 bg-zinc-700 p-2.5 hover:bg-zinc-600"
-                >
-                  <Sliders className="h-4 w-4" />
-                </button>
-                {showStreamSettings && (
-                  <div
-                    data-testid="stream-settings-popover"
-                    className="absolute bottom-12 left-1/2 z-50 max-h-[75vh] w-80 -translate-x-1/2 space-y-2.5 overflow-y-auto rounded-xl border border-zinc-700 bg-[#2b2d31] p-3 text-xs shadow-2xl"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold uppercase text-zinc-400 text-[11px]">Устройства и трансляция</span>
-                      <button onClick={() => setShowStreamSettings(false)}><X className="h-3.5 w-3.5 text-zinc-400" /></button>
-                    </div>
-                    <div className="space-y-2 border-b border-zinc-700 pb-2.5">
-                      <div>
-                        <label htmlFor="call-audio-input" className="mb-0.5 block text-[10px] text-zinc-400">Микрофон</label>
-                        <select
-                          id="call-audio-input"
-                          data-testid="call-audio-input"
-                          value={clientSettings.audioInputId}
-                          onChange={(event) => void changeCallInputDevice("audioinput", event.target.value)}
-                          className="w-full rounded border border-zinc-700 bg-[#1e1f22] px-2 py-1 text-white"
-                        >
-                          {clientSettings.audioInputId && !callInputDevices.some((device) =>
-                            device.kind === "audioinput" && device.deviceId === clientSettings.audioInputId,
-                          ) && <option value={clientSettings.audioInputId}>Ранее выбранный микрофон недоступен</option>}
-                          <option value="">Микрофон по умолчанию</option>
-                          {callInputDevices.filter((device) => device.kind === "audioinput").map((device, index) => (
-                            <option key={`${device.deviceId}:${index}`} value={device.deviceId}>
-                              {device.label || `Микрофон ${index + 1}`}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label htmlFor="call-video-input" className="mb-0.5 block text-[10px] text-zinc-400">Камера</label>
-                        <select
-                          id="call-video-input"
-                          data-testid="call-video-input"
-                          value={clientSettings.videoInputId}
-                          onChange={(event) => void changeCallInputDevice("videoinput", event.target.value)}
-                          className="w-full rounded border border-zinc-700 bg-[#1e1f22] px-2 py-1 text-white"
-                        >
-                          {clientSettings.videoInputId && !callInputDevices.some((device) =>
-                            device.kind === "videoinput" && device.deviceId === clientSettings.videoInputId,
-                          ) && <option value={clientSettings.videoInputId}>Ранее выбранная камера недоступна</option>}
-                          <option value="">Камера по умолчанию</option>
-                          {callInputDevices.filter((device) => device.kind === "videoinput").map((device, index) => (
-                            <option key={`${device.deviceId}:${index}`} value={device.deviceId}>
-                              {device.label || `Камера ${index + 1}`}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      {callDeviceError ? (
-                        <p role="status" className="text-[10px] text-amber-300">{callDeviceError}</p>
-                      ) : (
-                        <p className="text-[10px] text-zinc-500">
-                          Если разрешение ещё не выдано, названия устройств могут быть скрыты браузером. Выбор сохраняется только на этом устройстве.
-                        </p>
-                      )}
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="block text-[10px] text-zinc-400 mb-0.5">Разрешение</label>
-                        <select
-                          value={clientSettings.screenResolution}
-                          onChange={(e) => {
-                            const next = { ...clientSettings, screenResolution: e.target.value as ClientSettings["screenResolution"] };
-                            setClientSettings(next);
-                            localStorage.setItem("hc_client_settings", JSON.stringify(next));
-                            applyLiveCallSettings(clientSettings, next);
-                          }}
-                          className="w-full rounded border border-zinc-700 bg-[#1e1f22] px-2 py-1 text-white"
-                        >
-                          <option value="720p">720p</option>
-                          <option value="1080p">1080p</option>
-                          <option value="1440p">1440p</option>
-                          <option value="4k">4K</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-[10px] text-zinc-400 mb-0.5">FPS</label>
-                        <select
-                          value={clientSettings.screenFps}
-                          onChange={(e) => {
-                            const next = { ...clientSettings, screenFps: e.target.value as ClientSettings["screenFps"] };
-                            setClientSettings(next);
-                            localStorage.setItem("hc_client_settings", JSON.stringify(next));
-                            applyLiveCallSettings(clientSettings, next);
-                          }}
-                          className="w-full rounded border border-zinc-700 bg-[#1e1f22] px-2 py-1 text-white"
-                        >
-                          <option value="15">15</option>
-                          <option value="30">30</option>
-                          <option value="60">60</option>
-                          <option value="120">120</option>
-                          <option value="144">144</option>
-                          <option value="240">240</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-[10px] text-zinc-400 mb-0.5">Кодек</label>
-                        <select
-                          value={clientSettings.mediaE2EE ? "VP8" : clientSettings.videoCodec}
-                          disabled={clientSettings.mediaE2EE}
-                          onChange={(e) => {
-                            const next = { ...clientSettings, videoCodec: e.target.value as ClientSettings["videoCodec"] };
-                            setClientSettings(next);
-                            localStorage.setItem("hc_client_settings", JSON.stringify(next));
-                            applyLiveCallSettings(clientSettings, next);
-                          }}
-                          className="w-full rounded border border-zinc-700 bg-[#1e1f22] px-2 py-1 text-white"
-                        >
-                          <option value="AV1">AV1</option>
-                          <option value="auto">Авто</option>
-                          <option value="H264">H.264</option>
-                          <option value="VP9">VP9</option>
-                          <option value="VP8">VP8</option>
-                        </select>
-                        {clientSettings.mediaE2EE && <p className="mt-1 text-[10px] text-amber-300">Дополнительное E2EE использует VP8; выбор кодека заблокирован до отключения E2EE.</p>}
-                      </div>
-                      <div>
-                        <label className="block text-[10px] text-zinc-400 mb-0.5">Битрейт</label>
-                        <select
-                          value={clientSettings.screenBitrateKbps}
-                          onChange={(e) => {
-                            const next = { ...clientSettings, screenBitrateKbps: e.target.value as ClientSettings["screenBitrateKbps"] };
-                            setClientSettings(next);
-                            localStorage.setItem("hc_client_settings", JSON.stringify(next));
-                            applyLiveCallSettings(clientSettings, next);
-                          }}
-                          className="w-full rounded border border-zinc-700 bg-[#1e1f22] px-2 py-1 text-white"
-                        >
-                          <option value="2500">2.5M</option>
-                          <option value="6000">6M</option>
-                          <option value="15000">15M</option>
-                          <option value="30000">30M</option>
-                          <option value="50000">50M</option>
-                          <option value="100000">100M</option>
-                        </select>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-              {callStatus === "connected" && (
-                <>
-                  <input
-                    ref={p2pInputRef}
-                    type="file"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) sendP2PFile(f);
-                      e.target.value = "";
-                    }}
-                  />
-                  <button
-                    data-testid="p2p-file-btn"
-                    onClick={() => p2pInputRef.current?.click()}
-                    title="Передать файл напрямую (P2P DataChannel)"
-                    className="rounded-full bg-zinc-700 p-2.5 hover:bg-indigo-600"
-                  >
-                    <Paperclip className="h-4 w-4" />
-                  </button>
-                  <button
-                    data-testid="call-soundpad-btn"
-                    onClick={() => setShowSoundpad(true)}
-                    title="Soundpad"
-                    className="rounded-full bg-zinc-700 p-2.5 hover:bg-indigo-600"
-                  >
-                    <Volume2 className="h-4 w-4" />
-                  </button>
-                </>
-              )}
-              <button data-testid="hangup-call" onClick={() => cleanupCall(true)} className="rounded-full bg-rose-600 p-2.5 hover:bg-rose-500">
-                <PhoneOff className="h-4 w-4" />
-              </button>
-            </div>
-            {p2pPendingOffer && (
-              <div data-testid="p2p-confirm-modal" className="mt-2 flex flex-wrap items-center justify-center gap-3 rounded-lg border border-indigo-500/50 bg-[#1e1f22] px-3 py-2 text-xs">
-                <span className="text-zinc-200">
-                  Входящий P2P-файл: <strong>{p2pPendingOffer.name}</strong> ({formatBytes(p2pPendingOffer.size)}). Принять?
-                </span>
-                <div className="flex gap-2">
-                  <button
-                    data-testid="p2p-accept-btn"
-                    onClick={() => p2pReceiverDecisionRef.current?.(true)}
-                    className="rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500"
-                  >
-                    Принять
-                  </button>
-                  <button
-                    data-testid="p2p-reject-btn"
-                    onClick={() => p2pReceiverDecisionRef.current?.(false)}
-                    className="rounded bg-rose-600 px-3 py-1 font-semibold text-white hover:bg-rose-500"
-                  >
-                    Отклонить
-                  </button>
-                </div>
-              </div>
-            )}
-            {(p2pStatus || p2pReceivedFiles.length > 0) && (
-              <div data-testid="p2p-transfer-banner" className="mt-2 flex flex-wrap items-center justify-center gap-2 text-xs text-indigo-300">
-                {p2pStatus && <span>{p2pStatus}</span>}
-                {p2pReceivedFiles.map((receivedFile) => (
-                  <span key={receivedFile.id} className="inline-flex items-center gap-1 rounded bg-emerald-950/70 px-2 py-1 text-emerald-100">
-                    <a
-                      href={receivedFile.url}
-                      download={receivedFile.name}
-                      className="font-semibold hover:underline"
-                    >
-                      Скачать {receivedFile.name} ({formatBytes(receivedFile.size)})
-                    </a>
-                    <button
-                      type="button"
-                      aria-label={`Убрать ${receivedFile.name}`}
-                      title="Убрать из списка загрузок"
-                      onClick={() => setP2pReceivedFiles((existing) => existing.filter((file) => file.id !== receivedFile.id))}
-                      className="rounded px-1 text-emerald-200 hover:bg-emerald-800"
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-            {/* Resizable Call Stage Bottom Border */}
-            <div
-              data-testid="call-stage-resizer"
-              title="Потяните, чтобы изменить высоту области звонка"
-              onMouseDown={(e) => {
-                e.preventDefault();
-                const startY = e.clientY;
-                const startH = callStageHeight;
-                const onMove = (ev: MouseEvent) => {
-                  const next = Math.max(140, Math.min(520, startH + (ev.clientY - startY)));
-                  setCallStageHeight(next);
-                };
-                const onUp = () => {
-                  window.removeEventListener("mousemove", onMove);
-                  window.removeEventListener("mouseup", onUp);
-                  setCallStageHeight((h) => {
-                    try { localStorage.setItem("hc_call_stage_height", String(h)); } catch {}
-                    return h;
-                  });
-                };
-                window.addEventListener("mousemove", onMove);
-                window.addEventListener("mouseup", onUp);
-              }}
-              className="mt-2 h-1.5 w-full cursor-row-resize rounded bg-transparent hover:bg-indigo-500/60 transition-colors"
-            />
-          </div>
-        )}
+        <CallStage
+          callStatus={callStatus}
+          callConnectedAt={callConnectedAt}
+          iceState={iceState}
+          mediaE2eeActive={mediaE2eeActive}
+          mediaE2eePending={mediaE2EEForCallRef.current}
+          callConnectionInfo={callConnectionInfo}
+          floatingCall={floatingCall}
+          floatingPos={floatingPos}
+          callStageHeight={callStageHeight}
+          remoteStreams={remoteStreams}
+          peerUserId={peerUserIdRef.current}
+          memberMap={memberMap}
+          streamAudioPrefs={streamAudioPrefs}
+          streamStats={streamStats}
+          pingMs={pingMs}
+          screenOn={screenOn}
+          screenStream={screenStream}
+          camOn={camOn}
+          micOn={micOn}
+          localStream={localStream}
+          clientSettings={clientSettings}
+          showStreamSettings={showStreamSettings}
+          callInputDevices={callInputDevices}
+          callDeviceError={callDeviceError}
+          p2pPendingOffer={p2pPendingOffer}
+          p2pStatus={p2pStatus}
+          p2pReceivedFiles={p2pReceivedFiles}
+          onSetFloatingCall={setFloatingCall}
+          onSetFloatingPos={setFloatingPos}
+          onSetCallStageHeight={setCallStageHeight}
+          onRestartIce={async () => {
+            const pc = pcRef.current;
+            if (!pc) return;
+            try {
+              pc.restartIce();
+              const offer = await pc.createOffer({ iceRestart: true });
+              await pc.setLocalDescription(offer);
+              sendEncryptedSignal({ kind: "call.offer", sdp: offer.sdp, sdpType: offer.type, video: camOn || screenOnRef.current });
+            } catch {}
+          }}
+          onOpenFullscreen={(s) => setFullscreenStream(s)}
+          onOpenAudioContextMenu={(x, y, targetId, label) => setAudioContextMenu({ x, y, targetId, label })}
+          onToggleMic={toggleMic}
+          onToggleCam={toggleCam}
+          onToggleScreenShare={toggleScreenShare}
+          onToggleStreamSettings={() => setShowStreamSettings((v) => !v)}
+          onCloseStreamSettings={() => setShowStreamSettings(false)}
+          onChangeCallInputDevice={changeCallInputDevice}
+          onUpdateStreamSettings={(next) => {
+            setClientSettings(next);
+            try {
+              localStorage.setItem("hc_client_settings", JSON.stringify(next));
+            } catch {}
+            applyLiveCallSettings(clientSettings, next);
+          }}
+          onSendP2PFile={sendP2PFile}
+          onOpenSoundpad={() => setShowSoundpad(true)}
+          onHangup={() => cleanupCall(true)}
+          onP2PDecision={(accept) => p2pReceiverDecisionRef.current?.(accept)}
+          onRemoveP2PFile={(fileId) =>
+            setP2pReceivedFiles((existing) => existing.filter((file) => file.id !== fileId))
+          }
+        />
 
         {/* Messages Feed */}
         <div
@@ -6757,389 +5644,66 @@ export default function HyperCordPage() {
             scrollElementRef={feedRef}
             isAtBottomRef={isAtBottomRef}
             rowGap={clientSettings.chatMode === "compact" ? 2 : 6}
-            renderMessage={(m, idx, visibleMessages) => {
-            const prev = idx > 0 ? visibleMessages[idx - 1] : null;
-            const curDay = dayKeyFromUnix(m.created_at);
-            const showDateSep = !prev || dayKeyFromUnix(prev.created_at) !== curDay;
-            const isGrouped = Boolean(
-              prev &&
-                !showDateSep &&
-                prev.sender_user_id === m.sender_user_id &&
-                !m.reply_to &&
-                m.created_at - prev.created_at < 300
-            );
-            const sender = memberMap[m.sender_user_id];
-            const replyMsg = m.reply_to ? msgMap[m.reply_to] : undefined;
-            const isMe = m.sender_user_id === session.userId;
-            const callPeerId = m.text.startsWith("📞CALL:::")
-              ? m.text.split(":::")[1]
-              : undefined;
-            const callPeer = callPeerId ? memberMap[callPeerId] : undefined;
-            const callPeerName =
-              callPeer?.display_name || callPeer?.username || callPeerId;
-
-            return (
-              <React.Fragment>
-                {showDateSep && (
-                  <div className="my-3 flex items-center justify-center">
-                    <button
-                      data-testid={`date-sep-${curDay}`}
-                      onClick={() => setShowCalendar(true)}
-                      className="flex items-center gap-1.5 rounded-full border border-zinc-700/80 bg-[#2b2d31] px-3 py-1 text-xs font-medium text-zinc-300 hover:bg-zinc-700"
-                    >
-                      <Calendar className="h-3 w-3 text-indigo-400" />
-                      {formatDayLabel(m.created_at)}
-                    </button>
-                  </div>
-                )}
-
-                <div
-                  ref={(el) => {
-                    if (el) {
-                      msgRefs.current[m.message_id] = el;
-                    } else {
-                      delete msgRefs.current[m.message_id];
-                    }
-                  }}
-                  data-message-id={m.message_id}
-                  data-grouped={isGrouped ? "true" : "false"}
-                  onTouchStart={(e) => {
-                    const t = e.touches[0];
-                    if (!t) return;
-                    const target = e.target instanceof Element ? e.target : null;
-                    const linkEl = target?.closest("a");
-                    const touchedUrl = linkEl instanceof HTMLAnchorElement ? linkEl.href : null;
-                    touchStartRef.current = { x: t.clientX, y: t.clientY, msgId: m.message_id };
-                    if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
-                    longPressTimerRef.current = setTimeout(() => {
-                      try { navigator.vibrate?.(12); } catch {}
-                      mobileSheetOpenedAtRef.current = Date.now();
-                      setMobileSheetLinkUrl(touchedUrl);
-                      setMobileMsgSheet(m);
-                    }, 380);
-                  }}
-                  onTouchMove={(e) => {
-                    const st = touchStartRef.current;
-                    const t = e.touches[0];
-                    if (!st || !t) return;
-                    if (Math.abs(t.clientX - st.x) > 10 || Math.abs(t.clientY - st.y) > 10) {
-                      if (longPressTimerRef.current) {
-                        clearTimeout(longPressTimerRef.current);
-                        longPressTimerRef.current = null;
-                      }
-                    }
-                  }}
-                  onTouchEnd={(e) => {
-                    if (longPressTimerRef.current) {
-                      clearTimeout(longPressTimerRef.current);
-                      longPressTimerRef.current = null;
-                    }
-                    const st = touchStartRef.current;
-                    const t = e.changedTouches[0];
-                    touchStartRef.current = null;
-                    if (!st || !t || st.msgId !== m.message_id) return;
-                    const dx = t.clientX - st.x;
-                    const dy = Math.abs(t.clientY - st.y);
-                    if (dx < -55 && dy < 35) {
-                      try { navigator.vibrate?.(10); } catch {}
-                      setReplyingTo(m);
-                      composerRef.current?.focus();
-                    }
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const linkEl = (e.target as HTMLElement)?.closest("a");
-                    const linkUrl = linkEl?.getAttribute("href") || (linkEl as HTMLAnchorElement | null)?.href || undefined;
-                    setContextMenu({ x: e.clientX, y: e.clientY, kind: "message", msg: m, linkUrl });
-                  }}
-                  className={`animate-msg-in group relative flex gap-3 rounded-lg px-2 transition hover:bg-[#2e3035] ${
-                    isGrouped ? "py-0.5" : "py-1.5 mt-1"
-                  } ${
-                    m.text.includes(`@${session.username}`) || m.text.includes("@all")
-                      ? "border-l-2 border-amber-400 bg-amber-500/10"
-                      : ""
-                  } ${highlightedId === m.message_id ? "bg-indigo-500/20 ring-1 ring-indigo-500" : ""}`}
-                >
-                  {isGrouped ? (
-                    <div className={`shrink-0 flex flex-col items-end justify-start pt-0.5 text-right text-[10px] text-zinc-500 select-none ${
-                      clientSettings.chatMode === "compact" ? "w-7" : "w-9"
-                    }`}>
-                      <span className="opacity-0 group-hover:opacity-100 leading-tight">
-                        {new Date(m.created_at * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}
-                      </span>
-                      {m.sender_user_id === session?.userId && (() => {
-                        if (m.delivery_status === "sending") {
-                          return <Clock className="h-3 w-3 text-zinc-400 animate-pulse" />;
-                        }
-                        if (m.delivery_status === "failed") {
-                          return (
-                            <button
-                              type="button"
-                              onClick={() => retryOutboxMessage(m.message_id)}
-                              title="Ошибка отправки — нажмите, чтобы повторить"
-                              className="text-rose-400 hover:text-rose-200"
-                            >
-                              <AlertCircle className="h-3 w-3" />
-                            </button>
-                          );
-                        }
-                        return null;
-                      })()}
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => sender && setProfileModalUser(sender)}
-                      title={
-                        !sender?.online
-                          ? "Не в сети"
-                          : sender.presence_status === "dnd"
-                            ? "Не беспокоить"
-                            : sender.presence_status === "idle"
-                              ? "Не на месте"
-                              : "В сети"
-                      }
-                      className={`relative shrink-0 cursor-pointer ${
-                        clientSettings.chatMode === "compact" ? "h-7 w-7" : "h-9 w-9"
-                      }`}
-                    >
-                      <div
-                        style={{ backgroundColor: sender?.avatar_color || "#5865F2" }}
-                        className={`flex h-full w-full items-center justify-center overflow-hidden rounded-full font-bold text-sm ${
-                          clientSettings.chatMode === "compact" ? "text-xs" : ""
-                        }`}
-                      >
-                        {sender?.avatar_url ? (
-                          <img src={sender.avatar_url} alt="" className="h-full w-full object-cover" />
-                        ) : (
-                          ((sender?.display_name || sender?.username || "?")[0] || "?").toUpperCase()
-                        )}
-                      </div>
-                      <span
-                        data-testid={`msg-avatar-status-${sender?.username || m.sender_user_id}`}
-                        className={`absolute -bottom-0.5 -right-0.5 z-10 h-2.5 w-2.5 rounded-full ring-2 ring-[#313338] ${
-                          !sender?.online
-                            ? "bg-zinc-600"
-                            : sender.presence_status === "dnd"
-                              ? "bg-rose-500"
-                              : sender.presence_status === "idle"
-                                ? "bg-amber-400"
-                                : "bg-emerald-500"
-                        }`}
-                      />
-                    </button>
-                  )}
-                  <div className="min-w-0 flex-1">
-                    {replyMsg && (
-                      <div
-                        onClick={() => jumpToMessage(replyMsg.message_id)}
-                        className="mb-1 cursor-pointer border-l-2 border-indigo-400 pl-2 text-xs text-zinc-400 truncate hover:text-zinc-200"
-                      >
-                        {memberMap[replyMsg.sender_user_id]?.display_name || memberMap[replyMsg.sender_user_id]?.username}: {replyMsg.text}
-                      </div>
-                    )}
-                    {!isGrouped && (
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => sender && setProfileModalUser(sender)}
-                          className="font-semibold text-sm text-white hover:underline text-left"
-                        >
-                          {sender?.display_name || sender?.username || m.sender_user_id}
-                        </button>
-                        {sender?.status_text && (
-                          <span
-                            style={{ backgroundColor: sender.status_color || "#5865F2" }}
-                            className="rounded-full px-2 py-0.5 text-[10px] font-semibold text-white"
-                          >
-                            {sender.status_text}
-                          </span>
-                        )}
-                        <span className="text-[11px] text-zinc-500">
-                          {new Date(m.created_at * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}
-                        </span>
-                        {m.silent && (
-                          <span title="Без уведомления" className="text-zinc-500">
-                            <BellOff className="h-3 w-3" />
-                          </span>
-                        )}
-                        {m.sender_user_id === session?.userId && (() => {
-                          if (m.delivery_status === "sending") {
-                            return (
-                              <span
-                                data-testid={`msg-sending-${m.message_id}`}
-                                title="Отправляется..."
-                                className="inline-flex items-center text-[11px] text-zinc-400"
-                              >
-                                <Clock className="h-3 w-3 animate-pulse" />
-                              </span>
-                            );
-                          }
-                          if (m.delivery_status === "failed") {
-                            return (
-                              <span
-                                data-testid={`msg-failed-${m.message_id}`}
-                                className="inline-flex items-center gap-1.5 text-[11px] text-rose-400"
-                              >
-                                <AlertCircle className="h-3.5 w-3.5" />
-                                <button
-                                  type="button"
-                                  onClick={() => retryOutboxMessage(m.message_id)}
-                                  className="underline hover:text-rose-200"
-                                >
-                                  Повторить
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => deleteOutboxMessage(m.message_id)}
-                                  className="text-zinc-400 hover:text-zinc-200"
-                                >
-                                  Удалить
-                                </button>
-                              </span>
-                            );
-                          }
-                          const chReads = readUpToByChannelPeer[m.channel_id] || {};
-                          const groupSeq = computeGroupReceiptSeq(visibleMessages, idx);
-                          const isReadByPeer = Object.entries(chReads).some(
-                            ([uid, seq]) => uid !== session?.userId && groupSeq > 0 && seq >= groupSeq
-                          );
-                          return (
-                            <span
-                              data-testid={`msg-receipt-${m.message_id}`}
-                              title={isReadByPeer ? "Прочитано" : "Отправлено"}
-                              className={`inline-flex items-center text-[11px] ${
-                                isReadByPeer ? "text-sky-400" : "text-zinc-500"
-                              }`}
-                            >
-                              {isReadByPeer ? <CheckCheck className="h-3.5 w-3.5" /> : <Check className="h-3 w-3" />}
-                            </span>
-                          );
-                        })()}
-                        {m.edited_at && <span className="text-[10px] text-zinc-500">(изм.)</span>}
-                        {m.pinned && <Pin className="h-3 w-3 text-indigo-400" />}
-                      </div>
-                    )}
-
-                    <ChatMessageBody
-                      message={m}
-                      sessionToken={session.token}
-                      callPeerName={callPeerName}
-                      onTodoToggle={toggleTodoItem}
-                    />
-
-                    {m.file_blob_id && (allFilesDeleted || deletedBlobIds.has(m.file_blob_id)) ? (
-                      <div data-testid="file-deleted-badge" className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-zinc-700/60 bg-zinc-800/60 px-2.5 py-1 text-xs italic text-zinc-400">
-                        🗑 Файл удалён {m.file_name ? `(${m.file_name})` : ""}
-                      </div>
-                    ) : (
-                      <>
-                        {m.file_blob_id && isImageName(m.file_name) && (
-                          <ImageAttachment
-                            msg={m}
-                            loader={() => fetchDecryptedFile(m, FILE_V2_MAX_PREVIEW_BYTES)}
-                            onZoom={(url) => setLightboxUrl(url)}
-                            onSaveAs={() => saveFileAs(m)}
-                          />
-                        )}
-
-                        {m.file_blob_id && !isImageName(m.file_name) && /\.(mp4|webm|mov|mkv|mp3|wav|ogg|m4a|flac)$/i.test(m.file_name || "") && (
-                          <MediaAttachment
-                            msg={m}
-                            loader={() => fetchDecryptedFile(m)}
-                            onSaveAs={() => saveFileAs(m)}
-                          />
-                        )}
-
-                        {m.file_blob_id && !isImageName(m.file_name) && !/\.(mp4|webm|mov|mkv|mp3|wav|ogg|m4a|flac)$/i.test(m.file_name || "") && (
-                          <button
-                            data-testid="save-file-btn"
-                            onClick={() => saveFileAs(m)}
-                            className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-[#2b2d31] px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
-                          >
-                            <Download className="h-3.5 w-3.5" /> Сохранить как... ({m.file_name} • {formatBytes(m.file_size)})
-                          </button>
-                        )}
-                      </>
-                    )}
-
-                    <ChatMessageReactions
-                      messageId={m.message_id}
-                      reactions={m.reactions}
-                      currentUserId={session.userId}
-                      onToggle={toggleReaction}
-                    />
-                  </div>
-
-                  {/* Hover-only message actions */}
-                  <div className="absolute right-2 -top-3 hidden items-center gap-0.5 rounded-md border border-zinc-700 bg-[#2b2d31] p-0.5 shadow-md group-hover:flex">
-                    {recentEmojis.map((em) => (
-                      <button
-                        key={em}
-                        data-testid={`react-${em}`}
-                        onClick={() => {
-                          setRecentEmojis(pushRecentEmoji(em).slice(0, 5));
-                          toggleReaction(m.message_id, em);
-                        }}
-                        title={`Реакция ${em}`}
-                        className="rounded px-1 py-0.5 text-xs hover:bg-zinc-700"
-                      >
-                        {em}
-                      </button>
-                    ))}
-                    <button
-                      data-testid="emoji-picker-btn"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setEmojiPickerMsgId((cur) => (cur === m.message_id ? null : m.message_id));
-                      }}
-                      title="Все эмодзи"
-                      className="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-white"
-                    >
-                      <SmilePlus className="h-3.5 w-3.5" />
-                    </button>
-                    <div className="mx-0.5 h-3.5 w-px bg-zinc-700" />
-                    <button onClick={() => setReplyingTo(m)} title="Ответить" className="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-white">
-                      <Reply className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      onClick={() =>
-                        sendWsEvent(wsRef.current, "msg.pin", { message_id: m.message_id, pinned: !m.pinned })
-                      }
-                      title={m.pinned ? "Открепить" : "Закрепить"}
-                      className="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-white"
-                    >
-                      <Pin className="h-3.5 w-3.5" />
-                    </button>
-                    {isMe && (
-                      <button
-                        onClick={() => {
-                          setEditingMsg(m);
-                          setInput(m.text);
-                        }}
-                        title="Редактировать"
-                        className="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-white"
-                      >
-                        <Edit2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                    {(isMe || session.role === "admin") && (
-                      <button
-                        onClick={() =>
-                          sendWsEvent(wsRef.current, "msg.delete", { message_id: m.message_id })
-                        }
-                        title="Удалить"
-                        className="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-rose-400"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </React.Fragment>
-            );
-            }}
+            renderMessage={(m, idx, visibleMessages) => (
+              <MessageRow
+                message={m}
+                index={idx}
+                visibleMessages={visibleMessages}
+                selfUserId={session.userId}
+                selfUsername={session.username}
+                selfRole={session.role}
+                sessionToken={session.token}
+                chatMode={clientSettings.chatMode}
+                highlighted={highlightedId === m.message_id}
+                memberMap={memberMap}
+                msgMap={msgMap}
+                channelReads={readUpToByChannelPeer[m.channel_id] || {}}
+                allFilesDeleted={allFilesDeleted}
+                deletedBlobIds={deletedBlobIds}
+                recentEmojis={recentEmojis}
+                msgRefs={msgRefs}
+                longPressTimerRef={longPressTimerRef}
+                touchStartRef={touchStartRef}
+                mobileSheetOpenedAtRef={mobileSheetOpenedAtRef}
+                onOpenCalendar={() => setShowCalendar(true)}
+                onOpenMobileSheet={(msg, url) => {
+                  setMobileSheetLinkUrl(url);
+                  setMobileMsgSheet(msg);
+                }}
+                onReply={(msg) => {
+                  setReplyingTo(msg);
+                  composerRef.current?.focus();
+                }}
+                onEdit={(msg) => {
+                  setEditingMsg(msg);
+                  composerRef.current?.setDraft(msg.text);
+                  composerRef.current?.focus();
+                }}
+                onPin={(messageId, pinned) => {
+                  sendWsEvent(wsRef.current, "msg.pin", { message_id: messageId, pinned });
+                }}
+                onDelete={(messageId) => {
+                  sendWsEvent(wsRef.current, "msg.delete", { message_id: messageId });
+                }}
+                onContextMenu={setContextMenu}
+                onOpenProfile={setProfileModalUser}
+                onJumpToMessage={(id) => jumpToMessage(id)}
+                onRetryOutbox={retryOutboxMessage}
+                onDeleteOutbox={deleteOutboxMessage}
+                onTodoToggle={toggleTodoItem}
+                onToggleReaction={toggleReaction}
+                onQuickReact={(messageId, em) => {
+                  setRecentEmojis(pushRecentEmoji(em).slice(0, 5));
+                  toggleReaction(messageId, em);
+                }}
+                onToggleEmojiPicker={(messageId) =>
+                  setEmojiPickerMsgId((cur) => (cur === messageId ? null : messageId))
+                }
+                onFetchDecryptedFile={fetchDecryptedFile}
+                onZoomImage={setLightboxUrl}
+                onSaveFileAs={saveFileAs}
+              />
+            )}
           />
           <div ref={messagesEndRef} />
           </div>
@@ -7167,301 +5731,31 @@ export default function HyperCordPage() {
             </div>
           )}
 
-          {/* Fixed-height Typing Status (prevents layout shift) */}
-          <div
-            data-testid="typing-indicator"
-            className="flex h-5 items-center gap-1.5 overflow-hidden px-4 text-xs italic text-zinc-400"
-          >
-            {typingNames.length > 0 && (
-              <>
-                <span className="inline-flex items-center gap-0.5">
-                  <span className="typing-dot inline-block h-1.5 w-1.5 rounded-full bg-indigo-400" />
-                  <span className="typing-dot inline-block h-1.5 w-1.5 rounded-full bg-indigo-400" />
-                  <span className="typing-dot inline-block h-1.5 w-1.5 rounded-full bg-indigo-400" />
-                </span>
-                <span>{formatTypingLabel(typingNames)}</span>
-              </>
-            )}
-          </div>
+          <TypingIndicatorBar typingNames={typingNames} />
 
-        {/* Reply / Edit Bar */}
-        {(replyingTo || editingMsg) && (
-          <div data-testid="reply-edit-bar" className="flex items-center justify-between border-t border-zinc-800 bg-[#2b2d31] px-4 py-1.5 text-xs">
-            <span className="truncate text-zinc-300">
-              {editingMsg ? "Редактирование сообщения" : `Ответ для ${memberMap[replyingTo!.sender_user_id]?.username}: ${replyingTo!.text}`}
-            </span>
-            <button
-              data-testid="cancel-edit-btn"
-              onClick={() => {
-                setReplyingTo(null);
-                setEditingMsg(null);
-                setInput("");
-              }}
-              className="flex items-center gap-1 rounded px-2 py-0.5 text-zinc-300 hover:bg-zinc-700 hover:text-white"
-            >
-              <span>Отмена (Esc)</span>
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
-
-        {pastedImage && (
-          <div className="animate-menu-in flex items-center justify-between gap-3 border-t border-zinc-800 bg-[#2b2d31] px-4 py-2 text-xs">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <img src={pastedImage.previewUrl} alt="Pasted" className="h-12 w-12 shrink-0 rounded-lg border border-zinc-700 object-cover bg-black" />
-              <div className="min-w-0">
-                <div className="truncate font-semibold text-zinc-200">{pastedImage.file.name || "Скриншот из буфера"}</div>
-                <div className="text-[11px] text-zinc-400">Можно добавить подпись в поле ниже и отправить</div>
-              </div>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                data-testid="pasted-image-send-btn"
-                type="button"
-                disabled={uploadingFile}
-                onClick={() => { void handleComposerSubmit(); }}
-                className="rounded-lg bg-indigo-600 px-3 py-1.5 font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
-              >
-                {uploadingFile ? "Отправка..." : "Отправить"}
-              </button>
-              <button
-                type="button"
-                disabled={uploadingFile}
-                onClick={() => setPastedImage(null)}
-                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-700 hover:text-white disabled:opacity-50"
-                title="Убрать вложение"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-        )}
-
-        {uploadingFile && (
-          <div data-testid="uploading-indicator" className="border-t border-zinc-800 bg-[#2b2d31] px-4 py-1 text-xs text-indigo-300 flex items-center gap-2">
-            <span className="h-3 w-3 animate-spin rounded-full border-2 border-indigo-400 border-t-transparent" />
-            Шифрование и загрузка файла...
-          </div>
-        )}
-
-        {/* Composer */}
-        <div className="relative border-t border-zinc-800 bg-[#313338] px-4 py-3">
-          {showGiphy && (
-            <GiphyPicker
-              token={session.token}
-              onSelect={async (url) => {
-                setShowGiphy(false);
-                await sendTextMessage(url);
-              }}
-              onClose={() => setShowGiphy(false)}
-            />
-          )}
-
-          {slashSuggestions.length > 0 && (
-            <div className="animate-menu-in absolute bottom-16 left-4 z-40 w-80 rounded-xl border border-zinc-700 bg-[#2b2d31] p-1.5 shadow-xl">
-              {slashSuggestions.map((s) => (
-                <button
-                  key={s.cmd}
-                  onClick={() => setInput(`${s.cmd} `)}
-                  className="flex w-full flex-col rounded-lg px-3 py-1.5 text-left hover:bg-indigo-600/30"
-                >
-                  <span className="font-mono text-xs font-bold text-indigo-300">{s.cmd}</span>
-                  <span className="text-[11px] text-zinc-400">{s.desc}</span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {mentionSuggestions.length > 0 && (
-            <div data-testid="mention-suggestions" className="animate-menu-in absolute bottom-16 left-4 z-40 w-64 rounded-xl border border-zinc-700 bg-[#2b2d31] p-1.5 shadow-xl">
-              {mentionSuggestions.map((u) => (
-                <button
-                  key={u.user_id}
-                  onClick={() => setInput((cur) => cur.replace(/@[a-zA-Z0-9_-]*$/, `@${u.username} `))}
-                  className="flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-xs hover:bg-indigo-600/30"
-                >
-                  <span className="font-semibold text-indigo-300">@{u.username}</span>
-                  {u.display_name && <span className="text-zinc-400 truncate">({u.display_name})</span>}
-                </button>
-              ))}
-            </div>
-          )}
-
-          <div className="relative flex items-center gap-2 rounded-xl border border-zinc-700/50 bg-[#383a40] px-2.5 sm:px-3 py-2">
-            <input
-              ref={fileInputRef}
-              type="file"
-              className="hidden"
-              onChange={async (e) => {
-                const f = e.target.files?.[0];
-                if (f) await uploadEncryptedFile(f);
-                e.target.value = "";
-              }}
-            />
-            <button
-              type="button"
-              data-testid="mobile-composer-plus"
-              onClick={() => setShowMobileExtras((v) => !v)}
-              title="Вложения и команды"
-              className="flex sm:hidden h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-700/60 text-zinc-200 active:scale-95 transition-transform"
-            >
-              <Plus className={`h-5 w-5 transition-transform ${showMobileExtras ? "rotate-45" : ""}`} />
-            </button>
-            {showMobileExtras && (
-              <div className="animate-sheet-up absolute bottom-14 left-0 z-40 flex sm:hidden items-center gap-2 rounded-xl border border-zinc-700 bg-[#2b2d31] p-2 shadow-2xl">
-                <button
-                  onClick={() => { setShowMobileExtras(false); fileInputRef.current?.click(); }}
-                  className="flex flex-col items-center gap-1 rounded-lg px-3 py-2 text-[11px] text-zinc-200 hover:bg-zinc-700"
-                >
-                  <Paperclip className="h-4 w-4 text-indigo-400" />
-                  Файл
-                </button>
-                <button
-                  onClick={() => { setShowMobileExtras(false); setShowGiphy((v) => !v); }}
-                  className="flex flex-col items-center gap-1 rounded-lg px-3 py-2 text-[11px] text-zinc-200 hover:bg-zinc-700"
-                >
-                  <Smile className="h-4 w-4 text-amber-400" />
-                  GIF
-                </button>
-                <button
-                  onClick={() => { setShowMobileExtras(false); setShowSoundpad(true); }}
-                  className="flex flex-col items-center gap-1 rounded-lg px-3 py-2 text-[11px] text-zinc-200 hover:bg-zinc-700"
-                >
-                  <Music className="h-4 w-4 text-emerald-400" />
-                  Звуки
-                </button>
-              </div>
-            )}
-            <button onClick={() => fileInputRef.current?.click()} title="Прикрепить файл" className="hidden sm:flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-700/60 hover:text-white">
-              <Paperclip className="h-5 w-5" />
-            </button>
-            <button onClick={() => setShowGiphy((v) => !v)} title="GIF (Giphy)" className="hidden sm:flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-700/60 hover:text-white">
-              <Smile className="h-5 w-5" />
-            </button>
-            <textarea
-              ref={composerRef}
-              rows={1}
-              value={input}
-              onChange={(e) => {
-                const nextVal = e.target.value;
-                setInput(nextVal);
-                const ch = activeChannelId;
-                if (!nextVal.trim()) {
-                  if (typingTimeoutRef.current) {
-                    clearTimeout(typingTimeoutRef.current);
-                    typingTimeoutRef.current = null;
-                  }
-                  if (typingActiveChannelRef.current) {
-                    sendWsEvent(wsRef.current, "typing", { channel_id: typingActiveChannelRef.current, active: false });
-                    typingActiveChannelRef.current = null;
-                    lastTypingSentAtRef.current = 0;
-                  }
-                  return;
-                }
-                const now = Date.now();
-                if (shouldSendTypingHeartbeat(lastTypingSentAtRef.current, now) || typingActiveChannelRef.current !== ch) {
-                  if (sendWsEvent(wsRef.current, "typing", { channel_id: ch, active: true })) {
-                    lastTypingSentAtRef.current = now;
-                    typingActiveChannelRef.current = ch;
-                  }
-                }
-                if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-                typingTimeoutRef.current = setTimeout(() => {
-                  typingTimeoutRef.current = null;
-                  sendWsEvent(wsRef.current, "typing", { channel_id: ch, active: false });
-                  if (typingActiveChannelRef.current === ch) {
-                    typingActiveChannelRef.current = null;
-                  }
-                  lastTypingSentAtRef.current = 0;
-                }, TYPING_IDLE_STOP_MS);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Tab") {
-                  if (slashSuggestions.length > 0) {
-                    e.preventDefault();
-                    setInput(`${slashSuggestions[0].cmd} `);
-                    return;
-                  }
-                  if (mentionSuggestions.length > 0) {
-                    e.preventDefault();
-                    setInput((cur) => cur.replace(/@[a-zA-Z0-9_-]*$/, `@${mentionSuggestions[0].username} `));
-                    return;
-                  }
-                }
-                if (e.key === "Escape" && (editingMsg || replyingTo)) {
-                  e.preventDefault();
-                  setEditingMsg(null);
-                  setReplyingTo(null);
-                  setInput("");
-                  return;
-                }
-                if (e.key === "ArrowUp") {
-                  const el = e.currentTarget;
-                  const beforeCursor = el.value.slice(0, el.selectionStart || 0);
-                  if (!beforeCursor.includes("\n") && sentHistoryRef.current.length > 0) {
-                    e.preventDefault();
-                    if (historyIdxRef.current === -1) {
-                      draftBeforeHistoryRef.current = input;
-                    }
-                    const nextIdx = Math.min(historyIdxRef.current + 1, sentHistoryRef.current.length - 1);
-                    historyIdxRef.current = nextIdx;
-                    setInput(sentHistoryRef.current[sentHistoryRef.current.length - 1 - nextIdx]);
-                    return;
-                  }
-                }
-                if (e.key === "ArrowDown" && historyIdxRef.current >= 0) {
-                  const el = e.currentTarget;
-                  const afterCursor = el.value.slice(el.selectionStart || 0);
-                  if (!afterCursor.includes("\n")) {
-                    e.preventDefault();
-                    const nextIdx = historyIdxRef.current - 1;
-                    historyIdxRef.current = nextIdx;
-                    if (nextIdx < 0) {
-                      setInput(draftBeforeHistoryRef.current);
-                    } else {
-                      setInput(sentHistoryRef.current[sentHistoryRef.current.length - 1 - nextIdx]);
-                    }
-                    return;
-                  }
-                }
-                if (e.key === "Enter" && !e.shiftKey) {
-                  const isMobileTouch =
-                    typeof window !== "undefined" &&
-                    (window.matchMedia?.("(pointer: coarse)")?.matches || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent));
-                  if (isMobileTouch) {
-                    return;
-                  }
-                  e.preventDefault();
-                  void handleComposerSubmit();
-                }
-              }}
-              placeholder="Написать сообщение... (Enter — отправить, Shift+Enter — перенос, ↑ — история, / — команды)"
-              className="max-h-40 flex-1 resize-none overflow-y-auto bg-transparent py-1.5 text-sm leading-5 text-zinc-100 outline-none placeholder:text-zinc-500"
-            />
-            <button
-              data-testid="silent-send-toggle"
-              type="button"
-              onClick={() => setSilentSend((v) => !v)}
-              title={silentSend ? "Отправка без уведомления (включено)" : "Отправить без уведомления"}
-              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition ${
-                silentSend
-                  ? "bg-amber-600/30 text-amber-300 ring-1 ring-amber-500/50"
-                  : "text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200"
-              }`}
-            >
-              {silentSend ? <BellOff className="h-4 w-4" /> : <Bell className="h-4 w-4" />}
-            </button>
-            <button
-              data-testid="composer-send-btn"
-              type="button"
-              disabled={uploadingFile || (!input.trim() && !pastedImage)}
-              onClick={() => { void handleComposerSubmit(); }}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50"
-            >
-              <Send className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
+          <ChatComposer
+            ref={composerRef}
+            sessionUserId={session.userId}
+            token={session.token}
+            activeChannelId={activeChannelId}
+            members={members}
+            memberMap={memberMap}
+            replyingTo={replyingTo}
+            editingMsg={editingMsg}
+            uploadingFile={uploadingFile}
+            silentSend={silentSend}
+            onToggleSilentSend={() => setSilentSend((v) => !v)}
+            onCancelReplyEdit={() => {
+              setReplyingTo(null);
+              setEditingMsg(null);
+            }}
+            onSendText={sendTextMessage}
+            onUploadFile={uploadEncryptedFile}
+            onSendTyping={(ch, active) =>
+              sendWsEvent(wsRef.current, "typing", { channel_id: ch, active })
+            }
+            onOpenSoundpad={() => setShowSoundpad(true)}
+          />
         </div>
 
         {/* Mobile Long-Press Message Bottom Sheet */}
@@ -7486,7 +5780,7 @@ export default function HyperCordPage() {
           }}
           onEdit={(m) => {
             setEditingMsg(m);
-            setInput(m.text);
+            composerRef.current?.setDraft(m.text);
             composerRef.current?.focus();
           }}
           onDelete={(messageId) => {
@@ -7507,7 +5801,7 @@ export default function HyperCordPage() {
           adminResetTempCode={adminResetTempCode}
           onAdminResetTempCode={setAdminResetTempCode}
           onMentionUser={(username) => {
-            setInput((cur) => `${cur}@${username} `);
+            composerRef.current?.appendText(`@${username} `);
             composerRef.current?.focus();
           }}
           onStartCall={(uid, video) => startCall(uid, video)}
@@ -7764,7 +6058,7 @@ export default function HyperCordPage() {
           }}
           onEdit={(cm) => {
             setEditingMsg(cm);
-            setInput(cm.text);
+            composerRef.current?.setDraft(cm.text);
             composerRef.current?.focus();
           }}
           onDelete={(messageId) => {
@@ -7772,7 +6066,7 @@ export default function HyperCordPage() {
           }}
           onOpenProfile={(m) => setProfileModalUser(m)}
           onMentionUser={(username) => {
-            setInput((cur) => `${cur}@${username} `);
+            composerRef.current?.appendText(`@${username} `);
             composerRef.current?.focus();
           }}
           onStartCall={(uid, video) => startCall(uid, video)}
