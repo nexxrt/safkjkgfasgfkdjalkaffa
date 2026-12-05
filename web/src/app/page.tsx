@@ -162,6 +162,19 @@ import {
 import type { ChatMessage, Member, Reaction, TodoCheck } from "@/lib/chat-types";
 import { useBoundedChatMessages } from "@/lib/use-bounded-chat-messages";
 import { getWebSocketReconnectDelay } from "@/lib/reconnect-backoff";
+import {
+  formatFileMessageText,
+  normalizeAttachmentFileName,
+  resolveComposerSubmitPlan,
+} from "@/lib/composer-send";
+import { computeGroupReceiptSeq } from "@/lib/message-receipts";
+import {
+  WS_DISCONNECT_BANNER_GRACE_MS,
+  WS_IDLE_TIMEOUT_MS,
+  WS_KEEPALIVE_INTERVAL_MS,
+  WS_PROBE_TIMEOUT_MS,
+  shouldProbeConnection,
+} from "@/lib/ws-stability";
 import { ChatMessageBody } from "@/components/ChatMessageBody";
 import { ChatMessageReactions } from "@/components/ChatMessageReactions";
 import {
@@ -397,6 +410,22 @@ export default function HyperCordPage() {
   } | null>(null);
 
   const [wsConnected, setWsConnected] = useState(false);
+  const [showReconnectingBanner, setShowReconnectingBanner] = useState(false);
+  const lastWsProbeRef = useRef<number>(0);
+  const isStagingHost =
+    typeof window !== "undefined" && window.location.hostname === "gazenwagen.nexxrt.com";
+  useEffect(() => {
+    if (wsConnected) {
+      setShowReconnectingBanner(false);
+      return;
+    }
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      setShowReconnectingBanner(true);
+      return;
+    }
+    const timer = setTimeout(() => setShowReconnectingBanner(true), WS_DISCONNECT_BANNER_GRACE_MS);
+    return () => clearTimeout(timer);
+  }, [wsConnected]);
   const [channels, setChannels] = useState<Channel[]>([]);
   const [activeChannelId, setActiveChannelId] = useState("general");
   const activeChannelRef = useRef(activeChannelId);
@@ -3596,9 +3625,57 @@ export default function HyperCordPage() {
     [persistOutbox]
   );
 
+  const wsHandlersRef = useRef({
+    apiFetch,
+    applyE2EEPreferencesToVideoTransceivers,
+    cleanupCall,
+    decodeWireMessage,
+    flushOutbox,
+    flushPendingIce,
+    loadChannelMessages,
+    markMessageDelivered,
+    refreshChannels,
+    refreshMembers,
+    sendEncryptedSignal,
+    syncRoomKeys,
+  });
+  wsHandlersRef.current = {
+    apiFetch,
+    applyE2EEPreferencesToVideoTransceivers,
+    cleanupCall,
+    decodeWireMessage,
+    flushOutbox,
+    flushPendingIce,
+    loadChannelMessages,
+    markMessageDelivered,
+    refreshChannels,
+    refreshMembers,
+    sendEncryptedSignal,
+    syncRoomKeys,
+  };
+
   // Connect WebSocket when authenticated
   useEffect(() => {
     if (!session) return;
+    const syncRoomKeys = (s: SessionData) => wsHandlersRef.current.syncRoomKeys(s);
+    const refreshMembers = (t?: string) => wsHandlersRef.current.refreshMembers(t);
+    const refreshChannels = (t?: string) => wsHandlersRef.current.refreshChannels(t);
+    const flushOutbox = (w: WebSocket | null) => wsHandlersRef.current.flushOutbox(w);
+    const loadChannelMessages = (...a: Parameters<typeof wsHandlersRef.current.loadChannelMessages>) =>
+      wsHandlersRef.current.loadChannelMessages(...a);
+    const markMessageDelivered = (id: string, seq?: number) => wsHandlersRef.current.markMessageDelivered(id, seq);
+    const decodeWireMessage = (r: Record<string, unknown>, b: UserKeyBundle) =>
+      wsHandlersRef.current.decodeWireMessage(r, b);
+    const apiFetch = (...a: Parameters<typeof wsHandlersRef.current.apiFetch>) =>
+      wsHandlersRef.current.apiFetch(...a);
+    const sendEncryptedSignal = (...a: Parameters<typeof wsHandlersRef.current.sendEncryptedSignal>) =>
+      wsHandlersRef.current.sendEncryptedSignal(...a);
+    const cleanupCall = (n: boolean) => wsHandlersRef.current.cleanupCall(n);
+    const applyE2EEPreferencesToVideoTransceivers = (pc: RTCPeerConnection) =>
+      wsHandlersRef.current.applyE2EEPreferencesToVideoTransceivers(pc);
+    const flushPendingIce = (pc: RTCPeerConnection, cid: string) =>
+      wsHandlersRef.current.flushPendingIce(pc, cid);
+
     requestNotifyPermission();
     syncRoomKeys(session).catch(() => {});
     refreshMembers(session.token).catch(() => {});
@@ -3677,6 +3754,7 @@ export default function HyperCordPage() {
 
         ws.onopen = () => {
           lastWsPongRef.current = Date.now();
+          reconnectAttempts = 0;
           setWsConnected(true);
           flushOutbox(ws);
           loadChannelMessages(activeChannelRef.current, 0, session.token).catch(() => {});
@@ -4281,54 +4359,66 @@ export default function HyperCordPage() {
     };
     forceReconnectRef.current = forceReconnect;
 
-    const probeConnection = () => {
+    const probeConnection = (forceImmediate = false) => {
       if (closed) return;
       const cur = wsRef.current;
       if (!cur || cur.readyState !== WebSocket.OPEN) {
-        forceReconnect();
+        if (!cur || cur.readyState === WebSocket.CLOSED) {
+          forceReconnect();
+        }
         return;
       }
+      const now = Date.now();
+      if (!forceImmediate && !shouldProbeConnection(now, lastWsPongRef.current, lastWsProbeRef.current)) {
+        return;
+      }
+      lastWsProbeRef.current = now;
       const before = lastWsPongRef.current;
       try {
-        cur.send(JSON.stringify({ t: "ping", ts: Math.floor(Date.now() / 1000) }));
+        cur.send(JSON.stringify({ t: "ping", ts: Math.floor(now / 1000) }));
       } catch {
         forceReconnect();
         return;
       }
       if (probeTimer) clearTimeout(probeTimer);
       probeTimer = setTimeout(() => {
-        if (!closed && lastWsPongRef.current <= before) {
+        if (!closed && lastWsPongRef.current <= before && wsRef.current === cur) {
           forceReconnect();
         }
-      }, 3000);
+      }, WS_PROBE_TIMEOUT_MS);
     };
 
     keepaliveTimer = setInterval(() => {
       if (closed) return;
       const cur = wsRef.current;
       if (!cur || cur.readyState !== WebSocket.OPEN) return;
-      if (Date.now() - lastWsPongRef.current > 35_000) {
+      const now = Date.now();
+      if (now - lastWsPongRef.current > WS_IDLE_TIMEOUT_MS) {
         forceReconnect();
         return;
       }
+      lastWsProbeRef.current = now;
       try {
-        cur.send(JSON.stringify({ t: "ping", ts: Math.floor(Date.now() / 1000) }));
+        cur.send(JSON.stringify({ t: "ping", ts: Math.floor(now / 1000) }));
       } catch {
         forceReconnect();
       }
-    }, 15_000);
+    }, WS_KEEPALIVE_INTERVAL_MS);
 
     const onWake = () => {
-      if (!document.hidden) probeConnection();
+      if (!document.hidden) probeConnection(false);
     };
-    window.addEventListener("online", onWake);
+    const onOnline = () => {
+      probeConnection(true);
+    };
+    window.addEventListener("online", onOnline);
     window.addEventListener("focus", onWake);
     document.addEventListener("visibilitychange", onWake);
     const wAny = window as unknown as { __hcOnAppForeground?: () => void };
     const prevFg = wAny.__hcOnAppForeground;
     wAny.__hcOnAppForeground = () => {
       prevFg?.();
-      probeConnection();
+      probeConnection(true);
     };
 
     void connect();
@@ -4338,13 +4428,13 @@ export default function HyperCordPage() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (keepaliveTimer) clearInterval(keepaliveTimer);
       if (probeTimer) clearTimeout(probeTimer);
-      window.removeEventListener("online", onWake);
+      window.removeEventListener("online", onOnline);
       window.removeEventListener("focus", onWake);
       document.removeEventListener("visibilitychange", onWake);
       wAny.__hcOnAppForeground = prevFg;
       wsRef.current?.close();
     };
-  }, [session?.token, session?.deviceId, apiFetch, applyE2EEPreferencesToVideoTransceivers, cleanupCall, decodeWireMessage, flushOutbox, flushPendingIce, loadChannelMessages, markMessageDelivered, refreshChannels, refreshMembers, sendEncryptedSignal, syncRoomKeys]);
+  }, [session?.token, session?.deviceId]);
 
   const waitForCaptcha = useCallback(async (challengeId: string): Promise<string> => {
     const deadline = Date.now() + 4 * 60 * 1000;
@@ -4637,12 +4727,18 @@ export default function HyperCordPage() {
     setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: "smooth" }), 50);
   };
 
-  const uploadEncryptedFile = async (file: File) => {
-    if (!session || !currentRoomKey || !wsRef.current) return;
+  const uploadEncryptedFile = async (file: File, caption = ""): Promise<boolean> => {
+    if (!session || !currentRoomKey) {
+      setCallError("Нет активного ключа комнаты для отправки файла.");
+      return false;
+    }
     const uploadSession = session;
     const roomKey = currentRoomKey;
-    const ws = wsRef.current;
     const channelId = activeChannelId;
+    const normalizedName = normalizeAttachmentFileName(file.name, file.type);
+    const messageText = formatFileMessageText(normalizedName, caption);
+    const replyTargetId = replyingTo?.message_id;
+    const isSilentMsg = silentSend;
     setUploadingFile(true);
     let fileKey: Uint8Array | undefined;
     let cleanupBlobId: string | undefined;
@@ -4704,8 +4800,8 @@ export default function HyperCordPage() {
       }
       cleanupBlobId = blobId;
 
-      const currentRoomKey = currentRoomKeyRef.current;
-      if (!currentRoomKey?.key || hasP2PRoomKeyChanged(roomKey, currentRoomKey)) {
+      const latestRoomKey = currentRoomKeyRef.current;
+      if (!latestRoomKey?.key || hasP2PRoomKeyChanged(roomKey, latestRoomKey)) {
         throw new Error("Room key changed while the file was uploading.");
       }
       const msgId = safeUUID();
@@ -4715,9 +4811,10 @@ export default function HyperCordPage() {
         uploadSession.deviceId,
         roomKey.epoch,
         {
-          text: `Файл: ${file.name}`,
+          text: messageText,
+          ...(replyTargetId ? { reply_to: replyTargetId } : {}),
           file_blob_id: blobId,
-          file_name: file.name,
+          file_name: normalizedName,
           file_size: file.size,
           file_key: b64uEncode(fileKey),
           file_encryption_version: 2,
@@ -4726,10 +4823,18 @@ export default function HyperCordPage() {
           file_chunk_count: chunkCount,
         },
       );
-      if (wsRef.current !== ws) {
-        throw new Error(
-          "Connection changed before the file message could be sent.",
-        );
+      let ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        forceReconnectRef.current?.();
+        const deadline = Date.now() + 4_000;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 150));
+          ws = wsRef.current;
+          if (ws && ws.readyState === WebSocket.OPEN) break;
+        }
+      }
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        throw new Error("Соединение с сервером потеряно — повторите отправку.");
       }
       try {
         await sendWebSocketMessageWithAck(
@@ -4741,6 +4846,7 @@ export default function HyperCordPage() {
             key_epoch: roomKey.epoch,
             ciphertext,
             nonce,
+            ...(isSilentMsg ? { silent: true } : {}),
           },
           msgId,
           15_000,
@@ -4756,6 +4862,8 @@ export default function HyperCordPage() {
         throw error;
       }
       cleanupBlobId = undefined;
+      if (replyTargetId) setReplyingTo(null);
+      return true;
     } catch (error) {
       if (cleanupBlobId) {
         try {
@@ -4766,11 +4874,29 @@ export default function HyperCordPage() {
           );
         } catch {}
       }
-      throw error;
+      setCallError(error instanceof Error ? error.message : "Не удалось отправить файл.");
+      return false;
     } finally {
       fileKey?.fill(0);
       setUploadingFile(false);
     }
+  };
+
+  const handleComposerSubmit = async () => {
+    const plan = resolveComposerSubmitPlan(input, Boolean(pastedImage), uploadingFile);
+    if (plan.kind === "none") return;
+    if (plan.kind === "file-with-caption") {
+      if (!pastedImage) return;
+      const ok = await uploadEncryptedFile(pastedImage.file, plan.caption);
+      if (ok) {
+        setPastedImage(null);
+        setInput("");
+      }
+      return;
+    }
+    const txt = plan.text;
+    setInput("");
+    await sendTextMessage(txt);
   };
 
   const fetchDecryptedFile = useCallback(
@@ -5352,9 +5478,18 @@ export default function HyperCordPage() {
       >
         <div className="flex items-center justify-between border-b border-zinc-800 px-3 py-3">
           <div className="flex items-center gap-2 min-w-0" title={wsConnected ? "Подключено (WebSocket)" : "Подключение к серверу..."}>
-            <span className={`h-2.5 w-2.5 rounded-full ${wsConnected ? "bg-emerald-500" : "bg-amber-500 animate-pulse"}`} />
+            <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${wsConnected ? "bg-emerald-500" : "bg-amber-500 animate-pulse"}`} />
             <span className="truncate font-semibold text-sm">{session.username}</span>
-            {!wsConnected && <span className="text-[10px] text-amber-400">Подключение...</span>}
+            {isStagingHost && (
+              <span
+                data-testid="staging-env-badge"
+                title="Тестовый контур (общая база с hc.nexxrt.com)"
+                className="shrink-0 rounded bg-amber-500/20 border border-amber-500/40 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-amber-300"
+              >
+                STAGING
+              </span>
+            )}
+            {!wsConnected && showReconnectingBanner && <span className="text-[10px] text-amber-400">Подключение...</span>}
           </div>
           <div className="flex items-center gap-1">
             <button
@@ -5748,7 +5883,7 @@ export default function HyperCordPage() {
 
       {/* Main Column */}
       <main className="relative flex flex-1 flex-col min-w-0">
-        {!wsConnected && (
+        {showReconnectingBanner && (
           <div
             data-testid="ws-reconnecting-banner"
             className="flex items-center justify-between bg-amber-600/90 px-4 py-1 text-xs text-white"
@@ -6809,19 +6944,7 @@ export default function HyperCordPage() {
                             </button>
                           );
                         }
-                        const chReads = readUpToByChannelPeer[m.channel_id] || {};
-                        const isReadByPeer = Object.entries(chReads).some(
-                          ([uid, seq]) => uid !== session?.userId && m.seq > 0 && seq >= m.seq
-                        );
-                        return (
-                          <span
-                            data-testid={`msg-receipt-${m.message_id}`}
-                            title={isReadByPeer ? "Прочитано" : "Отправлено"}
-                            className={`inline-flex items-center ${isReadByPeer ? "text-sky-400" : "text-zinc-500"}`}
-                          >
-                            {isReadByPeer ? <CheckCheck className="h-3 w-3" /> : <Check className="h-2.5 w-2.5" />}
-                          </span>
-                        );
+                        return null;
                       })()}
                     </div>
                   ) : (
@@ -6938,8 +7061,9 @@ export default function HyperCordPage() {
                             );
                           }
                           const chReads = readUpToByChannelPeer[m.channel_id] || {};
+                          const groupSeq = computeGroupReceiptSeq(visibleMessages, idx);
                           const isReadByPeer = Object.entries(chReads).some(
-                            ([uid, seq]) => uid !== session?.userId && m.seq > 0 && seq >= m.seq
+                            ([uid, seq]) => uid !== session?.userId && groupSeq > 0 && seq >= groupSeq
                           );
                           return (
                             <span
@@ -7152,23 +7276,19 @@ export default function HyperCordPage() {
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
               <button
-                onClick={async () => {
-                  const f = pastedImage.file;
-                  const caption = input.trim();
-                  setPastedImage(null);
-                  if (caption) {
-                    setInput("");
-                    await sendTextMessage(caption);
-                  }
-                  await uploadEncryptedFile(f);
-                }}
-                className="rounded-lg bg-indigo-600 px-3 py-1.5 font-semibold text-white hover:bg-indigo-500"
+                data-testid="pasted-image-send-btn"
+                type="button"
+                disabled={uploadingFile}
+                onClick={() => { void handleComposerSubmit(); }}
+                className="rounded-lg bg-indigo-600 px-3 py-1.5 font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
               >
-                Отправить
+                {uploadingFile ? "Отправка..." : "Отправить"}
               </button>
               <button
+                type="button"
+                disabled={uploadingFile}
                 onClick={() => setPastedImage(null)}
-                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-700 hover:text-white"
+                className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-700 hover:text-white disabled:opacity-50"
                 title="Убрать вложение"
               >
                 <X className="h-4 w-4" />
@@ -7347,9 +7467,7 @@ export default function HyperCordPage() {
                     return;
                   }
                   e.preventDefault();
-                  const txt = input;
-                  setInput("");
-                  sendTextMessage(txt);
+                  void handleComposerSubmit();
                 }
               }}
               placeholder="Написать сообщение... (Enter — отправить, Shift+Enter — перенос, ↑ — история, / — команды)"
@@ -7369,12 +7487,11 @@ export default function HyperCordPage() {
               {silentSend ? <BellOff className="h-4 w-4" /> : <Bell className="h-4 w-4" />}
             </button>
             <button
-              onClick={() => {
-                const txt = input;
-                setInput("");
-                sendTextMessage(txt);
-              }}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-500"
+              data-testid="composer-send-btn"
+              type="button"
+              disabled={uploadingFile || (!input.trim() && !pastedImage)}
+              onClick={() => { void handleComposerSubmit(); }}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50"
             >
               <Send className="h-4 w-4" />
             </button>
@@ -8346,7 +8463,9 @@ export default function HyperCordPage() {
             })
           );
         }}
-        onSendImageToChat={uploadEncryptedFile}
+        onSendImageToChat={async (file) => {
+          await uploadEncryptedFile(file);
+        }}
         onClose={() => setShowBoard(false)}
       />
 

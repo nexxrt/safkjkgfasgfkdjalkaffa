@@ -178,9 +178,13 @@ export interface AdminMemberOption {
   user_id: string;
   username: string;
   display_name?: string;
+  bio?: string;
   role: string;
   is_bot?: boolean;
   avatar_color?: string;
+  avatar_url?: string;
+  status_text?: string;
+  status_color?: string;
   identity_pubkey?: string;
 }
 
@@ -378,6 +382,7 @@ export interface UpdateBotInput {
   enabled?: boolean;
   allowedChannels?: readonly string[];
   scopes?: readonly string[];
+  identityPubkey?: string;
 }
 
 export interface UpdateBotPayload {
@@ -387,6 +392,7 @@ export interface UpdateBotPayload {
   enabled?: boolean;
   allowed_channels?: string[];
   scopes?: MCPScope[];
+  identity_pubkey?: string;
 }
 
 export function buildUpdateBotPayload(
@@ -409,6 +415,12 @@ export function buildUpdateBotPayload(
     payload.allowed_channels = Array.from(
       new Set(input.allowedChannels.map((c) => c.trim()).filter(Boolean)),
     );
+  }
+  if (input.identityPubkey !== undefined) {
+    const pub = input.identityPubkey.trim();
+    if (pub) {
+      payload.identity_pubkey = pub;
+    }
   }
   if (input.scopes !== undefined) {
     for (const raw of input.scopes) {

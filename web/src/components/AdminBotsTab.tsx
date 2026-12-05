@@ -79,6 +79,8 @@ export function AdminBotsTab({
   const [editAvatarColor, setEditAvatarColor] = useState(BOT_AVATAR_COLORS[0]);
   const [editAllowedChannels, setEditAllowedChannels] = useState<string[]>([]);
   const [editScopes, setEditScopes] = useState<MCPScope[]>([]);
+  const [editIdentityPubkey, setEditIdentityPubkey] = useState("");
+  const [editOrigIdentityPubkey, setEditOrigIdentityPubkey] = useState("");
   const [savingBotId, setSavingBotId] = useState<string | null>(null);
 
   // Secrets stay in component memory only
@@ -220,17 +222,21 @@ export function AdminBotsTab({
     setEditAvatarColor(b.avatar_color || BOT_AVATAR_COLORS[0]);
     setEditAllowedChannels([...(b.allowed_channels || [])]);
     setEditScopes(filterAssignableScopes("bot", b.scopes || []));
+    setEditIdentityPubkey(b.identity_pubkey || "");
+    setEditOrigIdentityPubkey(b.identity_pubkey || "");
   };
 
   const handleSaveEdit = async (botId: string) => {
     if (!token || savingBotId) return;
     setError(null);
+    const trimmedPub = editIdentityPubkey.trim();
     const built = buildUpdateBotPayload({
       displayName: editDisplayName,
       description: editDescription,
       avatarColor: editAvatarColor,
       allowedChannels: editAllowedChannels,
       scopes: editScopes,
+      identityPubkey: trimmedPub && trimmedPub !== editOrigIdentityPubkey ? trimmedPub : undefined,
     });
     if (!built.ok) {
       setError(built.error);
@@ -897,6 +903,18 @@ export function AdminBotsTab({
                           onChange={(e) => setEditDescription(e.target.value)}
                           maxLength={200}
                           className="w-full rounded-lg border border-zinc-600 bg-[#1e1f22] px-3 py-1.5 text-sm text-white"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold uppercase text-zinc-400">
+                          X25519 identity_pubkey (base64url, 32 байта)
+                        </label>
+                        <input
+                          type="text"
+                          value={editIdentityPubkey}
+                          onChange={(e) => setEditIdentityPubkey(e.target.value)}
+                          className="w-full rounded-lg border border-zinc-600 bg-[#1e1f22] px-3 py-1.5 font-mono text-xs text-white"
                         />
                       </div>
 
