@@ -16,7 +16,8 @@ RUN go mod download
 COPY server/ ./
 RUN test -n "$TARGETOS" && test -n "$TARGETARCH" && \
     CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -ldflags="-s -w" -o /out/hypercord-server ./cmd/server && \
-    CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -ldflags="-s -w" -o /out/hypercord-mcp ./cmd/mcp
+    CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -ldflags="-s -w" -o /out/hypercord-mcp ./cmd/mcp && \
+    CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -ldflags="-s -w" -o /out/hypercord-kanban-bot ./cmd/kanban-bot
 
 # Stage 3: Minimal runtime image
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
@@ -35,6 +36,7 @@ RUN apk add --no-cache ca-certificates tzdata && \
 WORKDIR /app
 COPY --from=server-builder /out/hypercord-server /app/hypercord-server
 COPY --from=server-builder /out/hypercord-mcp /app/hypercord-mcp
+COPY --from=server-builder /out/hypercord-kanban-bot /app/hypercord-kanban-bot
 COPY --from=web-builder /src/web/out /app/web/out
 
 USER 10001:10001

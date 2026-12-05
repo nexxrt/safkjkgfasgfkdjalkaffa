@@ -202,6 +202,7 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		Enabled         *bool     `json:"enabled"`
 		AllowedChannels *[]string `json:"allowed_channels"`
 		Scopes          *[]string `json:"scopes"`
+		IdentityPubkey  *string   `json:"identity_pubkey"`
 	}
 	if err := decodeJSONBody(w, r, &req, 64*1024); err != nil {
 		writeJSONDecodeError(w, err)
@@ -213,6 +214,19 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	patch.AvatarColor = req.AvatarColor
 	patch.Enabled = req.Enabled
 	patch.AllowedChannels = req.AllowedChannels
+	if req.IdentityPubkey != nil {
+		raw := strings.TrimSpace(*req.IdentityPubkey)
+		pub, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(raw, "="))
+		if err != nil || len(pub) != 32 {
+			pubStd, errStd := base64.StdEncoding.DecodeString(raw)
+			if errStd != nil || len(pubStd) != 32 {
+				writeErr(w, http.StatusBadRequest, "identity_pubkey must decode to 32 bytes")
+				return
+			}
+			pub = pubStd
+		}
+		patch.IdentityPubkey = &pub
+	}
 	if req.Scopes != nil {
 		resolved, err := mcp.ResolveScopes(*req.Scopes, "")
 		if err != nil {

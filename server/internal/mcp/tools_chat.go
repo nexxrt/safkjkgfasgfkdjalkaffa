@@ -241,6 +241,30 @@ func (s *Server) registerChatTools() {
 	})
 
 	s.registerTool(ToolDef{
+		Name:          "room_keys_list",
+		Description:   "Fetch sealed E2EE room keys granted to the authenticated user or bot",
+		RequiredScope: ScopeChatRead,
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+		Handler: func(ctx context.Context, actor *Actor, args map[string]any) (any, error) {
+			keys, err := s.store.GetRoomKeysForUser(actor.UserID)
+			if err != nil {
+				return nil, err
+			}
+			if keys == nil {
+				keys = []store.RoomKey{}
+			}
+			return map[string]any{
+				"user_id":   actor.UserID,
+				"device_id": actor.DeviceID,
+				"keys":      keys,
+			}, nil
+		},
+	})
+
+	s.registerTool(ToolDef{
 		Name:          "chat_send_message",
 		Description:   "Send a client-encrypted E2EE message envelope into an accessible channel (idempotent by message_id)",
 		RequiredScope: ScopeChatWrite,

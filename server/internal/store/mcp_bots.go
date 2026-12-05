@@ -361,6 +361,7 @@ type BotPatch struct {
 	Enabled         *bool
 	AllowedChannels *[]string
 	Scopes          *[]string
+	IdentityPubkey  *[]byte
 }
 
 func validateChannelsExistTx(tx *sql.Tx, channelIDs []string) ([]string, error) {
@@ -541,6 +542,9 @@ func (s *Store) UpdateBot(botID string, patch BotPatch, now int64) (Bot, error) 
 	if patch.Scopes != nil {
 		cur.Scopes = *patch.Scopes
 	}
+	if patch.IdentityPubkey != nil {
+		cur.IdentityPubkey = *patch.IdentityPubkey
+	}
 	cur.UpdatedAt = now
 
 	chansJSON, err := encodeStringSliceJSON(cur.AllowedChannels)
@@ -558,8 +562,8 @@ func (s *Store) UpdateBot(botID string, patch BotPatch, now int64) (Bot, error) 
 		return Bot{}, err
 	}
 	if _, err := tx.Exec(
-		`UPDATE users SET display_name = ?, bio = ?, avatar_color = ?, disabled = ? WHERE user_id = ?`,
-		cur.DisplayName, cur.Description, cur.AvatarColor, boolToInt(!cur.Enabled), cur.UserID,
+		`UPDATE users SET display_name = ?, bio = ?, avatar_color = ?, identity_pubkey = ?, disabled = ? WHERE user_id = ?`,
+		cur.DisplayName, cur.Description, cur.AvatarColor, cur.IdentityPubkey, boolToInt(!cur.Enabled), cur.UserID,
 	); err != nil {
 		return Bot{}, err
 	}

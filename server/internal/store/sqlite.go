@@ -330,9 +330,22 @@ CREATE TABLE IF NOT EXISTS kanban_tasks (
   assignee_id TEXT NOT NULL DEFAULT '',
   position    INTEGER NOT NULL DEFAULT 0,
   created_by  TEXT NOT NULL,
+  updated_by  TEXT NOT NULL DEFAULT '',
   created_at  INTEGER NOT NULL,
   updated_at  INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS kanban_events (
+  event_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id       TEXT NOT NULL,
+  action        TEXT NOT NULL,
+  actor_user_id TEXT NOT NULL,
+  before_json   TEXT NOT NULL DEFAULT '',
+  after_json    TEXT NOT NULL DEFAULT '',
+  created_at    INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_kanban_events_task ON kanban_events(task_id, event_id);
 
 CREATE TABLE IF NOT EXISTS bots (
   bot_id                TEXT PRIMARY KEY,
@@ -395,6 +408,7 @@ CREATE INDEX IF NOT EXISTS idx_mcp_keys_bot ON mcp_api_keys(bot_id);
 		{"users", "is_bot", "INTEGER NOT NULL DEFAULT 0"},
 		{"channels", "allowed_users", "TEXT NOT NULL DEFAULT '[]'"},
 		{"whiteboard_elements", "board_id", "TEXT NOT NULL DEFAULT 'default'"},
+		{"kanban_tasks", "updated_by", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, migration := range migrations {
 		if err := s.ensureColumn(migration.table, migration.column, migration.definition); err != nil {
@@ -2509,12 +2523,13 @@ type KanbanTask struct {
 	AssigneeID  string `json:"assignee_id"`
 	Position    int    `json:"position"`
 	CreatedBy   string `json:"created_by"`
+	UpdatedBy   string `json:"updated_by,omitempty"`
 	CreatedAt   int64  `json:"created_at"`
 	UpdatedAt   int64  `json:"updated_at"`
 }
 
 func (s *Store) ListKanbanTasks() ([]KanbanTask, error) {
-	rows, err := s.DB.Query(`SELECT task_id, title, description, column_id, priority, assignee_id, position, created_by, created_at, updated_at FROM kanban_tasks ORDER BY position ASC, created_at ASC`)
+	rows, err := s.DB.Query(`SELECT task_id, title, description, column_id, priority, assignee_id, position, created_by, updated_by, created_at, updated_at FROM kanban_tasks ORDER BY position ASC, created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -2522,7 +2537,7 @@ func (s *Store) ListKanbanTasks() ([]KanbanTask, error) {
 	out := make([]KanbanTask, 0)
 	for rows.Next() {
 		var t KanbanTask
-		if err := rows.Scan(&t.TaskID, &t.Title, &t.Description, &t.ColumnID, &t.Priority, &t.AssigneeID, &t.Position, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt); err == nil {
+		if err := rows.Scan(&t.TaskID, &t.Title, &t.Description, &t.ColumnID, &t.Priority, &t.AssigneeID, &t.Position, &t.CreatedBy, &t.UpdatedBy, &t.CreatedAt, &t.UpdatedAt); err == nil {
 			out = append(out, t)
 		}
 	}
@@ -2530,10 +2545,14 @@ func (s *Store) ListKanbanTasks() ([]KanbanTask, error) {
 }
 
 func (s *Store) CreateKanbanTask(t KanbanTask) error {
+	updatedBy := t.UpdatedBy
+	if updatedBy == "" {
+		updatedBy = t.CreatedBy
+	}
 	_, err := s.DB.Exec(
-		`INSERT INTO kanban_tasks (task_id, title, description, column_id, priority, assignee_id, position, created_by, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.TaskID, t.Title, t.Description, t.ColumnID, t.Priority, t.AssigneeID, t.Position, t.CreatedBy, t.CreatedAt, t.UpdatedAt,
+		`INSERT INTO kanban_tasks (task_id, title, description, column_id, priority, assignee_id, position, created_by, updated_by, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.TaskID, t.Title, t.Description, t.ColumnID, t.Priority, t.AssigneeID, t.Position, t.CreatedBy, updatedBy, t.CreatedAt, t.UpdatedAt,
 	)
 	return err
 }
@@ -2541,9 +2560,9 @@ func (s *Store) CreateKanbanTask(t KanbanTask) error {
 func (s *Store) GetKanbanTask(id string) (KanbanTask, error) {
 	var t KanbanTask
 	err := s.DB.QueryRow(
-		`SELECT task_id, title, description, column_id, priority, assignee_id, position, created_by, created_at, updated_at FROM kanban_tasks WHERE task_id = ?`,
+		`SELECT task_id, title, description, column_id, priority, assignee_id, position, created_by, updated_by, created_at, updated_at FROM kanban_tasks WHERE task_id = ?`,
 		id,
-	).Scan(&t.TaskID, &t.Title, &t.Description, &t.ColumnID, &t.Priority, &t.AssigneeID, &t.Position, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt)
+	).Scan(&t.TaskID, &t.Title, &t.Description, &t.ColumnID, &t.Priority, &t.AssigneeID, &t.Position, &t.CreatedBy, &t.UpdatedBy, &t.CreatedAt, &t.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return t, ErrNotFound
 	}
@@ -2552,8 +2571,8 @@ func (s *Store) GetKanbanTask(id string) (KanbanTask, error) {
 
 func (s *Store) UpdateKanbanTask(t KanbanTask) error {
 	res, err := s.DB.Exec(
-		`UPDATE kanban_tasks SET title = ?, description = ?, column_id = ?, priority = ?, assignee_id = ?, position = ?, updated_at = ? WHERE task_id = ?`,
-		t.Title, t.Description, t.ColumnID, t.Priority, t.AssigneeID, t.Position, t.UpdatedAt, t.TaskID,
+		`UPDATE kanban_tasks SET title = ?, description = ?, column_id = ?, priority = ?, assignee_id = ?, position = ?, updated_by = ?, updated_at = ? WHERE task_id = ?`,
+		t.Title, t.Description, t.ColumnID, t.Priority, t.AssigneeID, t.Position, t.UpdatedBy, t.UpdatedAt, t.TaskID,
 	)
 	if err != nil {
 		return err

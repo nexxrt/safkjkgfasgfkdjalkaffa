@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,6 +12,28 @@ import (
 
 	"hypercord/server/internal/store"
 )
+
+func (s *Server) recordKanbanMutation(actorUserID, action, taskID string, before, after *store.KanbanTask, ts int64) {
+	var beforeJSON, afterJSON string
+	if before != nil {
+		if b, err := json.Marshal(before); err == nil {
+			beforeJSON = string(b)
+		}
+	}
+	if after != nil {
+		if b, err := json.Marshal(after); err == nil {
+			afterJSON = string(b)
+		}
+	}
+	_, _ = s.store.RecordKanbanEvent(store.KanbanEvent{
+		TaskID:      taskID,
+		Action:      action,
+		ActorUserID: actorUserID,
+		BeforeJSON:  beforeJSON,
+		AfterJSON:   afterJSON,
+		CreatedAt:   ts,
+	})
+}
 
 func validKanbanColumn(col string) bool {
 	switch col {
@@ -225,12 +248,14 @@ func (s *Server) registerKanbanTools() {
 				AssigneeID:  assigneeID,
 				Position:    pos,
 				CreatedBy:   actor.UserID,
+				UpdatedBy:   actor.UserID,
 				CreatedAt:   now,
 				UpdatedAt:   now,
 			}
 			if err := s.store.CreateKanbanTask(t); err != nil {
 				return nil, err
 			}
+			s.recordKanbanMutation(actor.UserID, "create", t.TaskID, nil, &t, now)
 			s.broadcastEvent("kanban.updated", map[string]any{"action": "create", "task": t})
 			return map[string]any{"task": t}, nil
 		},
@@ -258,10 +283,11 @@ func (s *Server) registerKanbanTools() {
 			if err != nil {
 				return nil, err
 			}
-			cur, err := s.store.GetKanbanTask(taskID)
+			before, err := s.store.GetKanbanTask(taskID)
 			if err != nil {
 				return nil, err
 			}
+			cur := before
 			if title, has, err := optString(args, "title"); err != nil {
 				return nil, err
 			} else if has {
@@ -310,9 +336,13 @@ func (s *Server) registerKanbanTools() {
 				cur.Position = pos
 			}
 
+			cur.UpdatedBy = actor.UserID
 			cur.UpdatedAt = time.Now().Unix()
 			if err := s.store.UpdateKanbanTask(cur); err != nil {
 				return nil, err
+			}
+			if before != cur {
+				s.recordKanbanMutation(actor.UserID, "update", cur.TaskID, &before, &cur, cur.UpdatedAt)
 			}
 			s.broadcastEvent("kanban.updated", map[string]any{"action": "update", "task": cur})
 			return map[string]any{"task": cur}, nil
@@ -344,19 +374,24 @@ func (s *Server) registerKanbanTools() {
 			if !validKanbanColumn(col) {
 				return nil, fmt.Errorf("%w: invalid column_id %q", errInvalidParams, col)
 			}
-			cur, err := s.store.GetKanbanTask(taskID)
+			before, err := s.store.GetKanbanTask(taskID)
 			if err != nil {
 				return nil, err
 			}
+			cur := before
 			cur.ColumnID = col
 			if pos, has, err := optInt(args, "position"); err != nil {
 				return nil, err
 			} else if has {
 				cur.Position = pos
 			}
+			cur.UpdatedBy = actor.UserID
 			cur.UpdatedAt = time.Now().Unix()
 			if err := s.store.UpdateKanbanTask(cur); err != nil {
 				return nil, err
+			}
+			if before != cur {
+				s.recordKanbanMutation(actor.UserID, "move", cur.TaskID, &before, &cur, cur.UpdatedAt)
 			}
 			s.broadcastEvent("kanban.updated", map[string]any{"action": "update", "task": cur})
 			return map[string]any{"task": cur}, nil
@@ -406,14 +441,19 @@ func (s *Server) registerKanbanTools() {
 			} else if !ok {
 				return nil, fmt.Errorf("%w: assignee_id %q does not match an active user", errInvalidParams, assigneeID)
 			}
-			cur, err := s.store.GetKanbanTask(taskID)
+			before, err := s.store.GetKanbanTask(taskID)
 			if err != nil {
 				return nil, err
 			}
+			cur := before
 			cur.AssigneeID = assigneeID
+			cur.UpdatedBy = actor.UserID
 			cur.UpdatedAt = time.Now().Unix()
 			if err := s.store.UpdateKanbanTask(cur); err != nil {
 				return nil, err
+			}
+			if before != cur {
+				s.recordKanbanMutation(actor.UserID, "assign", cur.TaskID, &before, &cur, cur.UpdatedAt)
 			}
 			s.broadcastEvent("kanban.updated", map[string]any{"action": "update", "task": cur})
 			return map[string]any{"task": cur}, nil
@@ -436,11 +476,67 @@ func (s *Server) registerKanbanTools() {
 			if err != nil {
 				return nil, err
 			}
+			before, err := s.store.GetKanbanTask(taskID)
+			if err != nil {
+				return nil, err
+			}
 			if err := s.store.DeleteKanbanTask(taskID); err != nil {
 				return nil, err
 			}
+			s.recordKanbanMutation(actor.UserID, "delete", taskID, &before, nil, time.Now().Unix())
 			s.broadcastEvent("kanban.updated", map[string]any{"action": "delete", "task_id": taskID})
 			return map[string]any{"ok": true, "task_id": taskID}, nil
+		},
+	})
+
+	s.registerTool(ToolDef{
+		Name:          "kanban_list_events",
+		Description:   "List Kanban audit events newer than after_id for history bots and automation",
+		RequiredScope: ScopeKanbanRead,
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"after_id": map[string]any{"type": "integer", "minimum": 0},
+				"task_id":  map[string]any{"type": "string"},
+				"limit":    map[string]any{"type": "integer", "minimum": 1, "maximum": 200},
+			},
+		},
+		Handler: func(ctx context.Context, actor *Actor, args map[string]any) (any, error) {
+			afterID, _, err := optInt64(args, "after_id")
+			if err != nil {
+				return nil, err
+			}
+			if afterID < 0 {
+				afterID = 0
+			}
+			taskID, _, err := optString(args, "task_id")
+			if err != nil {
+				return nil, err
+			}
+			limit, hasLimit, err := optInt(args, "limit")
+			if err != nil {
+				return nil, err
+			}
+			if !hasLimit || limit <= 0 || limit > 200 {
+				limit = 100
+			}
+			events, err := s.store.ListKanbanEvents(afterID, taskID, limit)
+			if err != nil {
+				return nil, err
+			}
+			latestID, err := s.store.LatestKanbanEventID()
+			if err != nil {
+				return nil, err
+			}
+			nextAfterID := afterID
+			if len(events) > 0 {
+				nextAfterID = events[len(events)-1].EventID
+			}
+			return map[string]any{
+				"events":          events,
+				"next_after_id":   nextAfterID,
+				"latest_event_id": latestID,
+			}, nil
 		},
 	})
 }

@@ -1,0 +1,24 @@
+services:
+  kanban-bot:
+    image: ${HYPERCORD_IMAGE:?Set HYPERCORD_IMAGE to the HyperCord immutable GHCR digest}
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: ["/app/hypercord-kanban-bot"]
+    env_file:
+      - .env
+    volumes:
+      - kanban_bot_data:/bot-data
+    networks:
+      - deploy_default
+
+volumes:
+  kanban_bot_data:
+
+networks:
+  deploy_default:
+    external: true

@@ -406,6 +406,17 @@ func TestMCPFullPlatformE2E(t *testing.T) {
 		t.Fatalf("expected bot sender_user_id=%s, got %v", botUserID, botMsgEv)
 	}
 
+	// Bot fetches its own sealed room key via MCP room_keys_list and unseals it locally.
+	botRKRes := mcpToolCall(t, ts.URL, botKey, "room_keys_list", nil)
+	botKeys := botRKRes["keys"].([]any)
+	if len(botKeys) != 1 {
+		t.Fatalf("expected 1 sealed room key for bot, got %v", botKeys)
+	}
+	unsealedForBot, err := e2ee.UnsealRoomKey(botKeys[0].(map[string]any)["encrypted_room_key"].(string), botPriv.Bytes())
+	if err != nil || !bytes.Equal(unsealedForBot, roomKey) {
+		t.Fatalf("bot failed to unseal room_keys_list entry: err=%v", err)
+	}
+
 	// Bot is not allowed in privChID -> fails closed.
 	mcpToolExpectErr(t, ts.URL, botKey, "chat_send_message", map[string]any{
 		"channel_id": privChID, "key_epoch": 1, "ciphertext": botCT, "nonce": botNonce,
