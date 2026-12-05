@@ -175,6 +175,29 @@ import {
   WS_PROBE_TIMEOUT_MS,
   shouldProbeConnection,
 } from "@/lib/ws-stability";
+import {
+  TYPING_IDLE_STOP_MS,
+  TYPING_REMOTE_TTL_MS,
+  applyRemoteTypingEvent,
+  clearUserTyping,
+  formatTypingLabel,
+  getActiveTypingUserIds,
+  hasAnyTypingEntries,
+  pruneExpiredTyping,
+  shouldSendTypingHeartbeat,
+  type TypingStateByChannel,
+} from "@/lib/typing-indicator";
+import { sendWsEvent } from "@/lib/ws-send";
+import {
+  clearDecryptedImageCache,
+  getCachedImageUrl,
+  setCachedImageUrl,
+} from "@/lib/decrypted-image-cache";
+import {
+  clearSessionClientStorage,
+  filterOutboxForUser,
+} from "@/lib/session-cleanup";
+import { stripProfileSettings } from "@/lib/profile-settings";
 import { ChatMessageBody } from "@/components/ChatMessageBody";
 import { ChatMessageReactions } from "@/components/ChatMessageReactions";
 import {
@@ -197,30 +220,6 @@ import { SoundpadModal, playSoundpadEffect } from "@/components/SoundpadModal";
 import { TamagotchiPet } from "@/components/TamagotchiPet";
 import { WhiteboardModal, type BoardStroke, type WbElement } from "@/components/WhiteboardModal";
 import { KanbanBoardModal } from "@/components/KanbanBoardModal";
-
-// LRU cache for decrypted image object URLs (prevents re-decrypting and scroll jumps when switching channels)
-const MAX_IMAGE_CACHE = 80;
-const decryptedImageUrlCache = new Map<string, string>();
-function getCachedImageUrl(key: string): string | null {
-  const hit = decryptedImageUrlCache.get(key);
-  if (!hit) return null;
-  decryptedImageUrlCache.delete(key);
-  decryptedImageUrlCache.set(key, hit);
-  return hit;
-}
-function setCachedImageUrl(key: string, url: string) {
-  if (decryptedImageUrlCache.has(key)) {
-    decryptedImageUrlCache.delete(key);
-  } else if (decryptedImageUrlCache.size >= MAX_IMAGE_CACHE) {
-    const oldestKey = decryptedImageUrlCache.keys().next().value;
-    if (oldestKey) {
-      const oldestUrl = decryptedImageUrlCache.get(oldestKey);
-      decryptedImageUrlCache.delete(oldestKey);
-      if (oldestUrl) URL.revokeObjectURL(oldestUrl);
-    }
-  }
-  decryptedImageUrlCache.set(key, url);
-}
 
 const ANDROID_NATIVE_SAVE_MAX_BYTES = 16 * 1024 * 1024;
 
@@ -437,7 +436,8 @@ export default function HyperCordPage() {
     setMessages,
     setRawMessages,
   } = useBoundedChatMessages<ChatMessage>(activeChannelRef);
-  const [typingUsers, setTypingUsers] = useState<Record<string, boolean>>({});
+  const [typingState, setTypingState] = useState<TypingStateByChannel>({});
+  const [typingNowMs, setTypingNowMs] = useState<number>(() => Date.now());
   const [searchQuery, setSearchQuery] = useState("");
 
   // Composer & UI state
@@ -565,7 +565,12 @@ export default function HyperCordPage() {
     if (typeof window === "undefined") return DEFAULT_CLIENT_SETTINGS;
     try {
       const raw = localStorage.getItem("hc_client_settings");
-      if (raw) return { ...DEFAULT_CLIENT_SETTINGS, ...JSON.parse(raw) };
+      if (raw) {
+        return {
+          ...DEFAULT_CLIENT_SETTINGS,
+          ...stripProfileSettings(JSON.parse(raw) as Partial<ClientSettings>),
+        };
+      }
     } catch {}
     return DEFAULT_CLIENT_SETTINGS;
   });
@@ -762,6 +767,18 @@ export default function HyperCordPage() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bcRef = useRef<BroadcastChannel | null>(null);
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTypingSentAtRef = useRef<number>(0);
+  const typingActiveChannelRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!hasAnyTypingEntries(typingState)) return;
+    const id = setInterval(() => {
+      const now = Date.now();
+      setTypingNowMs(now);
+      setTypingState((prev) => pruneExpiredTyping(prev, now));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [typingState]);
 
   useEffect(() => {
     sessionRef.current = session;
@@ -776,6 +793,18 @@ export default function HyperCordPage() {
   const needInitialScrollRef = useRef(true);
 
   useEffect(() => {
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    if (typingActiveChannelRef.current && typingActiveChannelRef.current !== activeChannelId) {
+      sendWsEvent(wsRef.current, "typing", {
+        channel_id: typingActiveChannelRef.current,
+        active: false,
+      });
+      typingActiveChannelRef.current = null;
+      lastTypingSentAtRef.current = 0;
+    }
     activeChannelRef.current = activeChannelId;
     needInitialScrollRef.current = true;
     // Restore per-channel draft
@@ -1154,11 +1183,7 @@ export default function HyperCordPage() {
     const sendFocus = () => {
       const visible = !document.hidden;
       const active = visible && document.hasFocus();
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
-        try {
-          wsRef.current.send(JSON.stringify({ t: "client.focus", ts: Math.floor(Date.now() / 1000), payload: { active: visible } }));
-        } catch {}
-      }
+      sendWsEvent(wsRef.current, "client.focus", { active: visible });
       if ((visible || active) && activeChannelRef.current) {
         const chId = activeChannelRef.current;
         let maxSeq = 0;
@@ -1177,17 +1202,13 @@ export default function HyperCordPage() {
     const resetIdle = () => {
       if (myPresenceStatusRef.current === "idle") {
         setMyPresenceStatus("online");
-        if (wsRef.current?.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ t: "presence.status", ts: Math.floor(Date.now() / 1000), payload: { status: "online" } }));
-        }
+        sendWsEvent(wsRef.current, "presence.status", { status: "online" });
       }
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         if (myPresenceStatusRef.current === "online") {
           setMyPresenceStatus("idle");
-          if (wsRef.current?.readyState === WebSocket.OPEN) {
-            wsRef.current.send(JSON.stringify({ t: "presence.status", ts: Math.floor(Date.now() / 1000), payload: { status: "idle" } }));
-          }
+          sendWsEvent(wsRef.current, "presence.status", { status: "idle" });
         }
       }, 5 * 60 * 1000);
     };
@@ -1470,6 +1491,12 @@ export default function HyperCordPage() {
             headers: { Authorization: `Bearer ${current.token}` },
           }).catch(() => {});
         }
+        clearDecryptedImageCache();
+        clearSessionClientStorage(localStorage);
+        setTypingState({});
+        setMessages([]);
+        outboxRef.current = [];
+        sentHistoryRef.current = [];
         setSession(null);
       } else if (ev.data?.type === "channel") {
         setActiveChannelId(ev.data.channelId);
@@ -1486,12 +1513,15 @@ export default function HyperCordPage() {
         if (s.deviceId) sessionStorage.setItem("hc_tab_device_id", s.deviceId);
       } catch {}
     } else {
-      try {
-        localStorage.removeItem("hc_web_session");
-      } catch {}
+      clearDecryptedImageCache();
+      clearSessionClientStorage(localStorage);
+      setTypingState({});
+      setMessages([]);
+      outboxRef.current = [];
+      sentHistoryRef.current = [];
       bcRef.current?.postMessage({ type: "logout" });
     }
-  }, []);
+  }, [setMessages]);
 
   useEffect(() => {
     try {
@@ -1732,25 +1762,17 @@ export default function HyperCordPage() {
 
   const toggleTodoItem = useCallback(
     (messageId: string, itemIndex: number, done: boolean) => {
-      wsRef.current?.send(
-        JSON.stringify({
-          t: "msg.todo.toggle",
-          ts: Math.floor(Date.now() / 1000),
-          payload: { message_id: messageId, item_idx: itemIndex, done },
-        }),
-      );
+      sendWsEvent(wsRef.current, "msg.todo.toggle", {
+        message_id: messageId,
+        item_idx: itemIndex,
+        done,
+      });
     },
     [],
   );
 
   const toggleReaction = useCallback((messageId: string, emoji: string) => {
-    wsRef.current?.send(
-      JSON.stringify({
-        t: "msg.react",
-        ts: Math.floor(Date.now() / 1000),
-        payload: { message_id: messageId, emoji },
-      }),
-    );
+    sendWsEvent(wsRef.current, "msg.react", { message_id: messageId, emoji });
   }, []);
 
   const loadChannelMessages = useCallback(
@@ -3686,7 +3708,7 @@ export default function HyperCordPage() {
       const rawOutbox = localStorage.getItem("hc_outbox_v1");
       if (rawOutbox) {
         const parsed = JSON.parse(rawOutbox) as OutboxItem[];
-        const mine = Array.isArray(parsed) ? parsed.filter((x) => x && x.sender_user_id === session.userId) : [];
+        const mine = Array.isArray(parsed) ? filterOutboxForUser(parsed.filter(Boolean), session.userId) : [];
         if (mine.length > 0) {
           outboxRef.current = mine;
           setMessages((prev) => {
@@ -3813,6 +3835,9 @@ export default function HyperCordPage() {
               const m = decodeWireMessage(p, sess.bundle);
               if (m) {
                 markMessageDelivered(m.message_id, m.seq);
+                if (m.sender_user_id !== sess.userId) {
+                  setTypingState((prev) => clearUserTyping(prev, m.channel_id, m.sender_user_id));
+                }
                 const cachedChannelMessages = messagesRef.current.filter(
                   (message) => message.channel_id === m.channel_id,
                 );
@@ -4016,9 +4041,20 @@ export default function HyperCordPage() {
             );
             break;
           }
-          case "typing":
-            setTypingUsers((prev) => ({ ...prev, [String(p.user_id)]: Boolean(p.active) }));
+          case "typing": {
+            const now = Date.now();
+            setTypingNowMs(now);
+            setTypingState((prev) =>
+              applyRemoteTypingEvent(prev, {
+                channelId: String(p.channel_id || ""),
+                userId: String(p.user_id || ""),
+                active: Boolean(p.active),
+                nowMs: now,
+                ttlMs: TYPING_REMOTE_TTL_MS,
+              }),
+            );
             break;
+          }
           case "presence":
           case "presence.snapshot":
             refreshMembers(sess.token).catch(() => {});
@@ -4577,7 +4613,20 @@ export default function HyperCordPage() {
   // Messaging & Files
   const sendTextMessage = async (textToSend: string) => {
     const trimmed = textToSend.trim();
-    if (!trimmed || !session || !wsRef.current) return;
+    if (!trimmed || !session) return;
+
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    if (typingActiveChannelRef.current) {
+      sendWsEvent(wsRef.current, "typing", {
+        channel_id: typingActiveChannelRef.current,
+        active: false,
+      });
+      typingActiveChannelRef.current = null;
+      lastTypingSentAtRef.current = 0;
+    }
 
     // Record in Up-arrow history
     sentHistoryRef.current = [...sentHistoryRef.current.slice(-49), trimmed];
@@ -4589,9 +4638,7 @@ export default function HyperCordPage() {
 
     if (trimmed === "/pee" || trimmed === "/doodoo" || trimmed === "/megadoodoo" || trimmed === "/goyda") {
       const effect = trimmed.slice(1);
-      wsRef.current.send(
-        JSON.stringify({ t: "fx.trigger", ts: Math.floor(Date.now() / 1000), payload: { effect, channel_id: activeChannelId } })
-      );
+      sendWsEvent(wsRef.current, "fx.trigger", { effect, channel_id: activeChannelId });
       return;
     }
     if (trimmed === "/music" || trimmed === "/player") {
@@ -4657,18 +4704,11 @@ export default function HyperCordPage() {
         editingMsg.key_epoch,
         { text: finalText, ...(editingMsg.reply_to ? { reply_to: editingMsg.reply_to } : {}) }
       );
-      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      if (!sendWsEvent(wsRef.current, "msg.edit", { message_id: editingMsg.message_id, ciphertext, nonce })) {
         forceReconnectRef.current?.();
         alert("Нет соединения с сервером. Попробуйте сохранить чуть позже.");
         return;
       }
-      wsRef.current.send(
-        JSON.stringify({
-          t: "msg.edit",
-          ts: Math.floor(Date.now() / 1000),
-          payload: { message_id: editingMsg.message_id, ciphertext, nonce },
-        })
-      );
       setMessages((prev) =>
         prev.map((m) => (m.message_id === editingMsg.message_id ? { ...m, text: finalText, edited_at: Math.floor(Date.now() / 1000) } : m))
       );
@@ -5299,9 +5339,9 @@ export default function HyperCordPage() {
   }
 
   const lastMessageAt = messages.length > 0 ? messages[messages.length - 1].created_at : 0;
-  const typingNames = Object.entries(typingUsers)
-    .filter(([uid, active]) => active && uid !== session.userId)
-    .map(([uid]) => memberMap[uid]?.username || uid);
+  const typingNames = getActiveTypingUserIds(typingState, activeChannelId, session.userId, typingNowMs).map(
+    (uid) => memberMap[uid]?.username || uid,
+  );
 
   const slashSuggestions = input.startsWith("/") && !input.includes(" ")
     ? SLASH_COMMANDS.filter((c) => c.cmd.startsWith(input.toLowerCase()))
@@ -5543,13 +5583,7 @@ export default function HyperCordPage() {
               data-testid={`presence-btn-${st.id}`}
               onClick={() => {
                 setMyPresenceStatus(st.id);
-                wsRef.current?.send(
-                  JSON.stringify({
-                    t: "presence.status",
-                    ts: Math.floor(Date.now() / 1000),
-                    payload: { status: st.id },
-                  })
-                );
+                sendWsEvent(wsRef.current, "presence.status", { status: st.id });
               }}
               className={`flex flex-1 items-center justify-center gap-1 rounded px-1.5 py-1 font-medium transition ${
                 myPresenceStatus === st.id
@@ -6080,20 +6114,14 @@ export default function HyperCordPage() {
             channelId={callStatus === "connected" ? "global" : activeChannelId}
             pingMs={pingMs}
             onSync={(action, url, title, time, queue) => {
-              wsRef.current?.send(
-                JSON.stringify({
-                  t: "media.sync",
-                  ts: Math.floor(Date.now() / 1000),
-                  payload: {
-                    action,
-                    url,
-                    title,
-                    time: time || 0,
-                    channel_id: callStatus === "connected" ? "global" : activeChannelId,
-                    ...(queue !== undefined ? { queue } : {}),
-                  },
-                })
-              );
+              sendWsEvent(wsRef.current, "media.sync", {
+                action,
+                url,
+                title,
+                time: time || 0,
+                channel_id: callStatus === "connected" ? "global" : activeChannelId,
+                ...(queue !== undefined ? { queue } : {}),
+              });
             }}
             onClose={() => setShowMediaPlayer(false)}
           />
@@ -7165,7 +7193,7 @@ export default function HyperCordPage() {
                     </button>
                     <button
                       onClick={() =>
-                        wsRef.current?.send(JSON.stringify({ t: "msg.pin", ts: Math.floor(Date.now() / 1000), payload: { message_id: m.message_id, pinned: !m.pinned } }))
+                        sendWsEvent(wsRef.current, "msg.pin", { message_id: m.message_id, pinned: !m.pinned })
                       }
                       title={m.pinned ? "Открепить" : "Закрепить"}
                       className="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-white"
@@ -7187,7 +7215,7 @@ export default function HyperCordPage() {
                     {(isMe || session.role === "admin") && (
                       <button
                         onClick={() =>
-                          wsRef.current?.send(JSON.stringify({ t: "msg.delete", ts: Math.floor(Date.now() / 1000), payload: { message_id: m.message_id } }))
+                          sendWsEvent(wsRef.current, "msg.delete", { message_id: m.message_id })
                         }
                         title="Удалить"
                         className="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-rose-400"
@@ -7239,7 +7267,7 @@ export default function HyperCordPage() {
                   <span className="typing-dot inline-block h-1.5 w-1.5 rounded-full bg-indigo-400" />
                   <span className="typing-dot inline-block h-1.5 w-1.5 rounded-full bg-indigo-400" />
                 </span>
-                <span>{typingNames.join(", ")} печатает...</span>
+                <span>{formatTypingLabel(typingNames)}</span>
               </>
             )}
           </div>
@@ -7403,12 +7431,37 @@ export default function HyperCordPage() {
               rows={1}
               value={input}
               onChange={(e) => {
-                setInput(e.target.value);
-                wsRef.current?.send(JSON.stringify({ t: "typing", ts: Math.floor(Date.now() / 1000), payload: { active: true } }));
+                const nextVal = e.target.value;
+                setInput(nextVal);
+                const ch = activeChannelId;
+                if (!nextVal.trim()) {
+                  if (typingTimeoutRef.current) {
+                    clearTimeout(typingTimeoutRef.current);
+                    typingTimeoutRef.current = null;
+                  }
+                  if (typingActiveChannelRef.current) {
+                    sendWsEvent(wsRef.current, "typing", { channel_id: typingActiveChannelRef.current, active: false });
+                    typingActiveChannelRef.current = null;
+                    lastTypingSentAtRef.current = 0;
+                  }
+                  return;
+                }
+                const now = Date.now();
+                if (shouldSendTypingHeartbeat(lastTypingSentAtRef.current, now) || typingActiveChannelRef.current !== ch) {
+                  if (sendWsEvent(wsRef.current, "typing", { channel_id: ch, active: true })) {
+                    lastTypingSentAtRef.current = now;
+                    typingActiveChannelRef.current = ch;
+                  }
+                }
                 if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
                 typingTimeoutRef.current = setTimeout(() => {
-                  wsRef.current?.send(JSON.stringify({ t: "typing", ts: Math.floor(Date.now() / 1000), payload: { active: false } }));
-                }, 2000);
+                  typingTimeoutRef.current = null;
+                  sendWsEvent(wsRef.current, "typing", { channel_id: ch, active: false });
+                  if (typingActiveChannelRef.current === ch) {
+                    typingActiveChannelRef.current = null;
+                  }
+                  lastTypingSentAtRef.current = 0;
+                }, TYPING_IDLE_STOP_MS);
               }}
               onKeyDown={(e) => {
                 if (e.key === "Tab") {
@@ -7520,13 +7573,10 @@ export default function HyperCordPage() {
                   key={em}
                   onClick={() => {
                     setRecentEmojis(pushRecentEmoji(em).slice(0, 5));
-                    wsRef.current?.send(
-                      JSON.stringify({
-                        t: "msg.react",
-                        ts: Math.floor(Date.now() / 1000),
-                        payload: { message_id: mobileMsgSheet.message_id, emoji: em },
-                      })
-                    );
+                    sendWsEvent(wsRef.current, "msg.react", {
+                      message_id: mobileMsgSheet.message_id,
+                      emoji: em,
+                    });
                     setMobileMsgSheet(null);
                   }}
                   className="flex h-10 w-10 items-center justify-center rounded-full text-xl active:scale-90 transition-transform hover:bg-zinc-700"
@@ -7580,13 +7630,10 @@ export default function HyperCordPage() {
               )}
               <button
                 onClick={() => {
-                  wsRef.current?.send(
-                    JSON.stringify({
-                      t: "msg.pin",
-                      ts: Math.floor(Date.now() / 1000),
-                      payload: { message_id: mobileMsgSheet.message_id, pinned: !mobileMsgSheet.pinned },
-                    })
-                  );
+                  sendWsEvent(wsRef.current, "msg.pin", {
+                    message_id: mobileMsgSheet.message_id,
+                    pinned: !mobileMsgSheet.pinned,
+                  });
                   setMobileMsgSheet(null);
                 }}
                 className="flex min-h-[44px] w-full items-center gap-3 rounded-xl bg-[#1e1f22] px-4 py-2.5 text-left text-zinc-100 active:scale-[0.99]"
@@ -7608,13 +7655,9 @@ export default function HyperCordPage() {
                   </button>
                   <button
                     onClick={() => {
-                      wsRef.current?.send(
-                        JSON.stringify({
-                          t: "msg.delete",
-                          ts: Math.floor(Date.now() / 1000),
-                          payload: { message_id: mobileMsgSheet.message_id },
-                        })
-                      );
+                      sendWsEvent(wsRef.current, "msg.delete", {
+                        message_id: mobileMsgSheet.message_id,
+                      });
                       setMobileMsgSheet(null);
                     }}
                     className="flex min-h-[44px] w-full items-center gap-3 rounded-xl bg-[#1e1f22] px-4 py-2.5 text-left text-rose-400 active:scale-[0.99]"
@@ -7913,13 +7956,7 @@ export default function HyperCordPage() {
         <EmojiPicker
           onSelect={(em) => {
             setRecentEmojis(pushRecentEmoji(em).slice(0, 5));
-            wsRef.current?.send(
-              JSON.stringify({
-                t: "msg.react",
-                ts: Math.floor(Date.now() / 1000),
-                payload: { message_id: emojiPickerMsgId, emoji: em },
-              })
-            );
+            sendWsEvent(wsRef.current, "msg.react", { message_id: emojiPickerMsgId, emoji: em });
             setEmojiPickerMsgId(null);
           }}
           onClose={() => setEmojiPickerMsgId(null)}
@@ -8092,7 +8129,7 @@ export default function HyperCordPage() {
                     <button
                       key={em}
                       onClick={() => {
-                        wsRef.current?.send(JSON.stringify({ t: "msg.react", ts: Math.floor(Date.now() / 1000), payload: { message_id: cm.message_id, emoji: em } }));
+                        sendWsEvent(wsRef.current, "msg.react", { message_id: cm.message_id, emoji: em });
                         setContextMenu(null);
                       }}
                       className="rounded p-1 text-sm hover:bg-zinc-700"
@@ -8134,7 +8171,7 @@ export default function HyperCordPage() {
                 )}
                 <button
                   onClick={() => {
-                    wsRef.current?.send(JSON.stringify({ t: "msg.pin", ts: Math.floor(Date.now() / 1000), payload: { message_id: cm.message_id, pinned: !cm.pinned } }));
+                    sendWsEvent(wsRef.current, "msg.pin", { message_id: cm.message_id, pinned: !cm.pinned });
                     setContextMenu(null);
                   }}
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-indigo-600 hover:text-white"
@@ -8157,7 +8194,7 @@ export default function HyperCordPage() {
                 {(isOwn || session?.role === "admin") && (
                   <button
                     onClick={() => {
-                      wsRef.current?.send(JSON.stringify({ t: "msg.delete", ts: Math.floor(Date.now() / 1000), payload: { message_id: cm.message_id } }));
+                      sendWsEvent(wsRef.current, "msg.delete", { message_id: cm.message_id });
                       setContextMenu(null);
                     }}
                     className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-rose-400 hover:bg-rose-600 hover:text-white"
@@ -8408,13 +8445,12 @@ export default function HyperCordPage() {
         isOpen={showSoundpad}
         token={session.token}
         onPlay={(soundId, soundName) => {
-          wsRef.current?.send(
-            JSON.stringify({
-              t: "fx.trigger",
-              ts: Math.floor(Date.now() / 1000),
-              payload: { effect: "soundpad", channel_id: activeChannelId, sound_id: soundId, sound_name: soundName },
-            })
-          );
+          sendWsEvent(wsRef.current, "fx.trigger", {
+            effect: "soundpad",
+            channel_id: activeChannelId,
+            sound_id: soundId,
+            sound_name: soundName,
+          });
         }}
         onClose={() => setShowSoundpad(false)}
       />
@@ -8428,40 +8464,26 @@ export default function HyperCordPage() {
         incomingStroke={incomingStroke}
         clearSignal={boardClearSignal}
         onUpsertElement={(el, boardId) => {
-          wsRef.current?.send(
-            JSON.stringify({
-              t: "wb.upsert",
-              ts: Math.floor(Date.now() / 1000),
-              payload: { id: el.id, kind: el.kind, board_id: boardId || "default", data: el },
-            })
-          );
+          sendWsEvent(wsRef.current, "wb.upsert", {
+            id: el.id,
+            kind: el.kind,
+            board_id: boardId || "default",
+            data: el,
+          });
         }}
         onDeleteElement={(id, boardId) => {
-          wsRef.current?.send(
-            JSON.stringify({
-              t: "wb.delete",
-              ts: Math.floor(Date.now() / 1000),
-              payload: { id, board_id: boardId || "default" },
-            })
-          );
+          sendWsEvent(wsRef.current, "wb.delete", { id, board_id: boardId || "default" });
         }}
         onClearBoard={(boardId) => {
-          wsRef.current?.send(
-            JSON.stringify({
-              t: "wb.clear",
-              ts: Math.floor(Date.now() / 1000),
-              payload: { board_id: boardId || "default" },
-            })
-          );
+          sendWsEvent(wsRef.current, "wb.clear", { board_id: boardId || "default" });
         }}
         onCursorMove={(x, y, boardId) => {
-          wsRef.current?.send(
-            JSON.stringify({
-              t: "wb.cursor",
-              ts: Math.floor(Date.now() / 1000),
-              payload: { x, y, board_id: boardId || "default", username: session.username },
-            })
-          );
+          sendWsEvent(wsRef.current, "wb.cursor", {
+            x,
+            y,
+            board_id: boardId || "default",
+            username: session.username,
+          });
         }}
         onSendImageToChat={async (file) => {
           await uploadEncryptedFile(file);
