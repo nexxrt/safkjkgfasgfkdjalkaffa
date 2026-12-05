@@ -1,8 +1,8 @@
 "use client";
 
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import packageJson from "../../package.json";
-import QRCode from "qrcode";
 import {
   AlertCircle,
   ArrowLeftRight,
@@ -198,28 +198,79 @@ import {
   filterOutboxForUser,
 } from "@/lib/session-cleanup";
 import { stripProfileSettings } from "@/lib/profile-settings";
+import { getRecentEmojis, pushRecentEmoji } from "@/lib/emoji-recents";
+import { playSoundpadEffect } from "@/lib/soundpad-effects";
+import {
+  normalizeSharedMediaURL,
+  type SharedMediaQueueItem,
+  type SharedMediaState,
+} from "@/lib/shared-media-types";
+import {
+  computeEmojiFingerprint,
+  dayKeyFromUnix,
+  DEFAULT_CLIENT_SETTINGS,
+  formatBytes,
+  formatDayLabel,
+  formatDuration,
+  isImageName,
+  QUICK_REACTIONS,
+  SLASH_COMMANDS,
+  STATUS_COLORS,
+  type Channel,
+  type OutboxItem,
+  type SessionData,
+} from "@/lib/app-types";
 import { ChatMessageBody } from "@/components/ChatMessageBody";
 import { ChatMessageReactions } from "@/components/ChatMessageReactions";
 import {
   VirtualizedMessageList,
   type VirtualizedMessageListHandle,
 } from "@/components/VirtualizedMessageList";
-import { DateCalendarModal } from "@/components/DateCalendarModal";
-import { EmojiPicker, getRecentEmojis, pushRecentEmoji } from "@/components/EmojiPicker";
 import { FxOverlay } from "@/components/FxOverlay";
-import { GiphyPicker } from "@/components/GiphyPicker";
 import { OnboardingView } from "@/components/OnboardingView";
-import { SettingsModal, type ClientSettings, type SettingsTab } from "@/components/SettingsModal";
-import {
-  SharedMediaPlayer,
-  normalizeSharedMediaURL,
-  type SharedMediaQueueItem,
-  type SharedMediaState,
-} from "@/components/SharedMediaPlayer";
-import { SoundpadModal, playSoundpadEffect } from "@/components/SoundpadModal";
+import type { ClientSettings, SettingsTab } from "@/components/SettingsModal";
 import { TamagotchiPet } from "@/components/TamagotchiPet";
-import { WhiteboardModal, type BoardStroke, type WbElement } from "@/components/WhiteboardModal";
-import { KanbanBoardModal } from "@/components/KanbanBoardModal";
+import type { BoardStroke, WbElement } from "@/components/WhiteboardModal";
+import { FileGridThumb, ImageAttachment, MediaAttachment } from "@/components/chat/MediaAttachments";
+import { VideoTile, AudioStreamTile } from "@/components/call/MediaTiles";
+import { TotpResetSetupModal } from "@/components/auth/TotpResetSetupModal";
+import { UserProfileModal } from "@/components/modals/UserProfileModal";
+import { ChannelSettingsModal } from "@/components/modals/ChannelSettingsModal";
+import { MobileMessageSheet } from "@/components/chat/MobileMessageSheet";
+import { MessageContextMenu } from "@/components/chat/MessageContextMenu";
+
+const DateCalendarModal = dynamic(
+  () => import("@/components/DateCalendarModal").then((m) => m.DateCalendarModal),
+  { ssr: false },
+);
+const EmojiPicker = dynamic(
+  () => import("@/components/EmojiPicker").then((m) => m.EmojiPicker),
+  { ssr: false },
+);
+const GiphyPicker = dynamic(
+  () => import("@/components/GiphyPicker").then((m) => m.GiphyPicker),
+  { ssr: false },
+);
+const SettingsModal = dynamic(
+  () => import("@/components/SettingsModal").then((m) => m.SettingsModal),
+  { ssr: false },
+);
+const SharedMediaPlayer = dynamic(
+  () => import("@/components/SharedMediaPlayer").then((m) => m.SharedMediaPlayer),
+  { ssr: false },
+);
+const SoundpadModal = dynamic(
+  () => import("@/components/SoundpadModal").then((m) => m.SoundpadModal),
+  { ssr: false },
+);
+const WhiteboardModal = dynamic(
+  () => import("@/components/WhiteboardModal").then((m) => m.WhiteboardModal),
+  { ssr: false },
+);
+const KanbanBoardModal = dynamic(
+  () => import("@/components/KanbanBoardModal").then((m) => m.KanbanBoardModal),
+  { ssr: false },
+);
 
 const ANDROID_NATIVE_SAVE_MAX_BYTES = 16 * 1024 * 1024;
 
@@ -255,145 +306,6 @@ async function readResponseTextBounded(response: Response, maxBytes = 512): Prom
     reader.releaseLock();
     for (const chunk of chunks) chunk.fill(0);
   }
-}
-
-interface Channel {
-  channel_id: string;
-  name: string;
-  allowed_users?: string[];
-}
-
-interface OutboxItem {
-  message_id: string;
-  channel_id: string;
-  key_epoch: number;
-  ciphertext: string;
-  nonce: string;
-  silent: boolean;
-  text: string;
-  reply_to?: string;
-  created_at: number;
-  sender_user_id: string;
-  sender_device_id: string;
-}
-
-interface SessionData {
-  token: string;
-  userId: string;
-  username: string;
-  role: string;
-  deviceId: string;
-  kekB64: string;
-  bundleVersion: number;
-  bundle: UserKeyBundle;
-}
-
-const QUICK_REACTIONS = ["👍", "❤️", "😂", "🔥", "💩"];
-
-const SLASH_COMMANDS = [
-  { cmd: "/pee", desc: "Запустить жёлтый дождь на 3 секунды для всех участников" },
-  { cmd: "/doodoo", desc: "Запустить дождь из какашек 💩 на 4 секунды для всех" },
-  { cmd: "/megadoodoo", desc: "Бросить гигантскую какашку 💩 в экран всех участников" },
-  { cmd: "/goyda", desc: "Запустить развивающийся триколор на весь экран на 3 секунды" },
-  { cmd: "/music", desc: "Открыть общий медиа-плеер (YouTube / mp3)" },
-  { cmd: "/todo", desc: "Создать общий список задач (/todo Заголовок | Задача 1 | Задача 2)" },
-  { cmd: "/cipher", desc: "Показать эмодзи-хеш ключей шифрования (проверка MITM)" },
-  { cmd: "/soundpad", desc: "Открыть общий Soundpad (только в звонке)" },
-  { cmd: "/board", desc: "Открыть совместную доску для схем и рисования" },
-  { cmd: "/kanban", desc: "Открыть доску задач (Kanban)" },
-  { cmd: "/silent", desc: "Отправить тихое сообщение без уведомления (/silent текст)" },
-  { cmd: "/shrug", desc: "Отправить ¯\\_(ツ)_/¯ в чат" },
-  { cmd: "/clear", desc: "Очистить поле ввода" },
-];
-
-const CIPHER_EMOJIS = [
-  "🐶","🐱","🐭","🐹","🐰","🦊","🐻","🐼","🐨","🐯","🦁","🐮","🐷","🐸","🐵","🐔",
-  "🐧","🐦","🦆","🦅","🦉","🦇","🐺","🐗","🐴","🦄","🐝","🦋","🐌","🐞","🐢","🐍",
-  "🍎","🍐","🍊","🍋","🍌","🍉","🍇","🍓","🍒","🍑","🍍","🥝","🍅","🥑","🌶️","🌽",
-  "⚽","🏀","🏈","⚾","🎾","🏐","🎱","🏓","🎯","🎮","🎲","🎸","🎺","🥁","🚀","💎",
-];
-
-async function computeEmojiFingerprint(keyBytes: Uint8Array): Promise<string[]> {
-  const buf = new Uint8Array(keyBytes).buffer;
-  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
-  const out: string[] = [];
-  for (let i = 0; i < 8; i++) {
-    out.push(CIPHER_EMOJIS[hash[i] % CIPHER_EMOJIS.length]);
-  }
-  return out;
-}
-
-const DEFAULT_CLIENT_SETTINGS: ClientSettings = {
-  audioInputId: "",
-  audioOutputId: "",
-  videoInputId: "",
-  echoCancellation: true,
-  noiseSuppression: true,
-  autoGainControl: true,
-  stereoAudio: false,
-  audioBitrateKbps: "64",
-  hardwareAcceleration: true,
-  videoCodec: "AV1",
-  cameraResolution: "720p",
-  cameraFps: "60",
-  screenResolution: "1080p",
-  screenFps: "60",
-  screenBitrateKbps: "15000",
-  degradationPreference: "maintain-framerate",
-  experimentalStreamBoost: false,
-  mediaE2EE: false,
-  screenAudio: true,
-  messageSounds: true,
-  callSounds: true,
-  callNotifyMode: "always",
-  enableFx: true,
-  chatMode: "cozy",
-  fontSize: "base",
-  displayName: "",
-  bio: "Пользователь HyperCord",
-  avatarColor: "#5865F2",
-  statusText: "",
-  statusColor: "#5865F2",
-  callBgColor: "#000000",
-  callBgImage: "",
-  callBorderColor: "#5865F2",
-  logLevel: "debug",
-};
-
-const STATUS_COLORS = ["#5865F2", "#22c55e", "#eab308", "#ef4444", "#ec4899", "#06b6d4", "#a855f7"];
-
-function dayKeyFromUnix(unix: number): string {
-  const d = new Date(unix * 1000);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-}
-
-function formatDayLabel(unix: number): string {
-  return new Date(unix * 1000).toLocaleDateString("ru-RU", {
-    day: "numeric",
-    month: "long",
-    year: "numeric",
-  });
-}
-
-function isImageName(name?: string): boolean {
-  if (!name) return false;
-  return /\.(png|jpe?g|gif|webp)$/i.test(name);
-}
-
-function formatBytes(bytes?: number): string {
-  if (!bytes || bytes <= 0) return "0 Б";
-  if (bytes < 1024) return `${bytes} Б`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} МБ`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} ГБ`;
-}
-
-function formatDuration(sec: number): string {
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  if (h > 0) return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
 export default function HyperCordPage() {
@@ -7554,380 +7466,105 @@ export default function HyperCordPage() {
 
         {/* Mobile Long-Press Message Bottom Sheet */}
       {mobileMsgSheet && (
-        <div
-          data-testid="mobile-msg-sheet"
-          onClick={() => {
-            if (Date.now() - mobileSheetOpenedAtRef.current < 450) return;
-            setMobileMsgSheet(null);
+        <MobileMessageSheet
+          message={mobileMsgSheet}
+          linkUrl={mobileSheetLinkUrl}
+          selfUserId={session?.userId || ""}
+          recentEmojis={recentEmojis}
+          openedAtRef={mobileSheetOpenedAtRef}
+          onReact={(messageId, em) => {
+            setRecentEmojis(pushRecentEmoji(em).slice(0, 5));
+            sendWsEvent(wsRef.current, "msg.react", { message_id: messageId, emoji: em });
           }}
-          className="animate-fade-in fixed inset-0 z-50 flex items-end justify-center bg-black/65"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="animate-sheet-up w-full max-w-lg rounded-t-2xl border-t border-zinc-700 bg-[#2b2d31] p-4 pb-6 shadow-2xl"
-          >
-            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-zinc-600" />
-            <div className="mb-3 flex items-center justify-between gap-1 rounded-xl bg-[#1e1f22] p-2">
-              {recentEmojis.map((em) => (
-                <button
-                  key={em}
-                  onClick={() => {
-                    setRecentEmojis(pushRecentEmoji(em).slice(0, 5));
-                    sendWsEvent(wsRef.current, "msg.react", {
-                      message_id: mobileMsgSheet.message_id,
-                      emoji: em,
-                    });
-                    setMobileMsgSheet(null);
-                  }}
-                  className="flex h-10 w-10 items-center justify-center rounded-full text-xl active:scale-90 transition-transform hover:bg-zinc-700"
-                >
-                  {em}
-                </button>
-              ))}
-              <button
-                data-testid="mobile-sheet-more-emoji"
-                onClick={() => {
-                  const id = mobileMsgSheet.message_id;
-                  setMobileMsgSheet(null);
-                  setEmojiPickerMsgId(id);
-                }}
-                className="flex h-10 w-10 items-center justify-center rounded-full bg-zinc-700/70 text-zinc-200 active:scale-90 transition-transform"
-                title="Все эмодзи"
-              >
-                <SmilePlus className="h-5 w-5" />
-              </button>
-            </div>
-            <div className="space-y-1.5 text-sm">
-              <button
-                onClick={() => {
-                  setReplyingTo(mobileMsgSheet);
-                  setMobileMsgSheet(null);
-                  composerRef.current?.focus();
-                }}
-                className="flex min-h-[44px] w-full items-center gap-3 rounded-xl bg-[#1e1f22] px-4 py-2.5 text-left text-zinc-100 active:scale-[0.99]"
-              >
-                <Reply className="h-4 w-4 text-indigo-400" /> Ответить
-              </button>
-              <button
-                onClick={() => {
-                  copyToClipboard(mobileMsgSheet.text || "");
-                  setMobileMsgSheet(null);
-                }}
-                className="flex min-h-[44px] w-full items-center gap-3 rounded-xl bg-[#1e1f22] px-4 py-2.5 text-left text-zinc-100 active:scale-[0.99]"
-              >
-                <Copy className="h-4 w-4 text-zinc-400" /> Копировать текст
-              </button>
-              {mobileSheetLinkUrl && (
-                <button
-                  onClick={() => {
-                    copyToClipboard(mobileSheetLinkUrl);
-                    setMobileMsgSheet(null);
-                  }}
-                  className="flex min-h-[44px] w-full items-center gap-3 rounded-xl bg-[#1e1f22] px-4 py-2.5 text-left text-zinc-100 active:scale-[0.99]"
-                >
-                  <Copy className="h-4 w-4 text-indigo-400" /> Копировать URL
-                </button>
-              )}
-              <button
-                onClick={() => {
-                  sendWsEvent(wsRef.current, "msg.pin", {
-                    message_id: mobileMsgSheet.message_id,
-                    pinned: !mobileMsgSheet.pinned,
-                  });
-                  setMobileMsgSheet(null);
-                }}
-                className="flex min-h-[44px] w-full items-center gap-3 rounded-xl bg-[#1e1f22] px-4 py-2.5 text-left text-zinc-100 active:scale-[0.99]"
-              >
-                <Pin className="h-4 w-4 text-amber-400" /> {mobileMsgSheet.pinned ? "Открепить" : "Закрепить"}
-              </button>
-              {mobileMsgSheet.sender_user_id === session?.userId && (
-                <>
-                  <button
-                    onClick={() => {
-                      setEditingMsg(mobileMsgSheet);
-                      setInput(mobileMsgSheet.text);
-                      setMobileMsgSheet(null);
-                      composerRef.current?.focus();
-                    }}
-                    className="flex min-h-[44px] w-full items-center gap-3 rounded-xl bg-[#1e1f22] px-4 py-2.5 text-left text-zinc-100 active:scale-[0.99]"
-                  >
-                    <Edit2 className="h-4 w-4 text-emerald-400" /> Редактировать
-                  </button>
-                  <button
-                    onClick={() => {
-                      sendWsEvent(wsRef.current, "msg.delete", {
-                        message_id: mobileMsgSheet.message_id,
-                      });
-                      setMobileMsgSheet(null);
-                    }}
-                    className="flex min-h-[44px] w-full items-center gap-3 rounded-xl bg-[#1e1f22] px-4 py-2.5 text-left text-rose-400 active:scale-[0.99]"
-                  >
-                    <Trash2 className="h-4 w-4" /> Удалить
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
+          onMoreEmoji={(id) => setEmojiPickerMsgId(id)}
+          onReply={(m) => {
+            setReplyingTo(m);
+            composerRef.current?.focus();
+          }}
+          onPin={(messageId, pinned) => {
+            sendWsEvent(wsRef.current, "msg.pin", { message_id: messageId, pinned });
+          }}
+          onEdit={(m) => {
+            setEditingMsg(m);
+            setInput(m.text);
+            composerRef.current?.focus();
+          }}
+          onDelete={(messageId) => {
+            sendWsEvent(wsRef.current, "msg.delete", { message_id: messageId });
+          }}
+          onClose={() => setMobileMsgSheet(null)}
+        />
       )}
 
       {/* User Profile Modal */}
       {profileModalUser && (
-        <div
-          data-testid="user-profile-modal"
-          onClick={() => setProfileModalUser(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm overflow-hidden rounded-2xl border border-zinc-700 bg-[#2b2d31] shadow-2xl"
-          >
-            <div style={{ backgroundColor: profileModalUser.avatar_color || "#5865F2" }} className="relative h-20">
-              <button
-                onClick={() => setProfileModalUser(null)}
-                className="absolute right-3 top-3 rounded-full bg-black/40 p-1 text-white hover:bg-black/60"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="px-5 pb-5">
-              <div className="-mt-10 mb-3 flex items-end justify-between">
-                <div
-                  style={{ backgroundColor: profileModalUser.avatar_color || "#5865F2" }}
-                  className="relative flex h-20 w-20 items-center justify-center overflow-hidden rounded-full border-4 border-[#2b2d31] text-2xl font-bold text-white"
-                >
-                  {profileModalUser.avatar_url ? (
-                    <img src={profileModalUser.avatar_url} alt="" className="h-full w-full object-cover" />
-                  ) : (
-                    (profileModalUser.display_name || profileModalUser.username)[0]?.toUpperCase()
-                  )}
-                  <span
-                    className={`absolute bottom-1 right-1 h-4 w-4 rounded-full border-2 border-[#2b2d31] ${
-                      profileModalUser.online ? "bg-emerald-500" : "bg-zinc-500"
-                    }`}
-                  />
-                </div>
-                <span className="rounded-full bg-[#1e1f22] px-2.5 py-0.5 text-[11px] font-semibold text-zinc-300">
-                  {profileModalUser.is_bot ? "Чат-бот" : profileModalUser.role === "admin" ? "Администратор" : "Участник"}
-                </span>
-              </div>
-              <div className="text-lg font-bold text-white">
-                {profileModalUser.display_name || profileModalUser.username}
-              </div>
-              <div className="text-xs text-zinc-400">@{profileModalUser.username}</div>
-              {profileModalUser.status_text && (
-                <div className="mt-2">
-                  <span
-                    style={{ backgroundColor: profileModalUser.status_color || "#5865F2" }}
-                    className="inline-block rounded-full px-2.5 py-0.5 text-xs font-semibold text-white"
-                  >
-                    {profileModalUser.status_text}
-                  </span>
-                </div>
-              )}
-              <div className="mt-3 rounded-xl bg-[#1e1f22] p-3 text-xs text-zinc-300">
-                <div className="mb-1 text-[10px] font-bold uppercase text-zinc-500">О себе</div>
-                <div className="whitespace-pre-wrap">{profileModalUser.bio || "Пользователь HyperCord"}</div>
-              </div>
-              {profileModalUser.user_id !== session?.userId && (
-                <div className="mt-4 flex items-center gap-2">
-                  <button
-                    onClick={() => {
-                      const u = profileModalUser;
-                      setProfileModalUser(null);
-                      setInput((cur) => `${cur}@${u.username} `);
-                      composerRef.current?.focus();
-                    }}
-                    className="flex-1 rounded-lg bg-zinc-700 px-3 py-2 text-xs font-semibold text-white hover:bg-zinc-600"
-                  >
-                    @{profileModalUser.username}
-                  </button>
-                  {!profileModalUser.is_bot && profileModalUser.online && callStatus === "idle" && (
-                    <>
-                      <button
-                        onClick={() => {
-                          const uid = profileModalUser.user_id;
-                          setProfileModalUser(null);
-                          startCall(uid, false);
-                        }}
-                        className="flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
-                      >
-                        <Phone className="h-3.5 w-3.5" /> Звонок
-                      </button>
-                      <button
-                        onClick={() => {
-                          const uid = profileModalUser.user_id;
-                          setProfileModalUser(null);
-                          startCall(uid, true);
-                        }}
-                        className="flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
-                      >
-                        <Video className="h-3.5 w-3.5" /> Видео
-                      </button>
-                    </>
-                  )}
-                </div>
-              )}
-              {session?.role === "admin" && !profileModalUser.is_bot && profileModalUser.user_id !== session?.userId && (
-                <div className="mt-3 border-t border-zinc-700/70 pt-3">
-                  <button
-                    data-testid="admin-reset-totp-btn"
-                    onClick={async () => {
-                      if (!session) return;
-                      try {
-                        const res = await fetch(`/api/admin/users/${profileModalUser.user_id}/reset-totp`, {
-                          method: "POST",
-                          headers: { Authorization: `Bearer ${session.token}` },
-                        });
-                        const data = await res.json();
-                        if (res.ok && data.temp_code) {
-                          setAdminResetTempCode({ username: profileModalUser.username, code: data.temp_code });
-                        }
-                      } catch {}
-                    }}
-                    className="w-full rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/20"
-                  >
-                    Сбросить TOTP (выдать временный 6-значный код)
-                  </button>
-                  {adminResetTempCode && adminResetTempCode.username === profileModalUser.username && (
-                    <div data-testid="admin-temp-totp-code" className="mt-2 rounded-lg bg-[#1e1f22] p-2.5 text-center text-xs text-zinc-200">
-                      Временный код для @{adminResetTempCode.username}:{" "}
-                      <span className="font-mono text-base font-bold tracking-widest text-amber-300">
-                        {adminResetTempCode.code}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <UserProfileModal
+          user={profileModalUser}
+          selfUserId={session?.userId || ""}
+          selfRole={session?.role || "member"}
+          token={session?.token || ""}
+          callIdle={callStatus === "idle"}
+          adminResetTempCode={adminResetTempCode}
+          onAdminResetTempCode={setAdminResetTempCode}
+          onMentionUser={(username) => {
+            setInput((cur) => `${cur}@${username} `);
+            composerRef.current?.focus();
+          }}
+          onStartCall={(uid, video) => startCall(uid, video)}
+          onClose={() => setProfileModalUser(null)}
+        />
       )}
 
       {/* Channel Settings Modal */}
       {editingChannel && (
-        <div
-          data-testid="channel-settings-modal"
-          onClick={() => setEditingChannel(null)}
-          className="animate-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="animate-modal-in w-full max-w-md rounded-2xl border border-zinc-700 bg-[#2b2d31] p-5 shadow-2xl"
-          >
-            <div className="mb-4 flex items-center justify-between">
-              <h3 className="text-base font-bold text-white flex items-center gap-2">
-                <Hash className="h-4 w-4 text-zinc-400" />
-                Настройки канала
-              </h3>
-              <button
-                onClick={() => setEditingChannel(null)}
-                className="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="space-y-4">
-              <div>
-                <label className="mb-1 block text-xs font-semibold uppercase text-zinc-400">Название канала</label>
-                <input
-                  data-testid="channel-name-input"
-                  value={editChannelName}
-                  onChange={(e) => setEditChannelName(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-700 bg-[#1e1f22] px-3 py-2 text-sm text-white outline-none focus:border-indigo-500"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-semibold uppercase text-zinc-400">
-                  Доступ к каналу (пусто = открыт всем, иначе только выбранные и админы)
-                </label>
-                <div className="max-h-48 space-y-1 overflow-y-auto rounded-lg border border-zinc-700 bg-[#1e1f22] p-2">
-                  {members.map((m) => {
-                    const checked = editChannelAllowed.includes(m.user_id);
-                    return (
-                      <label key={m.user_id} className="flex cursor-pointer items-center gap-2 rounded px-2 py-1 text-xs text-zinc-200 hover:bg-zinc-800">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() =>
-                            setEditChannelAllowed((prev) =>
-                              checked ? prev.filter((id) => id !== m.user_id) : [...prev, m.user_id]
-                            )
-                          }
-                          className="accent-indigo-500"
-                        />
-                        <span>{m.display_name || m.username}</span>
-                        <span className="text-zinc-500">@{m.username}</span>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-              <div className="flex items-center justify-between gap-2 pt-2">
-                {editingChannel.channel_id !== "general" ? (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (!session || !editingChannel) return;
-                      if (!confirm(`Удалить канал #${editingChannel.name} и всю его историю?`)) return;
-                      const res = await fetch(`/api/channels/${editingChannel.channel_id}`, {
-                        method: "DELETE",
-                        headers: { Authorization: `Bearer ${session.token}` },
-                      });
-                      if (res.ok) {
-                        const removedId = editingChannel.channel_id;
-                        setChannels((prev) => prev.filter((c) => c.channel_id !== removedId));
-                        if (activeChannelId === removedId) setActiveChannelId("general");
-                        setEditingChannel(null);
-                      }
-                    }}
-                    className="flex items-center gap-1 rounded-lg bg-rose-600/20 px-3 py-2 text-xs font-semibold text-rose-400 hover:bg-rose-600/30"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    Удалить
-                  </button>
-                ) : (
-                  <span />
-                )}
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => setEditingChannel(null)}
-                    className="rounded-lg px-3 py-2 text-xs font-semibold text-zinc-300 hover:bg-zinc-700"
-                  >
-                    Отмена
-                  </button>
-                  <button
-                    data-testid="channel-settings-save"
-                    onClick={async () => {
-                      if (!session || !editingChannel) return;
-                      const res = await fetch(`/api/channels/${editingChannel.channel_id}`, {
-                        method: "PATCH",
-                        headers: {
-                          "Content-Type": "application/json",
-                          Authorization: `Bearer ${session.token}`,
-                        },
-                        body: JSON.stringify({
-                          name: editChannelName.trim() || editingChannel.name,
-                          allowed_users: editChannelAllowed,
-                        }),
-                      });
-                      if (res.ok) {
-                        const updated = await res.json();
-                        setChannels((prev) =>
-                          prev.map((c) => (c.channel_id === editingChannel.channel_id ? { ...c, ...updated } : c))
-                        );
-                        setEditingChannel(null);
-                      }
-                    }}
-                    className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
-                  >
-                    Сохранить
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+        <ChannelSettingsModal
+          channel={editingChannel}
+          channelName={editChannelName}
+          allowedUsers={editChannelAllowed}
+          members={members}
+          onNameChange={setEditChannelName}
+          onToggleAllowedUser={(userId, checked) =>
+            setEditChannelAllowed((prev) =>
+              checked ? prev.filter((id) => id !== userId) : [...prev, userId],
+            )
+          }
+          onDelete={async () => {
+            if (!session || !editingChannel) return;
+            if (!confirm(`Удалить канал #${editingChannel.name} и всю его историю?`)) return;
+            const res = await fetch(`/api/channels/${editingChannel.channel_id}`, {
+              method: "DELETE",
+              headers: { Authorization: `Bearer ${session.token}` },
+            });
+            if (res.ok) {
+              const removedId = editingChannel.channel_id;
+              setChannels((prev) => prev.filter((c) => c.channel_id !== removedId));
+              if (activeChannelId === removedId) setActiveChannelId("general");
+              setEditingChannel(null);
+            }
+          }}
+          onSave={async () => {
+            if (!session || !editingChannel) return;
+            const res = await fetch(`/api/channels/${editingChannel.channel_id}`, {
+              method: "PATCH",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${session.token}`,
+              },
+              body: JSON.stringify({
+                name: editChannelName.trim() || editingChannel.name,
+                allowed_users: editChannelAllowed,
+              }),
+            });
+            if (res.ok) {
+              const updated = await res.json();
+              setChannels((prev) =>
+                prev.map((c) => (c.channel_id === editingChannel.channel_id ? { ...c, ...updated } : c)),
+              );
+              setEditingChannel(null);
+            }
+          }}
+          onClose={() => setEditingChannel(null)}
+        />
       )}
 
       {/* Forced TOTP Re-setup Modal after Admin Reset */}
@@ -8110,203 +7747,51 @@ export default function HyperCordPage() {
       />
 
       {contextMenu && (
-        <div
-          data-testid="custom-context-menu"
-          onClick={(e) => e.stopPropagation()}
-          style={{
-            left: Math.min(contextMenu.x, typeof window !== "undefined" ? window.innerWidth - 220 : contextMenu.x),
-            top: Math.min(contextMenu.y, typeof window !== "undefined" ? window.innerHeight - 280 : contextMenu.y),
+        <MessageContextMenu
+          contextMenu={contextMenu}
+          selfUserId={session?.userId || ""}
+          selfRole={session?.role || "member"}
+          callIdle={callStatus === "idle"}
+          onReact={(messageId, em) => {
+            sendWsEvent(wsRef.current, "msg.react", { message_id: messageId, emoji: em });
           }}
-          className="fixed z-50 w-52 rounded-xl border border-zinc-700 bg-[#1e1f22] p-1.5 shadow-2xl text-xs text-zinc-200"
-        >
-          {contextMenu.kind === "message" && (() => {
-            const cm = contextMenu.msg;
-            const isOwn = cm.sender_user_id === session?.userId;
-            return (
-              <div className="space-y-0.5">
-                <div className="flex items-center justify-between px-1.5 py-1 border-b border-zinc-800 mb-1">
-                  {["👍", "❤️", "😂", "🔥", "😮"].map((em) => (
-                    <button
-                      key={em}
-                      onClick={() => {
-                        sendWsEvent(wsRef.current, "msg.react", { message_id: cm.message_id, emoji: em });
-                        setContextMenu(null);
-                      }}
-                      className="rounded p-1 text-sm hover:bg-zinc-700"
-                    >
-                      {em}
-                    </button>
-                  ))}
-                </div>
-                <button
-                  onClick={() => {
-                    setReplyingTo(cm);
-                    setContextMenu(null);
-                    composerRef.current?.focus();
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-indigo-600 hover:text-white"
-                >
-                  <Reply className="h-3.5 w-3.5" /> Ответить
-                </button>
-                <button
-                  onClick={() => {
-                    copyToClipboard(cm.text || "");
-                    setContextMenu(null);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-indigo-600 hover:text-white"
-                >
-                  <Copy className="h-3.5 w-3.5" /> Копировать текст
-                </button>
-                {contextMenu.linkUrl && (
-                  <button
-                    data-testid="ctx-copy-url"
-                    onClick={() => {
-                      copyToClipboard(contextMenu.linkUrl!);
-                      setContextMenu(null);
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-indigo-600 hover:text-white"
-                  >
-                    <Copy className="h-3.5 w-3.5" /> Копировать URL
-                  </button>
-                )}
-                <button
-                  onClick={() => {
-                    sendWsEvent(wsRef.current, "msg.pin", { message_id: cm.message_id, pinned: !cm.pinned });
-                    setContextMenu(null);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-indigo-600 hover:text-white"
-                >
-                  <Pin className="h-3.5 w-3.5" /> {cm.pinned ? "Открепить" : "Закрепить"}
-                </button>
-                {isOwn && (
-                  <button
-                    onClick={() => {
-                      setEditingMsg(cm);
-                      setInput(cm.text);
-                      setContextMenu(null);
-                      composerRef.current?.focus();
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-indigo-600 hover:text-white"
-                  >
-                    <Edit2 className="h-3.5 w-3.5" /> Редактировать
-                  </button>
-                )}
-                {(isOwn || session?.role === "admin") && (
-                  <button
-                    onClick={() => {
-                      sendWsEvent(wsRef.current, "msg.delete", { message_id: cm.message_id });
-                      setContextMenu(null);
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-rose-400 hover:bg-rose-600 hover:text-white"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" /> Удалить
-                  </button>
-                )}
-              </div>
-            );
-          })()}
-          {contextMenu.kind === "member" && (() => {
-            const m = contextMenu.member;
-            const isSelf = m.user_id === session?.userId;
-            return (
-              <div className="space-y-0.5">
-                <button
-                  onClick={() => {
-                    setProfileModalUser(m);
-                    setContextMenu(null);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-indigo-600 hover:text-white"
-                >
-                  Профиль @{m.username}
-                </button>
-                <button
-                  onClick={() => {
-                    setInput((cur) => `${cur}@${m.username} `);
-                    setContextMenu(null);
-                    composerRef.current?.focus();
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-indigo-600 hover:text-white"
-                >
-                  Упомянуть @{m.username}
-                </button>
-                {!isSelf && callStatus === "idle" && (
-                  <>
-                    <button
-                      onClick={() => {
-                        setContextMenu(null);
-                        startCall(m.user_id, false);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-emerald-600 hover:text-white"
-                    >
-                      <Phone className="h-3.5 w-3.5" /> Аудиозвонок
-                    </button>
-                    <button
-                      onClick={() => {
-                        setContextMenu(null);
-                        startCall(m.user_id, true);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-indigo-600 hover:text-white"
-                    >
-                      <Video className="h-3.5 w-3.5" /> Видеозвонок
-                    </button>
-                  </>
-                )}
-                {!isSelf && (
-                  <button
-                    onClick={() => {
-                      const { x, y } = contextMenu;
-                      setContextMenu(null);
-                      setAudioContextMenu({ x, y, targetId: m.user_id, label: m.display_name || m.username });
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-zinc-700"
-                  >
-                    <Sliders className="h-3.5 w-3.5" /> Громкость участника
-                  </button>
-                )}
-              </div>
-            );
-          })()}
-          {contextMenu.kind === "channel" && (() => {
-            const c = contextMenu.channel;
-            return (
-              <div className="space-y-0.5">
-                <button
-                  onClick={() => {
-                    setActiveChannelId(c.channel_id);
-                    setUnreadByChannel((prev) => ({ ...prev, [c.channel_id]: 0 }));
-                    loadChannelMessages(c.channel_id, 0).catch(() => {});
-                    setContextMenu(null);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-indigo-600 hover:text-white"
-                >
-                  <Hash className="h-3.5 w-3.5" /> Открыть #{c.name}
-                </button>
-                <button
-                  onClick={() => {
-                    setUnreadByChannel((prev) => ({ ...prev, [c.channel_id]: 0 }));
-                    setContextMenu(null);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-indigo-600 hover:text-white"
-                >
-                  <Check className="h-3.5 w-3.5" /> Отметить прочитанным
-                </button>
-                {session?.role === "admin" && (
-                  <button
-                    onClick={() => {
-                      setEditingChannel(c);
-                      setEditChannelName(c.name);
-                      setEditChannelAllowed(c.allowed_users || []);
-                      setContextMenu(null);
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-indigo-600 hover:text-white"
-                  >
-                    <Settings className="h-3.5 w-3.5" /> Настройки канала
-                  </button>
-                )}
-              </div>
-            );
-          })()}
-        </div>
+          onReply={(cm) => {
+            setReplyingTo(cm);
+            composerRef.current?.focus();
+          }}
+          onPin={(messageId, pinned) => {
+            sendWsEvent(wsRef.current, "msg.pin", { message_id: messageId, pinned });
+          }}
+          onEdit={(cm) => {
+            setEditingMsg(cm);
+            setInput(cm.text);
+            composerRef.current?.focus();
+          }}
+          onDelete={(messageId) => {
+            sendWsEvent(wsRef.current, "msg.delete", { message_id: messageId });
+          }}
+          onOpenProfile={(m) => setProfileModalUser(m)}
+          onMentionUser={(username) => {
+            setInput((cur) => `${cur}@${username} `);
+            composerRef.current?.focus();
+          }}
+          onStartCall={(uid, video) => startCall(uid, video)}
+          onOpenAudioMenu={(x, y, targetId, label) => setAudioContextMenu({ x, y, targetId, label })}
+          onSelectChannel={(channelId) => {
+            setActiveChannelId(channelId);
+            setUnreadByChannel((prev) => ({ ...prev, [channelId]: 0 }));
+            loadChannelMessages(channelId, 0).catch(() => {});
+          }}
+          onMarkChannelRead={(channelId) => {
+            setUnreadByChannel((prev) => ({ ...prev, [channelId]: 0 }));
+          }}
+          onOpenChannelSettings={(c) => {
+            setEditingChannel(c);
+            setEditChannelName(c.name);
+            setEditChannelAllowed(c.allowed_users || []);
+          }}
+          onClose={() => setContextMenu(null)}
+        />
       )}
 
       {audioContextMenu && (
@@ -8581,502 +8066,6 @@ export default function HyperCordPage() {
             <img src={lightboxUrl} alt="Preview" className="max-h-[85vh] max-w-[90vw] rounded-lg object-contain shadow-2xl" />
           </div>
         </div>
-      )}
-    </div>
-  );
-}
-
-function FileGridThumb({
-  msg,
-  loader,
-}: {
-  msg: ChatMessage;
-  loader: () => Promise<Uint8Array | null>;
-}) {
-  const cacheKey = `${msg.message_id}:${msg.file_blob_id || ""}`;
-  const [url, setUrl] = useState<string | null>(() => getCachedImageUrl(cacheKey));
-  const loaderRef = useRef(loader);
-  loaderRef.current = loader;
-
-  useEffect(() => {
-    const cached = getCachedImageUrl(cacheKey);
-    if (cached) {
-      setUrl(cached);
-      return;
-    }
-    let alive = true;
-    loaderRef.current().then((bytes) => {
-      if (alive && bytes) {
-        const objUrl = URL.createObjectURL(new Blob([bytes as BlobPart]));
-        setCachedImageUrl(cacheKey, objUrl);
-        setUrl(objUrl);
-      }
-    });
-    return () => {
-      alive = false;
-    };
-  }, [cacheKey]);
-
-  if (!url) return <ImageIcon className="h-6 w-6 animate-pulse text-indigo-400/70" />;
-  return <img src={url} alt={msg.file_name || "preview"} className="h-full w-full object-cover" />;
-}
-
-function ImageAttachment({
-  msg,
-  loader,
-  onZoom,
-  onSaveAs,
-  onImageLoaded,
-}: {
-  msg: ChatMessage;
-  loader: () => Promise<Uint8Array | null>;
-  onZoom: (url: string) => void;
-  onSaveAs: () => void;
-  onImageLoaded?: () => void;
-}) {
-  const cacheKey = `${msg.message_id}:${msg.file_blob_id || ""}`;
-  const [url, setUrl] = useState<string | null>(() => getCachedImageUrl(cacheKey));
-  const [imgLoaded, setImgLoaded] = useState(() => Boolean(getCachedImageUrl(cacheKey)));
-  const loaderRef = useRef(loader);
-  loaderRef.current = loader;
-
-  useEffect(() => {
-    const cached = getCachedImageUrl(cacheKey);
-    if (cached) {
-      setUrl(cached);
-      return;
-    }
-    let alive = true;
-    loaderRef.current().then((bytes) => {
-      if (alive && bytes) {
-        const objUrl = URL.createObjectURL(new Blob([bytes as BlobPart]));
-        setCachedImageUrl(cacheKey, objUrl);
-        setUrl(objUrl);
-      }
-    });
-    return () => {
-      alive = false;
-    };
-  }, [cacheKey]);
-
-  if (!url) {
-    return (
-      <div
-        className="mt-1.5 flex h-48 w-64 animate-pulse items-center justify-center rounded-lg border border-zinc-700/60 bg-zinc-800/70 text-xs text-zinc-500"
-        aria-label="Расшифровка изображения"
-      >
-        Расшифровка изображения...
-      </div>
-    );
-  }
-  return (
-    <div className="group/img relative mt-1.5 inline-block max-w-sm">
-      {!imgLoaded && (
-        <div className="h-48 w-64 animate-pulse rounded-lg border border-zinc-700/60 bg-zinc-800/70" />
-      )}
-      <img
-        src={url}
-        alt={msg.file_name || "image"}
-        onLoad={() => {
-          setImgLoaded(true);
-          onImageLoaded?.();
-        }}
-        onClick={() => onZoom(url)}
-        className={`max-h-64 max-w-sm cursor-pointer rounded-lg border border-zinc-700/70 object-contain transition-opacity duration-200 ${
-          imgLoaded ? "opacity-100" : "absolute inset-0 h-0 w-0 opacity-0"
-        }`}
-      />
-      <button
-        data-testid="image-save-as-btn"
-        onClick={(e) => {
-          e.stopPropagation();
-          onSaveAs();
-        }}
-        title={`Сохранить как... (${msg.file_name || "image"})`}
-        className="absolute right-2 top-2 hidden items-center justify-center rounded-md bg-black/75 p-1.5 text-white shadow hover:bg-indigo-600 group-hover/img:flex"
-      >
-        <Download className="h-4 w-4" />
-      </button>
-    </div>
-  );
-}
-
-function MediaAttachment({
-  msg,
-  isVideo,
-  loader,
-  onSaveAs,
-}: {
-  msg: ChatMessage;
-  isVideo?: boolean;
-  loader: () => Promise<Uint8Array | null>;
-  onSaveAs: () => void;
-}) {
-  const video = isVideo ?? /\.(mp4|webm|mov|mkv)$/i.test(msg.file_name || "");
-  const [url, setUrl] = useState<string | null>(null);
-  const loaderRef = useRef(loader);
-  loaderRef.current = loader;
-
-  useEffect(() => {
-    let alive = true;
-    let objUrl: string | null = null;
-    loaderRef.current().then((bytes) => {
-      if (alive && bytes) {
-        const ext = (msg.file_name || "").split(".").pop()?.toLowerCase() || "";
-        const mimeMap: Record<string, string> = {
-          mp4: "video/mp4",
-          webm: "video/webm",
-          mov: "video/quicktime",
-          mkv: "video/x-matroska",
-          mp3: "audio/mpeg",
-          wav: "audio/wav",
-          ogg: "audio/ogg",
-          m4a: "audio/mp4",
-          flac: "audio/flac",
-        };
-        const mime = mimeMap[ext] || (video ? "video/mp4" : "audio/mpeg");
-        objUrl = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mime }));
-        setUrl(objUrl);
-      }
-    });
-    return () => {
-      alive = false;
-      if (objUrl) URL.revokeObjectURL(objUrl);
-    };
-  }, [msg.message_id, msg.file_blob_id, msg.file_name, video]);
-
-  if (!url) {
-    return (
-      <div className="mt-1 text-xs text-zinc-500">
-        {video ? "Расшифровка видео..." : "Расшифровка аудио..."}
-      </div>
-    );
-  }
-  return (
-    <div data-testid="inline-media-player" className="mt-1.5 flex max-w-md flex-col gap-1.5 rounded-lg border border-zinc-700/70 bg-[#2b2d31] p-2">
-      {video ? (
-        <video src={url} controls playsInline className="max-h-72 w-full rounded bg-black" />
-      ) : (
-        <audio src={url} controls className="w-full" />
-      )}
-      <div className="flex items-center justify-between text-[11px] text-zinc-400">
-        <span className="truncate">{msg.file_name || (video ? "video" : "audio")}</span>
-        <button
-          onClick={onSaveAs}
-          title="Скачать"
-          className="flex items-center gap-1 rounded bg-zinc-700 px-2 py-0.5 text-zinc-200 hover:bg-indigo-600 hover:text-white"
-        >
-          <Download className="h-3 w-3" /> Скачать
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function TotpResetSetupModal({
-  apiBase,
-  token,
-  initialSecret,
-  initialUri,
-  onDone,
-}: {
-  apiBase: string;
-  token: string;
-  initialSecret?: string;
-  initialUri?: string;
-  onDone: () => void;
-}) {
-  const [secret, setSecret] = useState(initialSecret || "");
-  const [otpauthUri, setOtpauthUri] = useState(initialUri || "");
-  const [qrDataUrl, setQrDataUrl] = useState("");
-  const [copied, setCopied] = useState(false);
-  const [code, setCode] = useState("");
-  const [err, setErr] = useState("");
-
-  useEffect(() => {
-    if (initialSecret && initialUri) return;
-    fetch(`${apiBase}/api/users/me/totp/setup`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then((r) => r.json())
-      .then((d) => {
-        if (d.totp_secret) setSecret(d.totp_secret);
-        if (d.otpauth_uri) setOtpauthUri(d.otpauth_uri);
-      })
-      .catch(() => {});
-  }, [apiBase, token, initialSecret, initialUri]);
-
-  useEffect(() => {
-    if (!otpauthUri) return;
-    QRCode.toDataURL(otpauthUri, { width: 200, margin: 1 })
-      .then(setQrDataUrl)
-      .catch(() => {});
-  }, [otpauthUri]);
-
-  return (
-    <div data-testid="totp-reset-modal" className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
-      <div className="w-full max-w-sm rounded-2xl border border-zinc-700 bg-[#2b2d31] p-5 shadow-2xl">
-        <h3 className="text-base font-bold text-white">Привязка нового TOTP</h3>
-        <p className="mt-1 text-xs text-zinc-400">
-          Ваш TOTP был сброшен администратором. Отсканируйте QR-код в Google Authenticator (или введите ключ вручную) и введите 6-значный код.
-        </p>
-        {qrDataUrl && (
-          <div className="mt-3 flex justify-center">
-            <img src={qrDataUrl} alt="TOTP QR" className="rounded-lg bg-white p-2" />
-          </div>
-        )}
-        {secret && (
-          <div className="mt-3 flex items-center justify-between gap-2 rounded-lg bg-[#1e1f22] px-3 py-2">
-            <div className="min-w-0">
-              <div className="text-[10px] uppercase text-zinc-500">Секретный ключ</div>
-              <div className="truncate select-all font-mono text-xs font-bold text-indigo-300">{secret}</div>
-            </div>
-            <button
-              type="button"
-              onClick={async () => {
-                if (await copyToClipboard(secret)) {
-                  setCopied(true);
-                  setTimeout(() => setCopied(false), 1500);
-                }
-              }}
-              className="shrink-0 rounded bg-zinc-700 p-1.5 text-zinc-200 hover:bg-zinc-600"
-              title="Копировать ключ"
-            >
-              {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-            </button>
-          </div>
-        )}
-        <input
-          data-testid="totp-reset-confirm-input"
-          value={code}
-          onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-          placeholder="Код из приложения (6 цифр)"
-          className="mt-3 w-full rounded-lg border border-zinc-700 bg-[#1e1f22] px-3 py-2 text-center font-mono text-lg tracking-widest text-white outline-none focus:border-indigo-500"
-        />
-        {err && <div className="mt-2 text-xs text-rose-400">{err}</div>}
-        <div className="mt-4 flex justify-end gap-2">
-          <button
-            data-testid="totp-reset-confirm-btn"
-            onClick={async () => {
-              setErr("");
-              const res = await fetch(`${apiBase}/api/users/me/totp/confirm`, {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  Authorization: `Bearer ${token}`,
-                },
-                body: JSON.stringify({ totp_secret: secret, code }),
-              });
-              if (res.ok) {
-                onDone();
-              } else {
-                setErr("Неверный код");
-              }
-            }}
-            className="w-full rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
-          >
-            Подтвердить и привязать TOTP
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function VideoTile({
-  stream,
-  mirror,
-  muted,
-  volume = 1,
-  label,
-  statsText,
-  audioOutputId,
-  onFullscreen,
-}: {
-  stream: MediaStream;
-  mirror: boolean;
-  muted?: boolean;
-  volume?: number;
-  label: string;
-  statsText?: string;
-  audioOutputId?: string;
-  onFullscreen?: () => void;
-}) {
-  const ref = useRef<HTMLVideoElement | null>(null);
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    el.srcObject = stream;
-    el.volume = Math.max(0, Math.min(1, volume));
-    el.muted = Boolean(mirror || muted);
-    const tryPlay = () => {
-      el.play().catch(() => {});
-    };
-    tryPlay();
-    el.addEventListener("loadedmetadata", tryPlay);
-    const tracks = stream.getTracks();
-    tracks.forEach((t) => t.addEventListener("unmute", tryPlay));
-    return () => {
-      el.removeEventListener("loadedmetadata", tryPlay);
-      tracks.forEach((t) => t.removeEventListener("unmute", tryPlay));
-    };
-  }, [stream]);
-
-  useEffect(() => {
-    if (ref.current) {
-      ref.current.volume = Math.max(0, Math.min(1, volume));
-      ref.current.muted = Boolean(mirror || muted);
-    }
-  }, [volume, muted, mirror]);
-
-  useEffect(() => {
-    const el = ref.current as (HTMLVideoElement & { setSinkId?: (id: string) => Promise<void> }) | null;
-    if (!el || !audioOutputId || mirror || typeof el.setSinkId !== "function") return;
-    el.setSinkId(audioOutputId).catch(() => {});
-  }, [audioOutputId, mirror]);
-
-  return (
-    <div className="relative h-full w-full">
-      <video
-        ref={ref}
-        autoPlay
-        playsInline
-        muted={Boolean(mirror || muted)}
-        className={`h-full w-full object-contain ${mirror ? "-scale-x-100" : ""}`}
-      />
-      <div className="pointer-events-none absolute bottom-2 left-2 flex flex-col gap-0.5">
-        <span className="rounded bg-black/55 px-2 py-0.5 text-xs text-white/90">{label}</span>
-        {statsText && (
-          <span data-testid="stream-fps-ping" className="rounded bg-black/40 px-2 py-0.5 font-mono text-[11px] text-white/65">
-            {statsText}
-          </span>
-        )}
-      </div>
-      {onFullscreen && (
-        <button
-          onClick={onFullscreen}
-          title="На весь экран"
-          className="absolute right-2 top-2 rounded bg-black/60 p-1.5 text-white hover:bg-black/80"
-        >
-          <Maximize2 className="h-4 w-4" />
-        </button>
-      )}
-    </div>
-  );
-}
-
-function AudioStreamTile({
-  stream,
-  muted,
-  volume = 1,
-  avatarUrl,
-  audioOutputId,
-  label,
-  onContextMenu,
-}: {
-  stream: MediaStream;
-  muted?: boolean;
-  volume?: number;
-  avatarUrl?: string;
-  audioOutputId?: string;
-  label: string;
-  onContextMenu?: (e: React.MouseEvent) => void;
-}) {
-  const ref = useRef<HTMLAudioElement | null>(null);
-  const [blocked, setBlocked] = useState(false);
-  const [speaking, setSpeaking] = useState(false);
-
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    el.srcObject = stream;
-    el.volume = Math.max(0, Math.min(1, volume));
-    el.muted = Boolean(muted);
-    const tryPlay = () => {
-      el.play()
-        .then(() => setBlocked(false))
-        .catch(() => setBlocked(true));
-    };
-    tryPlay();
-    const tracks = stream.getAudioTracks();
-    tracks.forEach((t) => t.addEventListener("unmute", tryPlay));
-
-    // Voice-reactive speaking ring via AnalyserNode
-    let raf = 0;
-    let ctx: AudioContext | null = null;
-    if (tracks.length > 0 && !muted) {
-      try {
-        const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        ctx = new AC({ latencyHint: "interactive" });
-        const src = ctx.createMediaStreamSource(new MediaStream([tracks[0]]));
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        src.connect(analyser);
-        const buf = new Uint8Array(analyser.frequencyBinCount);
-        const tick = () => {
-          analyser.getByteTimeDomainData(buf);
-          let sum = 0;
-          for (let i = 0; i < buf.length; i++) {
-            const v = (buf[i] - 128) / 128;
-            sum += v * v;
-          }
-          const rms = Math.sqrt(sum / buf.length);
-          setSpeaking(rms > 0.025);
-          raf = requestAnimationFrame(tick);
-        };
-        tick();
-      } catch {}
-    } else {
-      setSpeaking(false);
-    }
-
-    return () => {
-      tracks.forEach((t) => t.removeEventListener("unmute", tryPlay));
-      if (raf) cancelAnimationFrame(raf);
-      ctx?.close().catch(() => {});
-    };
-  }, [stream, muted]);
-
-  useEffect(() => {
-    if (ref.current) {
-      ref.current.volume = Math.max(0, Math.min(1, volume));
-      ref.current.muted = Boolean(muted);
-    }
-  }, [volume, muted]);
-
-  useEffect(() => {
-    const el = ref.current as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null;
-    if (!el || !audioOutputId || typeof el.setSinkId !== "function") return;
-    el.setSinkId(audioOutputId).catch(() => {});
-  }, [audioOutputId]);
-
-  return (
-    <div
-      data-testid="audio-stream-tile"
-      onContextMenu={onContextMenu}
-      className="relative flex flex-1 flex-col items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900/90 p-4"
-    >
-      <audio ref={ref} autoPlay playsInline />
-      <div
-        data-speaking={speaking ? "true" : "false"}
-        className={`flex h-16 w-16 items-center justify-center overflow-hidden rounded-full bg-indigo-600 text-2xl font-bold text-white shadow-lg transition-all duration-100 ${
-          speaking ? "ring-4 ring-emerald-400 shadow-[0_0_20px_rgba(52,211,153,0.75)] scale-105" : "ring-2 ring-zinc-700"
-        }`}
-      >
-        {avatarUrl ? <img src={avatarUrl} alt="" className="h-full w-full object-cover" /> : (label[0]?.toUpperCase() || "С")}
-      </div>
-      <div className="mt-2 text-sm font-semibold text-white">{label}</div>
-      <div className="text-[11px] text-emerald-400">{muted ? "Звук выключен" : "Голос подключён"}</div>
-      {blocked && (
-        <button
-          onClick={() => {
-            ref.current?.play().then(() => setBlocked(false)).catch(() => {});
-          }}
-          className="mt-2 rounded bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-indigo-500"
-        >
-          🔊 Включить звук
-        </button>
       )}
     </div>
   );

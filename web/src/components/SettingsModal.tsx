@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import {
   Bell,
   Bot,
@@ -29,8 +30,14 @@ import {
 } from "lucide-react";
 import { soundManager } from "@/lib/sound";
 import { logger, type LogLevel } from "@/lib/logger";
-import { AdminMcpKeysTab } from "@/components/AdminMcpKeysTab";
-import { AdminBotsTab } from "@/components/AdminBotsTab";
+const AdminMcpKeysTab = dynamic(
+  () => import("@/components/AdminMcpKeysTab").then((m) => m.AdminMcpKeysTab),
+  { ssr: false },
+);
+const AdminBotsTab = dynamic(
+  () => import("@/components/AdminBotsTab").then((m) => m.AdminBotsTab),
+  { ssr: false },
+);
 import type { AdminChannelOption, AdminMemberOption } from "@/lib/mcp-admin";
 import { fetchActiveDevices, type ActiveDevice } from "@/lib/device-sessions";
 import {

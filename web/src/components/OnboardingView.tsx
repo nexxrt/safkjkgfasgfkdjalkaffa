@@ -1,7 +1,6 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import QRCode from "qrcode";
 import { Check, Copy } from "lucide-react";
 import { copyToClipboard } from "@/lib/sound";
 
@@ -45,13 +44,20 @@ export function OnboardingView({
       setPassword("");
       setConfirmPassword("");
     }
+    let alive = true;
     if (pendingTotp?.uri) {
-      QRCode.toDataURL(pendingTotp.uri, { width: 200, margin: 1 })
-        .then(setQrDataUrl)
+      import("qrcode")
+        .then(({ default: QRCode }) => QRCode.toDataURL(pendingTotp.uri, { width: 200, margin: 1 }))
+        .then((url) => {
+          if (alive) setQrDataUrl(url);
+        })
         .catch(() => {});
     } else {
       setQrDataUrl("");
     }
+    return () => {
+      alive = false;
+    };
   }, [pendingTotp]);
 
   const handleCaptcha = async () => {
