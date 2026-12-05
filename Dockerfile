@@ -27,7 +27,8 @@ LABEL org.opencontainers.image.title="HyperCord" \
       org.opencontainers.image.source="https://github.com/nexxrt/safkjkgfasgfkdjalkaffa" \
       org.opencontainers.image.version="${HYPERCORD_VERSION}" \
       org.opencontainers.image.revision="${HYPERCORD_REVISION}"
-RUN apk add --no-cache ca-certificates tzdata && \
+RUN apk upgrade --no-cache && \
+    apk add --no-cache ca-certificates tzdata && \
     addgroup -g 10001 -S hypercord && \
     adduser -u 10001 -S -G hypercord hypercord && \
     mkdir -p /data /app/web/out && \
