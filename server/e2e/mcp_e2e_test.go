@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -459,5 +460,244 @@ func TestMCPFullPlatformE2E(t *testing.T) {
 	mcpToolCall(t, ts.URL, adminMCPKey, "mcp_keys_revoke", map[string]any{"key_id": adminKeyID})
 	if status, _ := mcpHTTP(t, ts.URL, adminMCPKey, map[string]any{"jsonrpc": "2.0", "id": 99, "method": "ping"}); status != http.StatusUnauthorized {
 		t.Fatalf("revoked admin key status = %d, want 401", status)
+	}
+}
+
+func TestKanbanHistoryBotFullE2E(t *testing.T) {
+	ts, _ := startE2EServer(t)
+
+	// 1. Setup admin Alice with X25519 key + real 32-byte room key, and register member Bob.
+	pubA, _, _ := ed25519.GenerateKey(rand.Reader)
+	idPrivA, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	roomKey := make([]byte, e2ee.KeySize)
+	_, _ = rand.Read(roomKey)
+	sealedA, err := e2ee.SealRoomKey(roomKey, idPrivA.PublicKey().Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	code, setupRes := httpJSON(t, "POST", ts.URL+"/api/setup", "", map[string]any{
+		"setup_token":        "e2e-setup-token",
+		"username":           "alice",
+		"device_id":          "web-alice-kbn",
+		"kdf_salt":           base64.RawURLEncoding.EncodeToString([]byte("e2e-salt-1234567")),
+		"bundle_version":     2,
+		"auth_pubkey":        base64.RawURLEncoding.EncodeToString(pubA),
+		"identity_pubkey":    base64.RawURLEncoding.EncodeToString(idPrivA.PublicKey().Bytes()),
+		"enc_key_bundle":     "alice-bundle",
+		"encrypted_room_key": sealedA,
+	})
+	if code != 201 {
+		t.Fatalf("setup alice: %d %v", code, setupRes)
+	}
+	aliceOTP, _ := totp.CodeAt(setupRes["totp_secret"].(string), time.Now())
+	code, verA := httpJSON(t, "POST", ts.URL+"/api/auth/verify-totp", "", map[string]any{
+		"username": "alice", "device_id": "web-alice-kbn", "code": aliceOTP,
+	})
+	if code != 200 {
+		t.Fatalf("verify alice: %d %v", code, verA)
+	}
+	aliceTok := verA["session_token"].(string)
+
+	code, invB := httpJSON(t, "POST", ts.URL+"/api/invites", aliceTok, nil)
+	if code != 201 {
+		t.Fatalf("invite bob: %d", code)
+	}
+	pubB, _, _ := ed25519.GenerateKey(rand.Reader)
+	idPrivB, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	code, regB := httpJSON(t, "POST", ts.URL+"/api/register", "", map[string]any{
+		"invite_code":     invB["invite_code"],
+		"username":        "bob",
+		"device_id":       "web-bob-kbn",
+		"kdf_salt":        base64.RawURLEncoding.EncodeToString([]byte("e2e-salt-1234567")),
+		"bundle_version":  2,
+		"auth_pubkey":     base64.RawURLEncoding.EncodeToString(pubB),
+		"identity_pubkey": base64.RawURLEncoding.EncodeToString(idPrivB.PublicKey().Bytes()),
+		"enc_key_bundle":  "bob-bundle",
+	})
+	if code != 201 {
+		t.Fatalf("register bob: %d %v", code, regB)
+	}
+	bobOTP, _ := totp.CodeAt(regB["totp_secret"].(string), time.Now())
+	code, verB := httpJSON(t, "POST", ts.URL+"/api/auth/verify-totp", "", map[string]any{
+		"username": "bob", "device_id": "web-bob-kbn", "code": bobOTP,
+	})
+	if code != 200 {
+		t.Fatalf("verify bob: %d %v", code, verB)
+	}
+
+	code, keyCreate := httpJSON(t, "POST", ts.URL+"/api/admin/mcp-keys", aliceTok, map[string]any{
+		"name":   "kanban-admin-mcp",
+		"preset": "admin",
+	})
+	if code != 201 {
+		t.Fatalf("create admin mcp key: %d %v", code, keyCreate)
+	}
+	adminMCPKey := keyCreate["api_key"].(string)
+
+	// 2. Create #kanban-log channel and dedicated kanban-history bot with sealed room key.
+	logChan := mcpToolCall(t, ts.URL, adminMCPKey, "channels_create", map[string]any{
+		"name": "kanban-log",
+	})["channel"].(map[string]any)
+	kanbanLogID := logChan["channel_id"].(string)
+
+	botPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	botRes := mcpToolCall(t, ts.URL, adminMCPKey, "bots_create", map[string]any{
+		"username":         "kanbanhistbot",
+		"display_name":     "Kanban History Bot",
+		"description":      "E2E history bot",
+		"allowed_channels": []string{kanbanLogID},
+		"identity_pubkey":  base64.RawURLEncoding.EncodeToString(botPriv.PublicKey().Bytes()),
+	})
+	botObj := botRes["bot"].(map[string]any)
+	botID := botObj["bot_id"].(string)
+	botUserID := botObj["user_id"].(string)
+	botKey := botRes["api_key"].(string)
+
+	sealedForBot, err := e2ee.SealRoomKey(roomKey, botPriv.PublicKey().Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpToolCall(t, ts.URL, adminMCPKey, "bots_grant_room_keys", map[string]any{
+		"bot_id": botID,
+		"keys":   []map[string]any{{"epoch": 1, "encrypted_room_key": sealedForBot}},
+	})
+
+	// Negative isolation check: a second bot without granted keys cannot see room keys of alice or kanbanhistbot.
+	otherBotPriv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	otherBotRes := mcpToolCall(t, ts.URL, adminMCPKey, "bots_create", map[string]any{
+		"username":         "otherbot",
+		"display_name":     "Other Bot",
+		"allowed_channels": []string{kanbanLogID},
+		"identity_pubkey":  base64.RawURLEncoding.EncodeToString(otherBotPriv.PublicKey().Bytes()),
+	})
+	otherBotRK := mcpToolCall(t, ts.URL, otherBotRes["api_key"].(string), "room_keys_list", nil)
+	if keys, _ := otherBotRK["keys"].([]any); len(keys) != 0 {
+		t.Fatalf("expected 0 room keys for ungranted bot, got %v", keys)
+	}
+
+	// 3. Build real kanban-bot binary and run initial -once pass to sync cursor cleanly.
+	botBinName := "hypercord-kanban-bot-test"
+	if runtime.GOOS == "windows" {
+		botBinName += ".exe"
+	}
+	botBinPath := filepath.Join(t.TempDir(), botBinName)
+	buildCmd := exec.Command("go", "build", "-o", botBinPath, "../cmd/kanban-bot")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build ../cmd/kanban-bot failed: %v\n%s", err, string(out))
+	}
+
+	botDataDir := t.TempDir()
+	seedB64 := base64.RawURLEncoding.EncodeToString(botPriv.Bytes())
+	runBotOnce := func() {
+		cmd := exec.Command(botBinPath, "-once")
+		cmd.Env = append(cmd.Environ(),
+			"HYPERCORD_URL="+ts.URL,
+			"HYPERCORD_MCP_API_KEY="+botKey,
+			"KANBAN_LOG_CHANNEL=kanban-log",
+			"BOT_DATA_DIR="+botDataDir,
+			"BOT_IDENTITY_SEED="+seedB64,
+			"KANBAN_LOG_SILENT=true",
+			"KANBAN_BACKFILL_ON_START=false",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("kanban-bot -once failed: %v\n%s", err, string(out))
+		}
+	}
+
+	runBotOnce()
+
+	// 4. Perform Kanban mutations (create, move, assign, update title/priority, delete).
+	createdTask := mcpToolCall(t, ts.URL, adminMCPKey, "kanban_create_task", map[string]any{
+		"title":       "Typed E2E Bug",
+		"description": "Initial description",
+		"priority":    "medium",
+	})["task"].(map[string]any)
+	taskID := createdTask["task_id"].(string)
+
+	mcpToolCall(t, ts.URL, adminMCPKey, "kanban_move_task", map[string]any{
+		"task_id":   taskID,
+		"column_id": "in_progress",
+	})
+	mcpToolCall(t, ts.URL, adminMCPKey, "kanban_assign_task", map[string]any{
+		"task_id":  taskID,
+		"username": "bob",
+	})
+	mcpToolCall(t, ts.URL, adminMCPKey, "kanban_update_task", map[string]any{
+		"task_id":  taskID,
+		"title":    "Typed E2E Bug Fixed",
+		"priority": "high",
+	})
+	mcpToolCall(t, ts.URL, adminMCPKey, "kanban_delete_task", map[string]any{
+		"task_id": taskID,
+	})
+
+	// 5. Run kanban-bot -once to process new audit events and post encrypted history logs to #kanban-log.
+	wsA := connectWS(t, ts.URL, aliceTok)
+	_ = readWSEvent(t, wsA, "presence.snapshot")
+
+	runBotOnce()
+
+	for i := 0; i < 4; i++ {
+		msgEv := readWSEvent(t, wsA, "msg.new")
+		msgP := msgEv["payload"].(map[string]any)
+		if msgP["channel_id"] != kanbanLogID || msgP["sender_user_id"] != botUserID || msgP["silent"] != true {
+			t.Fatalf("unexpected live ws msg.new %d: %v", i, msgP)
+		}
+	}
+
+	code, histRes := httpJSON(t, "GET", ts.URL+"/api/messages?channel_id="+kanbanLogID+"&limit=50", aliceTok, nil)
+	if code != 200 {
+		t.Fatalf("GET #kanban-log messages failed: %d %v", code, histRes)
+	}
+	rawMsgs, _ := histRes["messages"].([]any)
+	if len(rawMsgs) < 4 {
+		t.Fatalf("expected at least 4 encrypted kanban audit logs in #kanban-log, got %d (%v)", len(rawMsgs), rawMsgs)
+	}
+
+	var plainLogs []string
+	for _, entry := range rawMsgs {
+		m := entry.(map[string]any)
+		if m["sender_user_id"] != botUserID {
+			t.Fatalf("expected log message from bot %s, got %v", botUserID, m["sender_user_id"])
+		}
+		dec, err := e2ee.DecryptMessage(
+			roomKey,
+			m["message_id"].(string),
+			m["sender_device_id"].(string),
+			int(m["key_epoch"].(float64)),
+			m["ciphertext"].(string),
+			m["nonce"].(string),
+		)
+		if err != nil {
+			t.Fatalf("alice failed to decrypt bot message: %v", err)
+		}
+		plainLogs = append(plainLogs, dec["text"].(string))
+	}
+	joinedLogs := strings.Join(plainLogs, "\n")
+	for _, wantSubstr := range []string{
+		"создана задача",
+		"Typed E2E Bug",
+		"В работе",
+		"@bob",
+		"Высокий",
+		"удалена задача",
+	} {
+		if !strings.Contains(joinedLogs, wantSubstr) {
+			t.Fatalf("expected %q in decrypted bot audit history logs, got:\n%s", wantSubstr, joinedLogs)
+		}
+	}
+
+	// 6. Running -once a third time with no new Kanban changes must remain strictly idempotent.
+	runBotOnce()
+	code, histAfter := httpJSON(t, "GET", ts.URL+"/api/messages?channel_id="+kanbanLogID+"&limit=50", aliceTok, nil)
+	if code != 200 {
+		t.Fatalf("GET #kanban-log messages (3rd run) failed: %d", code)
+	}
+	if lenAfter := len(histAfter["messages"].([]any)); lenAfter != len(rawMsgs) {
+		t.Fatalf("expected idempotent 3rd run message count %d, got %d", len(rawMsgs), lenAfter)
 	}
 }

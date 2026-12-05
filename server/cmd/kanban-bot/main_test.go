@@ -283,3 +283,17 @@ func TestKanbanBotE2EPollingAndInitialAntiSpam(t *testing.T) {
 		t.Fatalf("unexpected decrypted message text: %q", text)
 	}
 }
+
+func TestParseCLIArgs(t *testing.T) {
+	def, err := parseCLIArgs(nil)
+	if err != nil || def.Once {
+		t.Fatalf("expected Once=false by default, got %+v err=%v", def, err)
+	}
+	onceCfg, err := parseCLIArgs([]string{"-once"})
+	if err != nil || !onceCfg.Once {
+		t.Fatalf("expected Once=true with -once flag, got %+v err=%v", onceCfg, err)
+	}
+	if _, err := parseCLIArgs([]string{"--unknown-flag"}); err == nil {
+		t.Fatal("expected parse error for unknown flag")
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -629,5 +630,235 @@ func TestWebBrowserSmokeEdgeE2E(t *testing.T) {
 	dom := string(out)
 	if !strings.Contains(dom, "HyperCord") && !strings.Contains(dom, "flutter") {
 		t.Fatalf("unexpected DOM from Flutter Web: %s", dom[:min(len(dom), 500)])
+	}
+}
+
+func startWSEventStream(conn *websocket.Conn) <-chan map[string]any {
+	ch := make(chan map[string]any, 64)
+	go func() {
+		defer close(ch)
+		for {
+			_, data, err := conn.Read(context.Background())
+			if err != nil {
+				return
+			}
+			var env map[string]any
+			if json.Unmarshal(data, &env) == nil {
+				ch <- env
+			}
+		}
+	}()
+	return ch
+}
+
+func waitEventType(t *testing.T, ch <-chan map[string]any, wantType string, timeout time.Duration) map[string]any {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case env, ok := <-ch:
+			if !ok {
+				t.Fatalf("event stream closed waiting for %s", wantType)
+			}
+			if env["t"] == wantType {
+				return env
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for %s event", wantType)
+		}
+	}
+}
+
+func assertNoTypingInStream(t *testing.T, ch <-chan map[string]any, wait time.Duration) {
+	t.Helper()
+	deadline := time.After(wait)
+	for {
+		select {
+		case env, ok := <-ch:
+			if !ok {
+				return
+			}
+			if env["t"] == "typing" {
+				t.Fatalf("unexpected typing event leaked/echoed: %v", env)
+			}
+		case <-deadline:
+			return
+		}
+	}
+}
+
+func TestTypingIndicatorChannelScopedE2E(t *testing.T) {
+	ts, _ := startE2EServer(t)
+
+	setupUser := func(username, deviceID string, isAdmin bool, inviteCode string) (string, string) {
+		pub, _, _ := ed25519.GenerateKey(rand.Reader)
+		idPub := make([]byte, 32)
+		_, _ = rand.Read(idPub)
+		var secret string
+		if isAdmin {
+			code, res := httpJSON(t, "POST", ts.URL+"/api/setup", "", map[string]any{
+				"setup_token":        "e2e-setup-token",
+				"username":           username,
+				"device_id":          deviceID,
+				"kdf_salt":           base64.RawURLEncoding.EncodeToString([]byte("e2e-salt-1234567")),
+				"bundle_version":     2,
+				"auth_pubkey":        base64.RawURLEncoding.EncodeToString(pub),
+				"identity_pubkey":    base64.RawURLEncoding.EncodeToString(idPub),
+				"enc_key_bundle":     username + "-bundle",
+				"encrypted_room_key": "sealed-room-1",
+			})
+			if code != 201 {
+				t.Fatalf("setup %s failed: %d %v", username, code, res)
+			}
+			secret = res["totp_secret"].(string)
+		} else {
+			code, res := httpJSON(t, "POST", ts.URL+"/api/register", "", map[string]any{
+				"invite_code":     inviteCode,
+				"username":        username,
+				"device_id":       deviceID,
+				"kdf_salt":        base64.RawURLEncoding.EncodeToString([]byte("e2e-salt-1234567")),
+				"bundle_version":  2,
+				"auth_pubkey":     base64.RawURLEncoding.EncodeToString(pub),
+				"identity_pubkey": base64.RawURLEncoding.EncodeToString(idPub),
+				"enc_key_bundle":  username + "-bundle",
+			})
+			if code != 201 {
+				t.Fatalf("register %s failed: %d %v", username, code, res)
+			}
+			secret = res["totp_secret"].(string)
+		}
+		otp, _ := totp.CodeAt(secret, time.Now())
+		code, ver := httpJSON(t, "POST", ts.URL+"/api/auth/verify-totp", "", map[string]any{
+			"username": username, "device_id": deviceID, "code": otp,
+		})
+		if code != 200 {
+			t.Fatalf("verify %s failed: %d %v", username, code, ver)
+		}
+		return ver["user_id"].(string), ver["session_token"].(string)
+	}
+
+	aliceID, aliceTok := setupUser("alice", "web-alice-typing", true, "")
+	_, invB := httpJSON(t, "POST", ts.URL+"/api/invites", aliceTok, nil)
+	bobID, bobTok := setupUser("bob", "web-bob-typing", false, invB["invite_code"].(string))
+	_, invC := httpJSON(t, "POST", ts.URL+"/api/invites", aliceTok, nil)
+	_, charlieTok := setupUser("charlie", "web-charlie-typing", false, invC["invite_code"].(string))
+
+	code, privChRes := httpJSON(t, "POST", ts.URL+"/api/channels", aliceTok, map[string]any{"name": "priv-typing"})
+	if code != 201 {
+		t.Fatalf("create private channel failed: %d %v", code, privChRes)
+	}
+	privChanID := privChRes["channel_id"].(string)
+	code, upd := httpJSON(t, "PATCH", ts.URL+"/api/channels/"+privChanID, aliceTok, map[string]any{
+		"name": "priv-typing", "allowed_users": []string{bobID},
+	})
+	if code != 200 {
+		t.Fatalf("restrict channel failed: %d %v", code, upd)
+	}
+
+	wsA := connectWS(t, ts.URL, aliceTok)
+	wsB := connectWS(t, ts.URL, bobTok)
+	wsC := connectWS(t, ts.URL, charlieTok)
+	chA := startWSEventStream(wsA)
+	chB := startWSEventStream(wsB)
+	chC := startWSEventStream(wsC)
+	_ = waitEventType(t, chA, "presence.snapshot", 5*time.Second)
+	_ = waitEventType(t, chB, "presence.snapshot", 5*time.Second)
+	_ = waitEventType(t, chC, "presence.snapshot", 5*time.Second)
+
+	// 1. Typing in general broadcasts to peers (bob & charlie) with channel_id, not echoed to sender.
+	sendWS(t, wsA, "typing", map[string]any{"channel_id": "general", "active": true})
+	evB := waitEventType(t, chB, "typing", 5*time.Second)
+	pB := evB["payload"].(map[string]any)
+	if pB["channel_id"] != "general" || pB["user_id"] != aliceID || pB["active"] != true {
+		t.Fatalf("unexpected typing broadcast payload: %v", pB)
+	}
+	evC := waitEventType(t, chC, "typing", 5*time.Second)
+	if evC["payload"].(map[string]any)["channel_id"] != "general" {
+		t.Fatalf("unexpected typing broadcast payload for charlie: %v", evC)
+	}
+	assertNoTypingInStream(t, chA, 150*time.Millisecond)
+
+	// 2. Typing stop propagates cleanly to general members.
+	sendWS(t, wsA, "typing", map[string]any{"channel_id": "general", "active": false})
+	evStop := waitEventType(t, chB, "typing", 5*time.Second)
+	if evStop["payload"].(map[string]any)["active"] != false {
+		t.Fatalf("expected active=false typing stop event, got %v", evStop)
+	}
+	evStopC := waitEventType(t, chC, "typing", 5*time.Second)
+	if evStopC["payload"].(map[string]any)["active"] != false {
+		t.Fatalf("expected active=false typing stop event for charlie, got %v", evStopC)
+	}
+
+	// 3. Legacy payload without channel_id must be dropped by server (regression guard).
+	sendWS(t, wsA, "typing", map[string]any{"active": true})
+	assertNoTypingInStream(t, chB, 200*time.Millisecond)
+
+	// 4. Private channel typing reaches allowed member (bob) and does NOT leak to non-member (charlie).
+	sendWS(t, wsA, "typing", map[string]any{"channel_id": privChanID, "active": true})
+	privEvB := waitEventType(t, chB, "typing", 5*time.Second)
+	if privEvB["payload"].(map[string]any)["channel_id"] != privChanID {
+		t.Fatalf("expected private channel typing event for bob, got %v", privEvB)
+	}
+	assertNoTypingInStream(t, chC, 200*time.Millisecond)
+}
+
+func TestWebBuiltBundleServesModularChunksE2E(t *testing.T) {
+	ts, webDir := startE2EServer(t)
+	if _, err := os.Stat(filepath.Join(webDir, "index.html")); err != nil {
+		t.Skip("web/out not built yet")
+	}
+
+	res, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	htmlBytes, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("GET / status = %d", res.StatusCode)
+	}
+	html := string(htmlBytes)
+	if !strings.Contains(html, "HyperCord") || !strings.Contains(html, "/_next/static/") {
+		t.Fatalf("index.html missing expected app shell or /_next/static/ chunks")
+	}
+
+	re := regexp.MustCompile(`/_next/static/[^\s"'<>)+\\]+`)
+	assets := re.FindAllString(html, -1)
+	if len(assets) == 0 {
+		t.Fatal("expected at least one /_next/static asset referenced in index.html")
+	}
+	seen := make(map[string]struct{}, len(assets))
+	for _, asset := range assets {
+		if _, ok := seen[asset]; ok {
+			continue
+		}
+		seen[asset] = struct{}{}
+		assetResp, err := http.Get(ts.URL + asset)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", asset, err)
+		}
+		body, _ := io.ReadAll(assetResp.Body)
+		_ = assetResp.Body.Close()
+		if assetResp.StatusCode != 200 || len(body) == 0 {
+			t.Fatalf("GET %s status=%d len=%d", asset, assetResp.StatusCode, len(body))
+		}
+	}
+
+	jsChunks := 0
+	chunksDir := filepath.Join(webDir, "_next", "static", "chunks")
+	err = filepath.WalkDir(chunksDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".js") {
+			jsChunks++
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk chunks dir failed: %v", err)
+	}
+	if jsChunks < 5 {
+		t.Fatalf("expected modular code-splitting (>=5 JS chunks), found %d", jsChunks)
 	}
 }

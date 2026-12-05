@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -751,8 +752,28 @@ func (b *kanbanBot) pollSnapshotFallback(ctx context.Context) error {
 	return b.saveState()
 }
 
+type cliFlags struct {
+	Once bool
+}
+
+func parseCLIArgs(args []string) (cliFlags, error) {
+	var parsed cliFlags
+	fs := flag.NewFlagSet("kanban-bot", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.BoolVar(&parsed.Once, "once", false, "run a single poll iteration and exit")
+	if err := fs.Parse(args); err != nil {
+		return cliFlags{}, err
+	}
+	return parsed, nil
+}
+
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	cli, err := parseCLIArgs(os.Args[1:])
+	if err != nil {
+		log.Error("invalid CLI flags", "err", err)
+		os.Exit(2)
+	}
 	cfg, err := loadConfigFromEnv()
 	if err != nil {
 		log.Error("configuration error", "err", err)
@@ -768,13 +789,20 @@ func main() {
 		log.Error("bot init failed", "err", err)
 		os.Exit(1)
 	}
-	log.Info("hypercord-kanban-bot started", "url", cfg.BaseURL, "channel", cfg.Channel, "identity_pubkey", pubB64, "poll_interval", cfg.PollInterval.String())
+	log.Info("hypercord-kanban-bot started", "url", cfg.BaseURL, "channel", cfg.Channel, "identity_pubkey", pubB64, "poll_interval", cfg.PollInterval.String(), "once", cli.Once)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
 	if err := bot.pollOnce(ctx); err != nil {
+		if cli.Once {
+			log.Error("poll failed", "err", err)
+			os.Exit(1)
+		}
 		log.Warn("initial poll failed", "err", err)
+	}
+	if cli.Once {
+		return
 	}
 
 	ticker := time.NewTicker(cfg.PollInterval)

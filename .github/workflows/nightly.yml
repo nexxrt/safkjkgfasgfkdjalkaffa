@@ -80,6 +80,7 @@ jobs:
           npm run test:e2e:media
           npm run test:e2e:file
           npm run test:e2e:chat-virtualization
+          npm run test:e2e:client-flows
 
   android-regression:
     name: Android / Nightly regression
