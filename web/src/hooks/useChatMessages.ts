@@ -1126,6 +1126,7 @@ export function useChatMessages({
     hasMoreByChannel,
     setHasMoreByChannel,
     hasNewerByChannel,
+    setHasNewerByChannel,
     loadingOlder,
     loadingNewer,
     initialLoading,

@@ -3,7 +3,7 @@
 import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import packageJson from "../../package.json";
-import { Check, Copy, Download, Hash, Minimize2, Phone, Pin, Search, Video, X, ZoomIn, ZoomOut } from "lucide-react";
+import { Check, Copy, Download, Hash, Minimize2, Phone, PhoneOff, Pin, Search, Video, X, ZoomIn, ZoomOut } from "lucide-react";
 import { b64uDecode, b64uEncode, encryptBundle, randomBytes, safetyCode, sealRoomKey, type UserKeyBundle } from "@/lib/crypto";
 import { copyToClipboard, getAndroidBridge } from "@/lib/sound";
 import { stripProfileSettings } from "@/lib/profile-settings";
@@ -290,7 +290,7 @@ export default function HyperCordPage() {
     setMessages: chat.setMessages,
     setMembers: chat.setMembers,
     setHasMoreByChannel: chat.setHasMoreByChannel,
-    setHasNewerByChannel: () => {},
+    setHasNewerByChannel: chat.setHasNewerByChannel,
     setUnreadBelow: chat.setUnreadBelow,
     setUnreadByChannel: chat.setUnreadByChannel,
     setReadUpToByChannelPeer: chat.setReadUpToByChannelPeer,
@@ -752,7 +752,7 @@ export default function HyperCordPage() {
                   title="Отклонить"
                   className="flex h-12 w-12 items-center justify-center rounded-full bg-rose-600 text-white shadow-lg hover:bg-rose-500"
                 >
-                  <X className="h-5 w-5" />
+                  <PhoneOff className="h-5 w-5" />
                 </button>
               </div>
             </div>
