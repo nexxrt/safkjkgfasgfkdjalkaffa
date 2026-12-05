@@ -1,0 +1,1993 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { b64uDecode, decryptSignal, deriveSubkey, encryptMessage, encryptSignal, safeUUID } from "@/lib/crypto";
+import { getAndroidBridge, showBrowserNotification, soundManager } from "@/lib/sound";
+import { logger } from "@/lib/logger";
+import {
+  MAX_SCREEN_BITRATE_KBPS,
+  buildVideoCaptureConstraints,
+  getAudioMaxBitrateBps,
+  getCameraMaxBitrate,
+  getScreenMaxBitrateBps,
+  getVideoCaptureFallbackProfiles,
+  normalizeVideoFrameRate,
+  setSdpMaxBitrate,
+} from "@/lib/media-quality";
+import { attemptIceRestart } from "@/lib/ice-restart";
+import { getCallConnectionInfo } from "@/lib/call-diagnostics";
+import { MediaTrackReplacementError, replaceMediaTrackAcrossPeerConnections } from "@/lib/media-track-replacement";
+import {
+  MEDIA_E2EE_PROTOCOL_VERSION,
+  getMediaE2EEVideoCodecPreferences,
+  mediaE2EEAgreementMatches,
+  negotiateMediaE2EE,
+} from "@/lib/call-media-capabilities";
+import { formatDuration, type SessionData } from "@/lib/app-types";
+import type { ClientSettings } from "@/components/SettingsModal";
+
+export interface IncomingCallState {
+  callId: string;
+  fromUserId: string;
+  fromDeviceId: string;
+  sdp: string;
+  sdpType: RTCSdpType;
+  video: boolean;
+  mediaE2EE: boolean;
+  mediaE2EEVersion: number;
+}
+
+export interface StreamStatsState {
+  outFps: number;
+  inFps: number;
+  rttMs: number | null;
+  outRes: string;
+  inRes: string;
+  outBitrateMbps: string;
+  inBitrateMbps: string;
+  outCodec: string;
+  inCodec: string;
+  encoder: string;
+}
+
+export interface UseCallManagerParams {
+  sessionRef: React.MutableRefObject<SessionData | null>;
+  wsRef: React.MutableRefObject<WebSocket | null>;
+  currentRoomKey: { epoch: number; key: Uint8Array } | null;
+  clientSettingsRef: React.MutableRefObject<ClientSettings>;
+  setClientSettings: React.Dispatch<React.SetStateAction<ClientSettings>>;
+  setCallError: React.Dispatch<React.SetStateAction<string | null>>;
+  apiFetch: (path: string, opts?: RequestInit, tok?: string) => Promise<Record<string, unknown>>;
+  fileDcRef: React.MutableRefObject<RTCDataChannel | null>;
+  setupFileDataChannel: (dc: RTCDataChannel) => void;
+  resetP2POnCallCleanup: () => void;
+}
+
+/**
+ * Orchestrates WebRTC peer connections, media E2EE v4 transforms, screen share, device switching, and call stats.
+ */
+export function useCallManager({
+  sessionRef,
+  wsRef,
+  currentRoomKey,
+  clientSettingsRef,
+  setClientSettings,
+  setCallError,
+  apiFetch,
+  fileDcRef,
+  setupFileDataChannel,
+  resetP2POnCallCleanup,
+}: UseCallManagerParams) {
+  const [callStatus, setCallStatus] = useState<"idle" | "calling" | "ringing" | "connected">("idle");
+  const [callConnectedAt, setCallConnectedAt] = useState<number | null>(null);
+  const [iceState, setIceState] = useState<string>("new");
+  const [showStreamSettings, setShowStreamSettings] = useState(false);
+  const [callInputDevices, setCallInputDevices] = useState<MediaDeviceInfo[]>([]);
+  const [callDeviceError, setCallDeviceError] = useState<string | null>(null);
+  const [streamAudioPrefs, setStreamAudioPrefs] = useState<Record<string, { volume: number; muted: boolean }>>(() => {
+    if (typeof window === "undefined") return {};
+    try {
+      const raw = localStorage.getItem("hc_stream_audio_prefs");
+      if (raw) return JSON.parse(raw);
+    } catch {}
+    return {};
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem("hc_stream_audio_prefs", JSON.stringify(streamAudioPrefs));
+    } catch {}
+  }, [streamAudioPrefs]);
+
+  const [streamStats, setStreamStats] = useState<StreamStatsState>({
+    outFps: 0,
+    inFps: 0,
+    rttMs: null,
+    outRes: "",
+    inRes: "",
+    outBitrateMbps: "0",
+    inBitrateMbps: "0",
+    outCodec: "",
+    inCodec: "",
+    encoder: "",
+  });
+  const [packetLossPct, setPacketLossPct] = useState<number>(0);
+  const [floatingCall, setFloatingCall] = useState(false);
+  const [floatingPos, setFloatingPos] = useState<{ x: number; y: number }>({ x: 24, y: 24 });
+  const [mediaE2eeActive, setMediaE2eeActive] = useState(false);
+  const [incomingCall, setIncomingCall] = useState<IncomingCallState | null>(null);
+  const [micOn, setMicOnState] = useState(true);
+  const [camOn, setCamOnState] = useState(false);
+  const [screenOn, setScreenOn] = useState(false);
+  const [localStream, setLocalStream] = useState<MediaStream | null>(null);
+  const [screenStream, setScreenStream] = useState<MediaStream | null>(null);
+  const [remoteStreams, setRemoteStreams] = useState<{ id: string; stream: MediaStream }[]>([]);
+  const [fullscreenStream, setFullscreenStream] = useState<MediaStream | null>(null);
+
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const callInputSwitchRef = useRef<Record<"audioinput" | "videoinput", boolean>>({
+    audioinput: false,
+    videoinput: false,
+  });
+  const callIdRef = useRef<string | null>(null);
+  const peerUserIdRef = useRef<string | null>(null);
+  const sigSeqRef = useRef(0);
+  const lastRemoteSeqRef = useRef<Record<string, number>>({});
+  const screenSenderRef = useRef<RTCRtpSender | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const screenAudioSenderRef = useRef<RTCRtpSender | null>(null);
+  const screenOnRef = useRef(false);
+  const iceRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const camSenderRef = useRef<RTCRtpSender | null>(null);
+  const incomingCallRef = useRef(incomingCall);
+  const pendingIceRef = useRef<Record<string, RTCIceCandidateInit[]>>({});
+  const callConnectedAtRef = useRef<number | null>(null);
+  const prevRtpRef = useRef<{ ts: number; outFrames: number; inFrames: number; outBytes: number; inBytes: number } | null>(
+    null,
+  );
+  const callStatusRef = useRef(callStatus);
+  const localStreamRef = useRef(localStream);
+  const micOnRef = useRef(true);
+  const camOnRef = useRef(false);
+  const e2eeWorkerRef = useRef<Worker | null>(null);
+  const mediaE2eeKeyReadyRef = useRef(false);
+  const mediaE2eeKeyRequestIdRef = useRef<string | null>(null);
+  const mediaE2eeEncodeFrameReadyRef = useRef(false);
+  const mediaE2eeDecodeFrameReadyRef = useRef(false);
+  const mediaE2EEForCallRef = useRef(false);
+  const e2eeAttachedTargetsRef = useRef(new WeakSet<object>());
+  const extraPeersRef = useRef<Map<string, { pc: RTCPeerConnection; callId: string; userId: string }>>(new Map());
+  const signalQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const callBusyRef = useRef(false);
+  const callGenRef = useRef(0);
+
+  const setMicOn = useCallback((enabled: boolean) => {
+    micOnRef.current = enabled;
+    setMicOnState(enabled);
+  }, []);
+  const setCamOn = useCallback((enabled: boolean) => {
+    camOnRef.current = enabled;
+    setCamOnState(enabled);
+  }, []);
+
+  useEffect(() => {
+    localStreamRef.current = localStream;
+  }, [localStream]);
+
+  useEffect(() => {
+    incomingCallRef.current = incomingCall;
+  }, [incomingCall]);
+
+  useEffect(() => {
+    callStatusRef.current = callStatus;
+    const android = getAndroidBridge() as
+      | (ReturnType<typeof getAndroidBridge> & { setCallActive?: (active: boolean) => void })
+      | null;
+    android?.setCallActive?.(callStatus === "connected");
+  }, [callStatus]);
+
+  useEffect(() => {
+    callConnectedAtRef.current = callConnectedAt;
+  }, [callConnectedAt]);
+
+  useEffect(() => {
+    screenStreamRef.current = screenStream;
+  }, [screenStream]);
+
+  useEffect(() => {
+    screenOnRef.current = screenOn;
+  }, [screenOn]);
+
+  useEffect(() => {
+    if (!fullscreenStream) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setFullscreenStream(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [fullscreenStream]);
+
+  useEffect(() => {
+    if (!showStreamSettings) return;
+    const mediaDevices = navigator.mediaDevices;
+    if (!mediaDevices?.enumerateDevices) {
+      setCallDeviceError("Браузер не поддерживает список медиоустройств.");
+      setCallInputDevices([]);
+      return;
+    }
+
+    let active = true;
+    const refreshDevices = async () => {
+      try {
+        const devices = await mediaDevices.enumerateDevices();
+        if (active) {
+          setCallInputDevices(
+            devices.filter((device) => device.kind === "audioinput" || device.kind === "videoinput"),
+          );
+          setCallDeviceError(null);
+        }
+      } catch {
+        if (active) setCallDeviceError("Не удалось прочитать список устройств. Проверьте разрешения браузера.");
+      }
+    };
+
+    void refreshDevices();
+    mediaDevices.addEventListener("devicechange", refreshDevices);
+    return () => {
+      active = false;
+      mediaDevices.removeEventListener("devicechange", refreshDevices);
+    };
+  }, [showStreamSettings]);
+
+  useEffect(() => {
+    const w = window as unknown as {
+      __hcOnAppBackground?: () => void;
+      __hcOnAppForeground?: () => void;
+    };
+    w.__hcOnAppBackground = () => {
+      soundManager.stopRingtone();
+      if (incomingCallRef.current && callStatusRef.current === "ringing") {
+        setIncomingCall(null);
+        setCallStatus("idle");
+      }
+      if (callStatusRef.current !== "connected" && wsRef.current) {
+        try {
+          wsRef.current.close();
+        } catch {}
+      }
+    };
+    w.__hcOnAppForeground = () => {};
+  }, [wsRef]);
+
+  useEffect(() => {
+    if (!incomingCall) return;
+    const timer = setTimeout(() => {
+      soundManager.stopRingtone();
+    }, 35000);
+    return () => clearTimeout(timer);
+  }, [incomingCall]);
+
+  useEffect(() => {
+    const w = window as unknown as { __hcGetCallStats?: () => Promise<Record<string, unknown> | null> };
+    w.__hcGetCallStats = async () => {
+      const pc = pcRef.current;
+      if (!pc) return null;
+      const stats = await pc.getStats();
+      const outAudio: Record<string, unknown>[] = [];
+      const inAudio: Record<string, unknown>[] = [];
+      const outVideo: Record<string, unknown>[] = [];
+      const inVideo: Record<string, unknown>[] = [];
+      stats.forEach((rep) => {
+        if (rep.type === "outbound-rtp" && rep.kind === "audio") {
+          outAudio.push({ packetsSent: rep.packetsSent, bytesSent: rep.bytesSent });
+        } else if (rep.type === "inbound-rtp" && rep.kind === "audio") {
+          inAudio.push({ packetsReceived: rep.packetsReceived, bytesReceived: rep.bytesReceived, audioLevel: rep.audioLevel });
+        } else if (rep.type === "outbound-rtp" && rep.kind === "video") {
+          outVideo.push({ packetsSent: rep.packetsSent, bytesSent: rep.bytesSent });
+        } else if (rep.type === "inbound-rtp" && rep.kind === "video") {
+          inVideo.push({ packetsReceived: rep.packetsReceived, bytesReceived: rep.bytesReceived });
+        }
+      });
+      return {
+        iceConnectionState: pc.iceConnectionState,
+        connectionState: pc.connectionState,
+        signalingState: pc.signalingState,
+        outAudio,
+        inAudio,
+        outVideo,
+        inVideo,
+      };
+    };
+    return () => {
+      delete w.__hcGetCallStats;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (callStatus !== "connected") {
+      prevRtpRef.current = null;
+      setStreamStats({
+        outFps: 0,
+        inFps: 0,
+        rttMs: null,
+        outRes: "",
+        inRes: "",
+        outBitrateMbps: "0",
+        inBitrateMbps: "0",
+        outCodec: "",
+        inCodec: "",
+        encoder: "",
+      });
+      return;
+    }
+    const id = setInterval(async () => {
+      const pc = pcRef.current;
+      if (!pc) return;
+      try {
+        const stats = await pc.getStats();
+        let outFrames = 0;
+        let inFrames = 0;
+        let outBytes = 0;
+        let inBytes = 0;
+        let outFpsFallback = 0;
+        let inFpsFallback = 0;
+        let outRes = "";
+        let inRes = "";
+        let outCodec = "";
+        let inCodec = "";
+        let encoder = "";
+        let lostTotal = 0;
+        let rxTotal = 0;
+        let rttMs: number | null = null;
+        const scrTrackId = screenStreamRef.current?.getVideoTracks()[0]?.id;
+
+        stats.forEach((rep) => {
+          if (rep.type === "inbound-rtp") {
+            lostTotal += Math.max(0, Number(rep.packetsLost || 0));
+            rxTotal += Math.max(0, Number(rep.packetsReceived || 0));
+          }
+          if (rep.type === "outbound-rtp" && rep.kind === "video") {
+            const mediaSrc = rep.mediaSourceId ? stats.get(rep.mediaSourceId) : null;
+            const isScr = !scrTrackId || !mediaSrc || mediaSrc.trackIdentifier === scrTrackId;
+            if (isScr) {
+              outFrames += Number(rep.framesEncoded || 0);
+              outBytes += Number(rep.bytesSent || 0);
+              if (typeof rep.framesPerSecond === "number") outFpsFallback = Math.round(rep.framesPerSecond);
+              if (rep.frameWidth && rep.frameHeight) outRes = `${rep.frameWidth}x${rep.frameHeight}`;
+              if (rep.encoderImplementation) encoder = String(rep.encoderImplementation);
+              if (rep.codecId) {
+                const c = stats.get(rep.codecId);
+                if (c?.mimeType) outCodec = String(c.mimeType).replace("video/", "");
+              }
+            }
+          } else if (rep.type === "inbound-rtp" && rep.kind === "video") {
+            inFrames += Number(rep.framesDecoded || 0);
+            inBytes += Number(rep.bytesReceived || 0);
+            if (typeof rep.framesPerSecond === "number") inFpsFallback = Math.round(rep.framesPerSecond);
+            if (rep.frameWidth && rep.frameHeight) inRes = `${rep.frameWidth}x${rep.frameHeight}`;
+            if (rep.codecId) {
+              const c = stats.get(rep.codecId);
+              if (c?.mimeType) inCodec = String(c.mimeType).replace("video/", "");
+            }
+          } else if (
+            rep.type === "candidate-pair" &&
+            rep.state === "succeeded" &&
+            typeof rep.currentRoundTripTime === "number"
+          ) {
+            rttMs = Math.round(rep.currentRoundTripTime * 1000);
+          }
+        });
+
+        const now = performance.now();
+        let outFps = outFpsFallback;
+        let inFps = inFpsFallback;
+        let outBitrateMbps = "0";
+        let inBitrateMbps = "0";
+        if (prevRtpRef.current) {
+          const dt = (now - prevRtpRef.current.ts) / 1000;
+          if (dt > 0.2) {
+            const dOutF = outFrames - prevRtpRef.current.outFrames;
+            const dInF = inFrames - prevRtpRef.current.inFrames;
+            const dOutB = outBytes - prevRtpRef.current.outBytes;
+            const dInB = inBytes - prevRtpRef.current.inBytes;
+            if (dOutF >= 0) outFps = Math.round(dOutF / dt);
+            if (dInF >= 0) inFps = Math.round(dInF / dt);
+            if (dOutB >= 0) outBitrateMbps = ((dOutB * 8) / dt / 1_000_000).toFixed(1);
+            if (dInB >= 0) inBitrateMbps = ((dInB * 8) / dt / 1_000_000).toFixed(1);
+          }
+        }
+        prevRtpRef.current = { ts: now, outFrames, inFrames, outBytes, inBytes };
+        const totalPkts = rxTotal + lostTotal;
+        setPacketLossPct(totalPkts > 0 ? Math.round((lostTotal / totalPkts) * 1000) / 10 : 0);
+        setStreamStats({ outFps, inFps, rttMs, outRes, inRes, outBitrateMbps, inBitrateMbps, outCodec, inCodec, encoder });
+      } catch {}
+    }, 1000);
+    return () => clearInterval(id);
+  }, [callStatus]);
+
+  const sendEncryptedSignal = useCallback(
+    (payload: Record<string, unknown>, explicitCallId?: string, explicitToUserId?: string) => {
+      const sess = sessionRef.current;
+      const ws = wsRef.current;
+      const cid = explicitCallId || callIdRef.current;
+      if (!sess || !ws || ws.readyState !== WebSocket.OPEN || !cid) return false;
+      const epochs = Object.keys(sess.bundle.room_keys).map(Number).sort((a, b) => b - a);
+      if (epochs.length === 0) return false;
+      const rk = b64uDecode(sess.bundle.room_keys[String(epochs[0])]);
+      sigSeqRef.current += 1;
+      const signalPayload =
+        payload.kind === "call.offer" || payload.kind === "call.answer"
+          ? {
+              ...payload,
+              mediaE2EE: mediaE2EEForCallRef.current,
+              mediaE2EEVersion: mediaE2EEForCallRef.current ? MEDIA_E2EE_PROTOCOL_VERSION : undefined,
+            }
+          : payload;
+      const { blob, nonce } = encryptSignal(rk, cid, sess.deviceId, sigSeqRef.current, signalPayload);
+      const targetUid = explicitToUserId || peerUserIdRef.current;
+      ws.send(
+        JSON.stringify({
+          t: "signal",
+          ts: Math.floor(Date.now() / 1000),
+          payload: {
+            ...(targetUid ? { to_user_id: targetUid } : {}),
+            call_id: cid,
+            seq: sigSeqRef.current,
+            blob,
+            nonce,
+            ...(payload.kind === "call.hangup" ? { cancel: true } : {}),
+          },
+        }),
+      );
+      return true;
+    },
+    [sessionRef, wsRef],
+  );
+
+  const cleanupCall = useCallback(
+    (notify: boolean) => {
+      callGenRef.current += 1;
+      callBusyRef.current = false;
+      soundManager.stopRingtone();
+      if (notify && callIdRef.current) {
+        sendEncryptedSignal({ kind: "call.hangup" });
+        if (clientSettingsRef.current.callSounds) soundManager.playCallEnd();
+        if (callConnectedAtRef.current && peerUserIdRef.current) {
+          const dur = Math.max(1, Math.floor((Date.now() - callConnectedAtRef.current) / 1000));
+          const sess = sessionRef.current;
+          const ws = wsRef.current;
+          if (sess && ws && ws.readyState === WebSocket.OPEN) {
+            const epochs = Object.keys(sess.bundle.room_keys).map(Number).sort((a, b) => b - a);
+            if (epochs.length > 0) {
+              const rk = b64uDecode(sess.bundle.room_keys[String(epochs[0])]);
+              const msgId = safeUUID();
+              const { ciphertext, nonce } = encryptMessage(rk, msgId, sess.deviceId, epochs[0], {
+                text: `📞CALL:::${peerUserIdRef.current}:::${formatDuration(dur)}`,
+              });
+              ws.send(
+                JSON.stringify({
+                  t: "msg.send",
+                  ts: Math.floor(Date.now() / 1000),
+                  payload: { message_id: msgId, channel_id: "general", key_epoch: epochs[0], ciphertext, nonce },
+                }),
+              );
+            }
+          }
+        }
+      }
+      if (callIdRef.current) {
+        delete pendingIceRef.current[callIdRef.current];
+      }
+      if (iceRestartTimerRef.current) {
+        clearTimeout(iceRestartTimerRef.current);
+        iceRestartTimerRef.current = null;
+      }
+      resetP2POnCallCleanup();
+      pcRef.current?.close();
+      pcRef.current = null;
+      extraPeersRef.current.forEach((p) => {
+        try {
+          p.pc.close();
+        } catch {}
+      });
+      extraPeersRef.current.clear();
+      setLocalStream((prev) => {
+        prev?.getTracks().forEach((t) => t.stop());
+        return null;
+      });
+      screenStreamRef.current?.getTracks().forEach((t) => t.stop());
+      screenStreamRef.current = null;
+      screenAudioSenderRef.current = null;
+      screenOnRef.current = false;
+      setScreenStream((prev) => {
+        prev?.getTracks().forEach((t) => t.stop());
+        return null;
+      });
+      setRemoteStreams([]);
+      setFullscreenStream(null);
+      setIncomingCall(null);
+      setCamOn(false);
+      setScreenOn(false);
+      setCallConnectedAt(null);
+      setShowStreamSettings(false);
+      setFloatingCall(false);
+      setMediaE2eeActive(false);
+      mediaE2eeKeyReadyRef.current = false;
+      mediaE2eeKeyRequestIdRef.current = null;
+      mediaE2eeEncodeFrameReadyRef.current = false;
+      mediaE2eeDecodeFrameReadyRef.current = false;
+      mediaE2EEForCallRef.current = false;
+      if (e2eeWorkerRef.current) {
+        e2eeWorkerRef.current.onmessage = null;
+        e2eeWorkerRef.current.onerror = null;
+        e2eeWorkerRef.current.terminate();
+        e2eeWorkerRef.current = null;
+      }
+      e2eeAttachedTargetsRef.current = new WeakSet<object>();
+      setIceState("new");
+      callIdRef.current = null;
+      peerUserIdRef.current = null;
+      screenSenderRef.current = null;
+      camSenderRef.current = null;
+      setCallStatus("idle");
+    },
+    [clientSettingsRef, resetP2POnCallCleanup, sendEncryptedSignal, sessionRef, setCamOn, wsRef],
+  );
+
+  const flushPendingIce = useCallback(async (pc: RTCPeerConnection, cid: string) => {
+    const list = pendingIceRef.current[cid];
+    if (!list || list.length === 0) return;
+    delete pendingIceRef.current[cid];
+    for (const cand of list) {
+      try {
+        await pc.addIceCandidate(cand);
+      } catch {}
+    }
+  }, []);
+
+  const getE2eeWorker = useCallback(() => {
+    if (!mediaE2EEForCallRef.current) return null;
+    if (typeof window === "undefined") {
+      throw new Error("Дополнительное шифрование медиапотока недоступно вне браузера.");
+    }
+    const rk = currentRoomKey?.key;
+    if (!rk || rk.byteLength !== 32) {
+      throw new Error("Нет действующего ключа комнаты для шифрования медиапотока.");
+    }
+
+    if (!e2eeWorkerRef.current) {
+      const worker = new Worker("/e2ee-worker.js");
+      worker.onmessage = (event: MessageEvent) => {
+        const message = event.data as {
+          kind?: string;
+          operation?: string;
+          code?: string;
+          requestId?: string;
+          fatal?: boolean;
+        };
+        if (message.requestId && message.requestId !== mediaE2eeKeyRequestIdRef.current) return;
+        if (message.kind === "keyReady") {
+          if (message.requestId !== mediaE2eeKeyRequestIdRef.current) return;
+          mediaE2eeKeyReadyRef.current = true;
+          setMediaE2eeActive(mediaE2eeEncodeFrameReadyRef.current && mediaE2eeDecodeFrameReadyRef.current);
+          return;
+        }
+        if (message.kind === "firstFrameTransformed") {
+          if (message.operation === "encode") mediaE2eeEncodeFrameReadyRef.current = true;
+          if (message.operation === "decode") mediaE2eeDecodeFrameReadyRef.current = true;
+          if (
+            mediaE2eeKeyReadyRef.current &&
+            mediaE2eeEncodeFrameReadyRef.current &&
+            mediaE2eeDecodeFrameReadyRef.current
+          ) {
+            setMediaE2eeActive(true);
+          }
+          return;
+        }
+        if (message.kind !== "transformError") return;
+
+        logger.warn("RTC", "Media E2EE transform rejected a frame", {
+          operation: message.operation,
+          code: message.code,
+          fatal: message.fatal === true,
+        });
+        if (
+          !message.fatal &&
+          (message.code === "media_key_not_ready" ||
+            message.code === "media_decrypt_failed" ||
+            message.code === "invalid_media_frame")
+        ) {
+          return;
+        }
+
+        mediaE2eeKeyReadyRef.current = false;
+        mediaE2eeEncodeFrameReadyRef.current = false;
+        mediaE2eeDecodeFrameReadyRef.current = false;
+        setMediaE2eeActive(false);
+        setCallError(
+          "Дополнительное шифрование медиапотока остановлено. Звонок завершён, чтобы не передавать кадры без защиты.",
+        );
+        cleanupCall(true);
+      };
+      worker.onerror = () => {
+        mediaE2eeKeyReadyRef.current = false;
+        mediaE2eeEncodeFrameReadyRef.current = false;
+        mediaE2eeDecodeFrameReadyRef.current = false;
+        setMediaE2eeActive(false);
+        setCallError("Ошибка рабочего процесса шифрования медиапотока. Звонок завершён.");
+        cleanupCall(true);
+      };
+      e2eeWorkerRef.current = worker;
+    }
+
+    const worker = e2eeWorkerRef.current;
+    const requestId = safeUUID();
+    mediaE2eeKeyRequestIdRef.current = requestId;
+    mediaE2eeKeyReadyRef.current = false;
+    setMediaE2eeActive(false);
+    const mediaKey = deriveSubkey(rk, "hc_media_e2ee", MEDIA_E2EE_PROTOCOL_VERSION);
+    const keyBytes = Array.from(mediaKey);
+    mediaKey.fill(0);
+    worker.postMessage({ kind: "setKey", keyBytes, requestId });
+    keyBytes.fill(0);
+    return worker;
+  }, [cleanupCall, currentRoomKey, setCallError]);
+
+  const attachMediaE2EE = useCallback(
+    (target: RTCRtpSender | RTCRtpReceiver, operation: "encode" | "decode") => {
+      if (!mediaE2EEForCallRef.current) return;
+      if (e2eeAttachedTargetsRef.current.has(target)) return;
+
+      try {
+        const w = getE2eeWorker();
+        if (!w) throw new Error("Не удалось создать рабочий процесс шифрования медиапотока.");
+        const anyTarget = target as unknown as {
+          transform?: unknown;
+          createEncodedStreams?: () => { readable: ReadableStream; writable: WritableStream };
+        };
+        if (typeof (window as unknown as { RTCRtpScriptTransform?: unknown }).RTCRtpScriptTransform === "function") {
+          const Tr = (window as unknown as { RTCRtpScriptTransform: new (w: Worker, opts: unknown) => unknown })
+            .RTCRtpScriptTransform;
+          anyTarget.transform = new Tr(w, { operation });
+        } else if (typeof anyTarget.createEncodedStreams === "function") {
+          const { readable, writable } = anyTarget.createEncodedStreams();
+          w.postMessage({ operation, readable, writable }, [readable, writable] as unknown as Transferable[]);
+        } else {
+          throw new Error("Браузер не поддерживает обязательный WebRTC Encoded Transform API. Обновите браузер.");
+        }
+
+        e2eeAttachedTargetsRef.current.add(target);
+      } catch (error) {
+        const message = (error as Error).message || "Не удалось включить шифрование медиапотока.";
+        logger.warn("RTC", "Media E2EE attachment failed closed", message);
+        setMediaE2eeActive(false);
+        setCallError(message);
+        cleanupCall(true);
+        throw error;
+      }
+    },
+    [cleanupCall, getE2eeWorker, setCallError],
+  );
+
+  useEffect(() => {
+    const worker = e2eeWorkerRef.current;
+    if (!worker || !mediaE2EEForCallRef.current || !currentRoomKey?.key) return;
+    mediaE2eeKeyReadyRef.current = false;
+    mediaE2eeEncodeFrameReadyRef.current = false;
+    mediaE2eeDecodeFrameReadyRef.current = false;
+    setMediaE2eeActive(false);
+    const requestId = safeUUID();
+    mediaE2eeKeyRequestIdRef.current = requestId;
+    const mediaKey = deriveSubkey(currentRoomKey.key, "hc_media_e2ee", MEDIA_E2EE_PROTOCOL_VERSION);
+    const keyBytes = Array.from(mediaKey);
+    mediaKey.fill(0);
+    worker.postMessage({ kind: "setKey", keyBytes, requestId });
+    keyBytes.fill(0);
+  }, [currentRoomKey]);
+
+  useEffect(() => {
+    if (callStatus !== "connected" || !mediaE2EEForCallRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (
+        !mediaE2eeKeyReadyRef.current ||
+        !mediaE2eeEncodeFrameReadyRef.current ||
+        !mediaE2eeDecodeFrameReadyRef.current
+      ) {
+        setMediaE2eeActive(false);
+        setCallError(
+          "Не удалось подтвердить шифрование медиапотока в обоих направлениях за 30 секунд. Звонок завершён без перехода на незашифрованные кадры.",
+        );
+        cleanupCall(true);
+      }
+    }, 30_000);
+    return () => window.clearTimeout(timer);
+  }, [callStatus, currentRoomKey, cleanupCall, setCallError]);
+
+  const applyMediaE2EEVideoCodecPreferences = useCallback((transceiver: RTCRtpTransceiver) => {
+    if (!mediaE2EEForCallRef.current) return;
+    if (
+      typeof transceiver.setCodecPreferences !== "function" ||
+      typeof RTCRtpSender.getCapabilities !== "function"
+    ) {
+      throw new Error("Дополнительное E2EE требует поддержки setCodecPreferences и кодека VP8.");
+    }
+    const codecs = RTCRtpSender.getCapabilities("video")?.codecs;
+    const preferences = getMediaE2EEVideoCodecPreferences(codecs);
+    if (!preferences.some((codec) => codec.mimeType.toLowerCase() === "video/vp8")) {
+      throw new Error(
+        "Браузер не поддерживает VP8, необходимый для дополнительного E2EE. Отключите дополнительное шифрование или обновите браузер.",
+      );
+    }
+    transceiver.setCodecPreferences(preferences);
+  }, []);
+
+  const applyE2EEPreferencesToVideoTransceivers = useCallback(
+    (pc: RTCPeerConnection) => {
+      if (!mediaE2EEForCallRef.current) return;
+      for (const transceiver of pc.getTransceivers()) {
+        if (transceiver.receiver.track.kind === "video") {
+          applyMediaE2EEVideoCodecPreferences(transceiver);
+        }
+      }
+    },
+    [applyMediaE2EEVideoCodecPreferences],
+  );
+
+  const applySenderPreferences = useCallback(
+    async (pc: RTCPeerConnection, sender: RTCRtpSender, kind: "audio" | "video", isScreen: boolean) => {
+      const cs = clientSettingsRef.current;
+      const maxBitrate =
+        kind === "video"
+          ? isScreen
+            ? getScreenMaxBitrateBps(cs.screenBitrateKbps)
+            : getCameraMaxBitrate(cs.cameraResolution, Number(cs.cameraFps) || 60)
+          : isScreen
+            ? 192_000
+            : getAudioMaxBitrateBps(cs.audioBitrateKbps);
+      const maxFramerate =
+        kind === "video" ? normalizeVideoFrameRate(Number(isScreen ? cs.screenFps : cs.cameraFps)) : undefined;
+
+      if (kind === "video") {
+        try {
+          const transceiver = pc.getTransceivers().find((item) => item.sender === sender);
+          const canSetCodecPreferences =
+            !!transceiver &&
+            typeof transceiver.setCodecPreferences === "function" &&
+            typeof RTCRtpSender.getCapabilities === "function";
+          if (mediaE2EEForCallRef.current) {
+            if (!transceiver) throw new Error("Не найден видеотрансивер для дополнительного E2EE.");
+            applyMediaE2EEVideoCodecPreferences(transceiver);
+            logger.info("RTC", "Media E2EE v4 locked video codec to VP8 with repair codecs");
+          } else if (canSetCodecPreferences) {
+            const capabilities = RTCRtpSender.getCapabilities("video");
+            if (capabilities?.codecs?.length) {
+              const preference =
+                cs.videoCodec === "auto"
+                  ? ["AV1", "H264", "VP9", "VP8"]
+                  : [cs.videoCodec, "AV1", "H264", "VP9", "VP8"];
+              const sorted = [...capabilities.codecs].sort((a, b) => {
+                const aIndex = preference.findIndex((codec) => a.mimeType.toLowerCase().includes(codec.toLowerCase()));
+                const bIndex = preference.findIndex((codec) => b.mimeType.toLowerCase().includes(codec.toLowerCase()));
+                return (aIndex === -1 ? 99 : aIndex) - (bIndex === -1 ? 99 : bIndex);
+              });
+              transceiver!.setCodecPreferences(sorted);
+              logger.debug("RTC", `Video codec preferences applied (${cs.videoCodec})`, { top: sorted[0]?.mimeType });
+            }
+          }
+        } catch (error) {
+          logger.debug("RTC", "Video codec preference was not applied", (error as Error).message);
+          if (mediaE2EEForCallRef.current) {
+            setCallError((error as Error).message || "Не удалось согласовать VP8 для дополнительного E2EE.");
+            cleanupCall(true);
+            return;
+          }
+        }
+        try {
+          if (sender.track && "contentHint" in sender.track) {
+            sender.track.contentHint = cs.hardwareAcceleration
+              ? cs.degradationPreference === "maintain-resolution"
+                ? "detail"
+                : "motion"
+              : "";
+          }
+        } catch (error) {
+          logger.debug("MEDIA", "Video contentHint was not applied", (error as Error).message);
+        }
+      }
+
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+      params.encodings[0].maxBitrate = maxBitrate;
+      if (maxFramerate !== undefined) {
+        params.encodings[0].maxFramerate = maxFramerate;
+        params.encodings[0].scaleResolutionDownBy = 1.0;
+        params.encodings[0].priority = cs.experimentalStreamBoost ? "high" : "medium";
+        params.encodings[0].networkPriority = cs.experimentalStreamBoost ? "high" : "medium";
+        params.degradationPreference = cs.degradationPreference;
+      }
+
+      try {
+        await sender.setParameters(params);
+        logger.verbose("RTC", `${kind} sender parameters updated`, params.encodings[0]);
+      } catch (primaryError) {
+        try {
+          const fallback = sender.getParameters();
+          if (!fallback.encodings || fallback.encodings.length === 0) fallback.encodings = [{}];
+          fallback.encodings[0].maxBitrate = maxBitrate;
+          await sender.setParameters(fallback);
+          logger.warn("RTC", `${kind} sender used bitrate-only fallback`, (primaryError as Error).message);
+        } catch (fallbackError) {
+          logger.warn("RTC", `${kind} sender bitrate could not be applied`, {
+            primary: (primaryError as Error).message,
+            fallback: (fallbackError as Error).message,
+          });
+        }
+      }
+    },
+    [applyMediaE2EEVideoCodecPreferences, cleanupCall, clientSettingsRef, setCallError],
+  );
+
+  const applyLiveCallSettings = useCallback(
+    async (prev: ClientSettings, next: ClientSettings) => {
+      clientSettingsRef.current = next;
+      const pc = pcRef.current;
+      if (!pc) return;
+      const needsRestart: string[] = [];
+      if (prev.videoCodec !== next.videoCodec) needsRestart.push("видеокодек");
+      if (prev.audioInputId !== next.audioInputId) needsRestart.push("микрофон");
+      if (prev.videoInputId !== next.videoInputId) needsRestart.push("камера");
+      if (prev.stereoAudio !== next.stereoAudio) needsRestart.push("стерео-режим");
+      if (prev.mediaE2EE !== next.mediaE2EE) needsRestart.push("дополнительное шифрование медиапотока");
+
+      for (const s of pc.getSenders()) {
+        if (!s.track) continue;
+        if (s.track.kind === "audio") {
+          await applySenderPreferences(pc, s, "audio", false);
+          try {
+            await s.track.applyConstraints({
+              echoCancellation: next.echoCancellation,
+              noiseSuppression: next.noiseSuppression,
+              autoGainControl: next.autoGainControl,
+            });
+          } catch {}
+        } else if (s.track.kind === "video") {
+          const isScr = s === screenSenderRef.current;
+          await applySenderPreferences(pc, s, "video", isScr);
+          if (isScr) {
+            try {
+              await s.track.applyConstraints(
+                buildVideoCaptureConstraints(next.screenResolution, Number(next.screenFps) || 60),
+              );
+            } catch (error) {
+              logger.debug("MEDIA", "Screen capture constraints were not fully applied", (error as Error).message);
+            }
+          } else if (s === camSenderRef.current) {
+            try {
+              await s.track.applyConstraints(
+                buildVideoCaptureConstraints(next.cameraResolution, Number(next.cameraFps) || 60),
+              );
+            } catch (error) {
+              logger.debug("MEDIA", "Camera capture constraints were not fully applied", (error as Error).message);
+            }
+          }
+        }
+      }
+      if (needsRestart.length > 0) {
+        setCallError(
+          `Настройка (${needsRestart.join(", ")}) применится после переподключения звонка или перезапуска устройства.`,
+        );
+      }
+    },
+    [applySenderPreferences, clientSettingsRef, setCallError],
+  );
+
+  const acquireLocalMedia = useCallback(
+    async (wantAudio: boolean, wantVideo: boolean): Promise<MediaStream | null> => {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setCallError("Браузер не поддерживает getUserMedia (нужен HTTPS или localhost). Режим только прослушивания.");
+        logger.warn("MEDIA", "getUserMedia unsupported in current context");
+        return null;
+      }
+      const cs = clientSettingsRef.current;
+      const audioConstraint: MediaTrackConstraints | boolean = wantAudio
+        ? {
+            ...(cs.audioInputId ? { deviceId: { ideal: cs.audioInputId } } : {}),
+            echoCancellation: cs.echoCancellation,
+            noiseSuppression: cs.noiseSuppression,
+            autoGainControl: cs.autoGainControl,
+            channelCount: cs.stereoAudio ? 2 : 1,
+            sampleRate: 48000,
+          }
+        : false;
+      const requestedFps = normalizeVideoFrameRate(Number(cs.cameraFps));
+      const isMobileMedia = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+      const makeVideoConstraint = (resolution: ClientSettings["cameraResolution"], fps: number): MediaTrackConstraints => ({
+        ...(cs.videoInputId
+          ? { deviceId: { ideal: cs.videoInputId } }
+          : isMobileMedia
+            ? { facingMode: { ideal: "user" } }
+            : {}),
+        ...buildVideoCaptureConstraints(resolution, fps),
+      });
+      const logAcquiredMedia = (
+        stream: MediaStream,
+        fallback?: { resolution: ClientSettings["cameraResolution"]; fps: number },
+      ) => {
+        const videoTrack = stream.getVideoTracks()[0];
+        const actual = videoTrack?.getSettings();
+        logger.info("MEDIA", "Local media acquired", {
+          requested: { audio: wantAudio, video: wantVideo, resolution: cs.cameraResolution, frameRate: requestedFps },
+          fallback: fallback ?? null,
+          actual: actual
+            ? {
+                width: actual.width ?? null,
+                height: actual.height ?? null,
+                frameRate: actual.frameRate ?? null,
+              }
+            : null,
+        });
+      };
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: audioConstraint,
+          video: wantVideo ? makeVideoConstraint(cs.cameraResolution, requestedFps) : false,
+        });
+        logAcquiredMedia(stream);
+        return stream;
+      } catch (primaryError) {
+        logger.warn("MEDIA", "Primary getUserMedia profile failed", (primaryError as Error).message);
+        const errorName = (primaryError as DOMException)?.name;
+        const mayRetryVideo = wantVideo && !["NotAllowedError", "SecurityError", "NotFoundError"].includes(errorName);
+        if (mayRetryVideo) {
+          const fallbackProfiles = getVideoCaptureFallbackProfiles(cs.cameraResolution, requestedFps);
+
+          for (const profile of fallbackProfiles) {
+            try {
+              const stream = await navigator.mediaDevices.getUserMedia({
+                audio: audioConstraint,
+                video: makeVideoConstraint(profile.resolution, profile.fps),
+              });
+              logger.warn("MEDIA", "Camera started with a lower fallback profile", {
+                requested: { resolution: cs.cameraResolution, frameRate: requestedFps },
+                fallback: profile,
+              });
+              logAcquiredMedia(stream, profile);
+              return stream;
+            } catch (fallbackError) {
+              logger.debug(
+                "MEDIA",
+                `Camera fallback ${profile.resolution}@${profile.fps} failed`,
+                (fallbackError as Error).message,
+              );
+            }
+          }
+        }
+
+        if (wantVideo && wantAudio) {
+          try {
+            const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: false });
+            setCallError("Камера недоступна — подключено только аудио.");
+            setCamOn(false);
+            logAcquiredMedia(audioOnly);
+            return audioOnly;
+          } catch (audioError) {
+            logger.warn("MEDIA", "Audio-only fallback failed", (audioError as Error).message);
+          }
+        }
+        setCallError("Микрофон/камера недоступны — звонок в режиме прослушивания.");
+        setMicOn(false);
+        setCamOn(false);
+        return null;
+      }
+    },
+    [clientSettingsRef, setCallError, setCamOn, setMicOn],
+  );
+
+  const pruneInactiveRemoteStreams = useCallback((pc: RTCPeerConnection) => {
+    const activeTrackIds = new Set<string>();
+    for (const tr of pc.getTransceivers()) {
+      const dir = tr.currentDirection || tr.direction;
+      if (dir !== "inactive" && dir !== "stopped" && tr.receiver.track && tr.receiver.track.readyState === "live") {
+        activeTrackIds.add(tr.receiver.track.id);
+      }
+    }
+    setRemoteStreams((prev) =>
+      prev
+        .map((s) => ({
+          id: s.id,
+          stream: new MediaStream(s.stream.getTracks().filter((t) => activeTrackIds.has(t.id))),
+        }))
+        .filter((s) => s.stream.getTracks().length > 0),
+    );
+  }, []);
+
+  const initPeerConnection = useCallback(async () => {
+    let iceServers: RTCIceServer[] = [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" },
+      { urls: "stun:stun.cloudflare.com:3478" },
+    ];
+    try {
+      const turn = (await apiFetch("/api/turn")) as { uris?: string[]; username?: string; credential?: string };
+      if (turn.uris?.length) {
+        iceServers = [
+          turn.username
+            ? { urls: turn.uris, username: turn.username, credential: turn.credential }
+            : { urls: turn.uris },
+          { urls: "stun:stun.l.google.com:19302" },
+          { urls: "stun:stun.cloudflare.com:3478" },
+        ];
+      }
+    } catch {}
+    const pc = new RTCPeerConnection({
+      iceServers,
+      bundlePolicy: "max-bundle",
+      rtcpMuxPolicy: "require",
+      iceCandidatePoolSize: 4,
+      ...(mediaE2EEForCallRef.current ? { encodedInsertableStreams: true } : {}),
+    } as RTCConfiguration);
+    setIceState(pc.iceConnectionState);
+    const scheduleIceRestart = (delayMs: number) => {
+      if (iceRestartTimerRef.current) return;
+      iceRestartTimerRef.current = setTimeout(() => {
+        iceRestartTimerRef.current = null;
+        if (
+          pcRef.current !== pc ||
+          (pc.iceConnectionState !== "disconnected" && pc.iceConnectionState !== "failed")
+        ) {
+          return;
+        }
+        void attemptIceRestart(pc, (offer) =>
+          sendEncryptedSignal({
+            kind: "call.offer",
+            sdp: offer.sdp,
+            sdpType: offer.type,
+            video: camOnRef.current || screenOnRef.current,
+          }),
+        )
+          .then((result) => {
+            if (result === "retry") scheduleIceRestart(1000);
+          })
+          .catch((error: unknown) => {
+            logger.warn(
+              "RTC",
+              "ICE restart attempt failed; retrying",
+              error instanceof Error ? error.message : String(error),
+            );
+            scheduleIceRestart(1000);
+          });
+      }, delayMs);
+    };
+    pc.oniceconnectionstatechange = () => {
+      const st = pc.iceConnectionState;
+      setIceState(st);
+      logger.debug("RTC", `ICE state changed: ${st}`);
+      if (st === "connected" || st === "completed") {
+        if (iceRestartTimerRef.current) {
+          clearTimeout(iceRestartTimerRef.current);
+          iceRestartTimerRef.current = null;
+        }
+      } else if (st === "disconnected" || st === "failed") {
+        logger.warn("RTC", `ICE ${st}, scheduling restart`);
+        scheduleIceRestart(st === "failed" ? 300 : 2500);
+      }
+    };
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate) {
+        logger.verbose("RTC", "Sending local ICE candidate", { type: ev.candidate.type, protocol: ev.candidate.protocol });
+        sendEncryptedSignal({
+          kind: "ice.candidate",
+          candidate: ev.candidate.candidate,
+          sdpMid: ev.candidate.sdpMid,
+          sdpMLineIndex: ev.candidate.sdpMLineIndex,
+        });
+      }
+    };
+    pc.ontrack = (ev) => {
+      try {
+        attachMediaE2EE(ev.receiver, "decode");
+      } catch {
+        return;
+      }
+      if (clientSettingsRef.current.experimentalStreamBoost && ev.track.kind === "video") {
+        try {
+          const rx = ev.receiver as RTCRtpReceiver & { playoutDelayHint?: number; jitterBufferTarget?: number };
+          if ("playoutDelayHint" in rx) rx.playoutDelayHint = 0;
+          if ("jitterBufferTarget" in rx) rx.jitterBufferTarget = 0;
+        } catch {}
+      }
+      const rawStream = ev.streams[0] || new MediaStream([ev.track]);
+      const syncStream = () => {
+        const liveTracks = rawStream.getTracks().filter((t) => t.readyState === "live");
+        if (liveTracks.length === 0) {
+          setRemoteStreams((prev) => prev.filter((s) => s.id !== rawStream.id));
+        } else {
+          const fresh = new MediaStream(liveTracks);
+          setRemoteStreams((prev) =>
+            prev.some((s) => s.id === rawStream.id)
+              ? prev.map((s) => (s.id === rawStream.id ? { id: rawStream.id, stream: fresh } : s))
+              : [...prev, { id: rawStream.id, stream: fresh }],
+          );
+        }
+      };
+      syncStream();
+      rawStream.onaddtrack = syncStream;
+      rawStream.onremovetrack = syncStream;
+      ev.track.onunmute = syncStream;
+      ev.track.onended = syncStream;
+    };
+    pc.ondatachannel = (ev) => {
+      if (ev.channel.label === "files") {
+        fileDcRef.current = ev.channel;
+        setupFileDataChannel(ev.channel);
+      }
+    };
+    pcRef.current = pc;
+    return pc;
+  }, [apiFetch, attachMediaE2EE, clientSettingsRef, fileDcRef, sendEncryptedSignal, setupFileDataChannel]);
+
+  const acceptCall = useCallback(
+    async (video: boolean) => {
+      const call = incomingCallRef.current;
+      if (!call || callBusyRef.current) return;
+      const incomingMediaNegotiation = negotiateMediaE2EE(
+        clientSettingsRef.current.mediaE2EE,
+        call.mediaE2EE,
+        call.mediaE2EEVersion,
+      );
+      if (!incomingMediaNegotiation.accepted) {
+        sendEncryptedSignal({ kind: "call.reject", reason: "media_e2ee_unsupported" }, call.callId, call.fromUserId);
+        setIncomingCall(null);
+        setCallStatus("idle");
+        setCallError(
+          "Собеседник запросил дополнительное E2EE v4, но этот клиент не включил или не поддерживает совместимый режим.",
+        );
+        return;
+      }
+      mediaE2EEForCallRef.current = incomingMediaNegotiation.enabled;
+      callBusyRef.current = true;
+      const gen = ++callGenRef.current;
+      setCallError(null);
+      soundManager.stopRingtone();
+      callIdRef.current = call.callId;
+      peerUserIdRef.current = call.fromUserId;
+      setIncomingCall(null);
+      setCallStatus("connected");
+      setCallConnectedAt(Date.now());
+      setMicOn(true);
+      setCamOn(video);
+
+      try {
+        const pc = await initPeerConnection();
+        if (gen !== callGenRef.current) {
+          pc.close();
+          return;
+        }
+        const stream = await acquireLocalMedia(true, video);
+        if (gen !== callGenRef.current || callIdRef.current !== call.callId) {
+          stream?.getTracks().forEach((t) => t.stop());
+          pc.close();
+          return;
+        }
+        await pc.setRemoteDescription({ type: call.sdpType, sdp: call.sdp });
+        applyE2EEPreferencesToVideoTransceivers(pc);
+        await flushPendingIce(pc, call.callId);
+
+        if (stream && stream.getTracks().length > 0) {
+          setLocalStream(stream);
+          for (const t of stream.getTracks()) {
+            const s = pc.addTrack(t, stream);
+            attachMediaE2EE(s, "encode");
+            if (t.kind === "video") camSenderRef.current = s;
+            await applySenderPreferences(pc, s, t.kind as "audio" | "video", false);
+          }
+        }
+        const answer = await pc.createAnswer();
+        if (gen !== callGenRef.current) return;
+        await pc.setLocalDescription(answer);
+        sendEncryptedSignal({ kind: "call.answer", sdp: answer.sdp, sdpType: answer.type });
+        if (clientSettingsRef.current.callSounds) {
+          soundManager.playCallConnected();
+        }
+      } catch (e) {
+        cleanupCall(true);
+        setCallError((e as Error).message || "Ошибка принятия звонка");
+      } finally {
+        callBusyRef.current = false;
+      }
+    },
+    [
+      acquireLocalMedia,
+      applyE2EEPreferencesToVideoTransceivers,
+      applySenderPreferences,
+      attachMediaE2EE,
+      cleanupCall,
+      clientSettingsRef,
+      flushPendingIce,
+      initPeerConnection,
+      sendEncryptedSignal,
+      setCallError,
+      setCamOn,
+      setMicOn,
+    ],
+  );
+
+  const rejectCall = useCallback(() => {
+    const call = incomingCallRef.current;
+    if (!call) return;
+    soundManager.stopRingtone();
+    sendEncryptedSignal({ kind: "call.reject" }, call.callId, call.fromUserId);
+    delete pendingIceRef.current[call.callId];
+    setIncomingCall(null);
+    setCallStatus("idle");
+  }, [sendEncryptedSignal]);
+
+  const startCall = useCallback(
+    async (targetUserId: string, video: boolean) => {
+      setCallError(null);
+      if (callBusyRef.current) return;
+      if (incomingCallRef.current && incomingCallRef.current.fromUserId === targetUserId) {
+        await acceptCall(video);
+        return;
+      }
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        setCallError("Нет соединения с сервером (WebSocket отключён).");
+        return;
+      }
+      if (!currentRoomKey) {
+        setCallError("Нет ключа комнаты E2EE для шифрования звонка.");
+        return;
+      }
+      callBusyRef.current = true;
+      mediaE2EEForCallRef.current = clientSettingsRef.current.mediaE2EE;
+      const gen = ++callGenRef.current;
+      const cid = safeUUID();
+      callIdRef.current = cid;
+      peerUserIdRef.current = targetUserId;
+      setCallStatus("calling");
+      setMicOn(true);
+      setCamOn(video);
+
+      try {
+        const pc = await initPeerConnection();
+        if (gen !== callGenRef.current) {
+          pc.close();
+          return;
+        }
+        const stream = await acquireLocalMedia(true, video);
+        if (gen !== callGenRef.current || callIdRef.current !== cid) {
+          stream?.getTracks().forEach((t) => t.stop());
+          pc.close();
+          return;
+        }
+        if (stream && stream.getTracks().length > 0) {
+          setLocalStream(stream);
+          for (const t of stream.getTracks()) {
+            const s = pc.addTrack(t, stream);
+            attachMediaE2EE(s, "encode");
+            if (t.kind === "video") camSenderRef.current = s;
+            await applySenderPreferences(pc, s, t.kind as "audio" | "video", false);
+          }
+        } else {
+          pc.addTransceiver("audio", { direction: "recvonly" });
+          if (video) {
+            const videoTransceiver = pc.addTransceiver("video", { direction: "recvonly" });
+            applyMediaE2EEVideoCodecPreferences(videoTransceiver);
+          }
+        }
+        if (video && stream?.getVideoTracks().length === 0 && stream?.getAudioTracks().length) {
+          const videoTransceiver = pc.addTransceiver("video", { direction: "recvonly" });
+          applyMediaE2EEVideoCodecPreferences(videoTransceiver);
+        }
+        fileDcRef.current = pc.createDataChannel("files", { ordered: true });
+        setupFileDataChannel(fileDcRef.current);
+
+        const offer = await pc.createOffer();
+        if (gen !== callGenRef.current) return;
+        await pc.setLocalDescription(offer);
+        const sent = sendEncryptedSignal({ kind: "call.offer", sdp: offer.sdp, sdpType: offer.type, video });
+        if (!sent) {
+          throw new Error("Не удалось отправить сигнал вызова");
+        }
+        if (clientSettingsRef.current.callSounds) {
+          soundManager.startOutgoingRingtone();
+        }
+      } catch (e) {
+        cleanupCall(false);
+        setCallError((e as Error).message || "Ошибка запуска звонка");
+      } finally {
+        callBusyRef.current = false;
+      }
+    },
+    [
+      acceptCall,
+      acquireLocalMedia,
+      applyMediaE2EEVideoCodecPreferences,
+      applySenderPreferences,
+      attachMediaE2EE,
+      cleanupCall,
+      clientSettingsRef,
+      currentRoomKey,
+      fileDcRef,
+      initPeerConnection,
+      sendEncryptedSignal,
+      setCallError,
+      setCamOn,
+      setMicOn,
+      setupFileDataChannel,
+      wsRef,
+    ],
+  );
+
+  const toggleMic = useCallback(() => {
+    const next = !micOn;
+    setMicOn(next);
+    localStream?.getAudioTracks().forEach((t) => (t.enabled = next));
+    if (clientSettingsRef.current.callSounds) {
+      if (next) soundManager.playMicUnmute();
+      else soundManager.playMicMute();
+    }
+    if (callStatusRef.current === "connected") {
+      sendEncryptedSignal({ kind: "media.state", mic: next });
+    }
+  }, [clientSettingsRef, localStream, micOn, sendEncryptedSignal, setMicOn]);
+
+  const saveCallDeviceSetting = useCallback(
+    (next: ClientSettings) => {
+      clientSettingsRef.current = next;
+      setClientSettings(next);
+      try {
+        localStorage.setItem("hc_client_settings", JSON.stringify(next));
+      } catch {
+        setCallError("Устройство выбрано только до закрытия страницы: не удалось сохранить настройку локально.");
+      }
+    },
+    [clientSettingsRef, setCallError, setClientSettings],
+  );
+
+  const changeCallInputDevice = useCallback(
+    async (kind: "audioinput" | "videoinput", deviceId: string) => {
+      const settingKey = kind === "audioinput" ? "audioInputId" : "videoInputId";
+      const currentSettings = clientSettingsRef.current;
+      if (currentSettings[settingKey] === deviceId) return;
+
+      if (callInputSwitchRef.current[kind]) {
+        setCallError("Подождите завершения текущего переключения устройства.");
+        return;
+      }
+
+      const pc = pcRef.current;
+      const stream = localStream;
+      const mediaKind = kind === "audioinput" ? "audio" : "video";
+      const previousTracks = (stream?.getTracks() ?? []).filter(
+        (track) => track.kind === mediaKind && track.readyState === "live",
+      );
+      const activePeerConnections = [
+        ...(pc ? [pc] : []),
+        ...Array.from(extraPeersRef.current.values(), (peer) => peer.pc),
+      ];
+      const hasActiveSender = previousTracks.some((track) =>
+        activePeerConnections.some(
+          (peer) => peer.connectionState !== "closed" && peer.getSenders().some((sender) => sender.track === track),
+        ),
+      );
+
+      if (!pc || !stream || previousTracks.length === 0 || !hasActiveSender) {
+        saveCallDeviceSetting({ ...clientSettingsRef.current, [settingKey]: deviceId });
+        return;
+      }
+
+      callInputSwitchRef.current[kind] = true;
+      let replacement: MediaStreamTrack | undefined;
+      try {
+        const captureSettings = { ...currentSettings, [settingKey]: deviceId };
+        const media =
+          kind === "audioinput"
+            ? await navigator.mediaDevices.getUserMedia({
+                audio: {
+                  ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+                  echoCancellation: captureSettings.echoCancellation,
+                  noiseSuppression: captureSettings.noiseSuppression,
+                  autoGainControl: captureSettings.autoGainControl,
+                  channelCount: captureSettings.stereoAudio ? 2 : 1,
+                  sampleRate: 48000,
+                },
+                video: false,
+              })
+            : await navigator.mediaDevices.getUserMedia({
+                audio: false,
+                video: {
+                  ...(deviceId
+                    ? { deviceId: { exact: deviceId } }
+                    : /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+                      ? { facingMode: { ideal: "user" } }
+                      : {}),
+                  ...buildVideoCaptureConstraints(captureSettings.cameraResolution, Number(captureSettings.cameraFps)),
+                },
+              });
+        replacement = media.getTracks()[0];
+        if (!replacement || replacement.kind !== mediaKind) {
+          throw new Error("Устройство не предоставило медиапоток нужного типа.");
+        }
+
+        const referenceTrack =
+          kind === "audioinput"
+            ? pc.getSenders().find((sender) => sender.track?.kind === "audio" && previousTracks.includes(sender.track))
+                ?.track ?? previousTracks[0]
+            : camSenderRef.current?.track && previousTracks.includes(camSenderRef.current.track)
+              ? camSenderRef.current.track
+              : previousTracks[0];
+        replacement.enabled = kind === "audioinput" ? micOnRef.current : camOnRef.current;
+        if (kind === "videoinput" && "contentHint" in referenceTrack && "contentHint" in replacement) {
+          (replacement as MediaStreamTrack & { contentHint: string }).contentHint = (
+            referenceTrack as MediaStreamTrack & { contentHint: string }
+          ).contentHint;
+        }
+
+        const stillActiveTracks = previousTracks.filter(
+          (track) => track.readyState === "live" && stream.getTracks().includes(track),
+        );
+        if (pcRef.current !== pc || stillActiveTracks.length === 0) {
+          replacement.stop();
+          return;
+        }
+
+        const currentPeerConnections = [pc, ...Array.from(extraPeersRef.current.values(), (peer) => peer.pc)];
+        let replacedSenders = await replaceMediaTrackAcrossPeerConnections(
+          currentPeerConnections,
+          stillActiveTracks,
+          replacement,
+        );
+        if (pcRef.current !== pc) {
+          replacement.stop();
+          return;
+        }
+
+        const latestPeerConnections = [pc, ...Array.from(extraPeersRef.current.values(), (peer) => peer.pc)];
+        const tracksStillSent = stillActiveTracks.filter((track) =>
+          latestPeerConnections.some(
+            (peer) => peer.connectionState !== "closed" && peer.getSenders().some((sender) => sender.track === track),
+          ),
+        );
+        if (tracksStillSent.length > 0) {
+          replacedSenders += await replaceMediaTrackAcrossPeerConnections(
+            latestPeerConnections,
+            tracksStillSent,
+            replacement,
+          );
+        }
+        if (pcRef.current !== pc) {
+          replacement.stop();
+          return;
+        }
+
+        const unresolvedTracks = stillActiveTracks.filter((track) =>
+          latestPeerConnections.some(
+            (peer) => peer.connectionState !== "closed" && peer.getSenders().some((sender) => sender.track === track),
+          ),
+        );
+        if (unresolvedTracks.length > 0) {
+          throw new MediaTrackReplacementError(
+            new Error("A mesh peer retained the previous media track during device switching."),
+            [],
+          );
+        }
+        if (replacedSenders === 0) {
+          replacement.stop();
+          return;
+        }
+
+        replacement.enabled = kind === "audioinput" ? micOnRef.current : camOnRef.current;
+
+        for (const previousTrack of stillActiveTracks) {
+          if (stream.getTracks().includes(previousTrack)) stream.removeTrack(previousTrack);
+          previousTrack.stop();
+        }
+        stream.addTrack(replacement);
+        setLocalStream(new MediaStream(stream.getTracks()));
+        saveCallDeviceSetting({ ...clientSettingsRef.current, [settingKey]: deviceId });
+      } catch (error) {
+        if (error instanceof MediaTrackReplacementError && replacement) {
+          logger.warn("MEDIA", "Call input switch only partially rolled back; ending call", {
+            kind,
+            rollbackErrors: error.rollbackErrors.length,
+          });
+          cleanupCall(true);
+          replacement.stop();
+          setCallError(
+            "Не удалось безопасно переключить устройство для всех участников. Звонок завершён; переподключитесь и повторите попытку.",
+          );
+          return;
+        }
+
+        replacement?.stop();
+        const deviceName = kind === "audioinput" ? "микрофон" : "камеру";
+        logger.warn(
+          "MEDIA",
+          `Could not switch call ${deviceName}`,
+          error instanceof Error ? error.message : String(error),
+        );
+        setCallError(
+          `Не удалось переключить ${deviceName}; текущий медиапоток оставлен без изменений. Проверьте разрешение браузера и доступность устройства.`,
+        );
+      } finally {
+        callInputSwitchRef.current[kind] = false;
+      }
+    },
+    [cleanupCall, clientSettingsRef, localStream, saveCallDeviceSetting, setCallError],
+  );
+
+  const toggleCam = useCallback(async () => {
+    if (callInputSwitchRef.current.videoinput) {
+      setCallError("Подождите завершения текущего переключения камеры.");
+      return;
+    }
+    const next = !camOn;
+    setCamOn(next);
+    if (!localStream || !pcRef.current) return;
+    if (!next) {
+      for (const t of localStream.getVideoTracks()) {
+        t.stop();
+        localStream.removeTrack(t);
+      }
+      if (camSenderRef.current) {
+        try {
+          pcRef.current.removeTrack(camSenderRef.current);
+        } catch {}
+        camSenderRef.current = null;
+      }
+      setLocalStream(new MediaStream(localStream.getTracks()));
+      sendEncryptedSignal({ kind: "media.state", cam: false });
+      const offer = await pcRef.current.createOffer();
+      await pcRef.current.setLocalDescription(offer);
+      sendEncryptedSignal({ kind: "call.offer", sdp: offer.sdp, sdpType: offer.type, video: screenOn });
+    } else {
+      try {
+        const vidId = clientSettingsRef.current.videoInputId;
+        const isMobileMedia =
+          typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+        const cam = await navigator.mediaDevices.getUserMedia({
+          video: isMobileMedia
+            ? { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24, max: 30 } }
+            : vidId
+              ? { deviceId: { ideal: vidId } }
+              : true,
+          audio: false,
+        });
+        const vt = cam.getVideoTracks()[0];
+        localStream.addTrack(vt);
+        camSenderRef.current = pcRef.current.addTrack(vt, localStream);
+        attachMediaE2EE(camSenderRef.current, "encode");
+        await applySenderPreferences(pcRef.current, camSenderRef.current, "video", false);
+        setLocalStream(new MediaStream(localStream.getTracks()));
+        sendEncryptedSignal({ kind: "media.state", cam: true });
+        const offer = await pcRef.current.createOffer();
+        await pcRef.current.setLocalDescription(offer);
+        sendEncryptedSignal({ kind: "call.offer", sdp: offer.sdp, sdpType: offer.type, video: true });
+      } catch {
+        setCamOn(false);
+        setCallError("Не удалось включить камеру.");
+      }
+    }
+  }, [
+    applySenderPreferences,
+    attachMediaE2EE,
+    camOn,
+    clientSettingsRef,
+    localStream,
+    screenOn,
+    sendEncryptedSignal,
+    setCallError,
+    setCamOn,
+  ]);
+
+  const stopScreenShare = useCallback(async () => {
+    const pc = pcRef.current;
+    const oldStream = screenStreamRef.current;
+    const oldId = oldStream?.id;
+    if (screenSenderRef.current && pc) {
+      try {
+        pc.removeTrack(screenSenderRef.current);
+      } catch {}
+      screenSenderRef.current = null;
+    }
+    if (screenAudioSenderRef.current && pc) {
+      try {
+        pc.removeTrack(screenAudioSenderRef.current);
+      } catch {}
+      screenAudioSenderRef.current = null;
+    }
+    oldStream?.getTracks().forEach((t) => {
+      t.onended = null;
+      t.stop();
+    });
+    screenStreamRef.current = null;
+    screenAudioSenderRef.current = null;
+    screenOnRef.current = false;
+    setScreenStream(null);
+    setScreenOn(false);
+    if (!sendEncryptedSignal({ kind: "media.state", screen: false, stream_id: oldId })) {
+      setCallError("Состояние трансляции не удалось синхронизировать: сигнализация временно недоступна.");
+    }
+    if (pc && pc.signalingState === "stable") {
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        if (!sendEncryptedSignal({ kind: "call.offer", sdp: offer.sdp, sdpType: offer.type, video: camOn })) {
+          try {
+            await pc.setLocalDescription({ type: "rollback" });
+          } catch {}
+          setCallError("Не удалось согласовать остановку трансляции: сигнализация временно недоступна.");
+        }
+      } catch (error) {
+        logger.warn("RTC", "Screen-share stop renegotiation failed", (error as Error).message);
+      }
+    }
+  }, [camOn, sendEncryptedSignal, setCallError]);
+
+  const toggleScreenShare = useCallback(async () => {
+    const pc = pcRef.current;
+    if (!pc) return;
+    if (screenOnRef.current || screenStreamRef.current) {
+      await stopScreenShare();
+      return;
+    }
+    try {
+      const cs = clientSettingsRef.current;
+      const fps = Number(cs.screenFps) || 60;
+      const videoConstraints = buildVideoCaptureConstraints(cs.screenResolution, fps);
+      const scr = await navigator.mediaDevices.getDisplayMedia({
+        video: videoConstraints,
+        audio: cs.screenAudio,
+      });
+      screenStreamRef.current = scr;
+      screenOnRef.current = true;
+      setScreenStream(scr);
+      setScreenOn(true);
+      const track = scr.getVideoTracks()[0];
+      if (!track) throw new Error("Браузер не вернул видеодорожку захвата экрана.");
+      if ("contentHint" in track) {
+        track.contentHint = cs.degradationPreference === "maintain-resolution" ? "detail" : "motion";
+      }
+      const sender = pc.addTrack(track, scr);
+      attachMediaE2EE(sender, "encode");
+      screenSenderRef.current = sender;
+      await applySenderPreferences(pc, sender, "video", true);
+      const scrAudio = scr.getAudioTracks()[0];
+      if (scrAudio) {
+        try {
+          await scrAudio.applyConstraints({
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            channelCount: 2,
+          });
+        } catch {}
+        screenAudioSenderRef.current = pc.addTrack(scrAudio, scr);
+        attachMediaE2EE(screenAudioSenderRef.current, "encode");
+        await applySenderPreferences(pc, screenAudioSenderRef.current, "audio", true);
+      }
+      track.onended = () => {
+        stopScreenShare().catch(() => {});
+      };
+      const offer = await pc.createOffer();
+      const maxBitrateKbps = Number(cs.screenBitrateKbps) || 15000;
+      const cappedSdp = setSdpMaxBitrate(offer.sdp || "", MAX_SCREEN_BITRATE_KBPS);
+      await pc.setLocalDescription({ type: offer.type, sdp: cappedSdp });
+      if (!sendEncryptedSignal({ kind: "call.offer", sdp: cappedSdp, sdpType: offer.type, video: true })) {
+        throw new Error("Не удалось отправить обновлённое SDP для трансляции экрана.");
+      }
+      const actual = track.getSettings();
+      logger.info("MEDIA", "Screen share started", {
+        requested: { resolution: cs.screenResolution, frameRate: fps, maxBitrateKbps },
+        actual: { width: actual.width ?? null, height: actual.height ?? null, frameRate: actual.frameRate ?? null },
+        codecPreference: cs.videoCodec,
+        degradationPreference: cs.degradationPreference,
+      });
+    } catch (error) {
+      const currentPc = pcRef.current;
+      if (currentPc?.signalingState === "have-local-offer") {
+        try {
+          await currentPc.setLocalDescription({ type: "rollback" });
+        } catch {}
+      }
+      try {
+        if (screenStreamRef.current) await stopScreenShare();
+      } catch {}
+      const errorName = (error as DOMException)?.name;
+      if (errorName !== "NotAllowedError" && errorName !== "AbortError") {
+        setCallError(`Не удалось запустить трансляцию экрана: ${(error as Error).message || "неизвестная ошибка"}`);
+      }
+    }
+  }, [applySenderPreferences, attachMediaE2EE, clientSettingsRef, sendEncryptedSignal, setCallError, stopScreenShare]);
+
+  const restartIce = useCallback(async () => {
+    const pc = pcRef.current;
+    if (!pc) return;
+    try {
+      pc.restartIce();
+      const offer = await pc.createOffer({ iceRestart: true });
+      await pc.setLocalDescription(offer);
+      sendEncryptedSignal({ kind: "call.offer", sdp: offer.sdp, sdpType: offer.type, video: camOn || screenOnRef.current });
+    } catch {}
+  }, [camOn, sendEncryptedSignal]);
+
+  const handleIncomingCallSignal = useCallback(
+    (p: Record<string, unknown>, sess: SessionData) => {
+      const epochs = Object.keys(sess.bundle.room_keys).map(Number).sort((a, b) => b - a);
+      if (epochs.length === 0) return;
+      const callId = String(p.call_id || "");
+      const fromDev = String(p.from_device_id || "");
+      const fromUser = String(p.from_user_id || "");
+      const seq = Number(p.seq || 0);
+      if (fromDev === sess.deviceId) return;
+      const key = `${callId}:${fromDev}`;
+      if (seq <= (lastRemoteSeqRef.current[key] || 0)) return;
+      lastRemoteSeqRef.current[key] = seq;
+
+      let msg: Record<string, unknown> | null = null;
+      for (const ep of epochs) {
+        try {
+          const rk = b64uDecode(sess.bundle.room_keys[String(ep)]);
+          msg = decryptSignal(rk, callId, fromDev, seq, String(p.blob), String(p.nonce));
+          break;
+        } catch {}
+      }
+      if (!msg) return;
+      const decMsg = msg;
+
+      signalQueueRef.current = signalQueueRef.current.then(async () => {
+        try {
+          if (decMsg.kind === "call.offer") {
+            const offeredMediaE2EE = decMsg.mediaE2EE === true;
+            const offeredMediaE2EEVersion = Number(decMsg.mediaE2EEVersion ?? 0);
+            const mediaNegotiation = negotiateMediaE2EE(
+              clientSettingsRef.current.mediaE2EE,
+              offeredMediaE2EE,
+              offeredMediaE2EEVersion,
+            );
+            if (!mediaNegotiation.accepted) {
+              sendEncryptedSignal({ kind: "call.reject", reason: "media_e2ee_unsupported" }, callId, fromUser);
+              if (!pcRef.current) {
+                setCallError(
+                  "Входящий звонок требует дополнительное E2EE v4, которое этот клиент не включил или не поддерживает.",
+                );
+              }
+              return;
+            }
+            const isExistingCall =
+              callId === callIdRef.current || extraPeersRef.current.has(callId) || callStatusRef.current === "connected";
+            if (isExistingCall && mediaNegotiation.enabled !== mediaE2EEForCallRef.current) {
+              sendEncryptedSignal({ kind: "call.reject", reason: "media_e2ee_mismatch" }, callId, fromUser);
+              const extraPeer = extraPeersRef.current.get(callId);
+              if (extraPeer) {
+                try {
+                  extraPeer.pc.close();
+                } catch {}
+                extraPeersRef.current.delete(callId);
+              } else {
+                setCallError("Дополнительное E2EE собеседника не совпадает с режимом текущего звонка.");
+                cleanupCall(true);
+              }
+              return;
+            }
+            if (clientSettingsRef.current.callNotifyMode === "never" && !pcRef.current) {
+              sendEncryptedSignal({ kind: "call.reject" }, callId, fromUser);
+              return;
+            }
+            if (!pcRef.current) {
+              setCallStatus("ringing");
+              setIncomingCall({
+                callId,
+                fromUserId: fromUser,
+                fromDeviceId: fromDev,
+                sdp: String(decMsg.sdp),
+                sdpType: (decMsg.sdpType as RTCSdpType) || "offer",
+                video: Boolean(decMsg.video),
+                mediaE2EE: mediaNegotiation.enabled,
+                mediaE2EEVersion: mediaNegotiation.enabled ? MEDIA_E2EE_PROTOCOL_VERSION : 0,
+              });
+              if (clientSettingsRef.current.callSounds) soundManager.startRingtone();
+              if (document.hidden || !document.hasFocus()) {
+                showBrowserNotification("Входящий звонок HyperCord", "Ответьте во вкладке HyperCord", "call");
+              }
+            } else if (
+              callStatusRef.current === "calling" &&
+              peerUserIdRef.current === fromUser &&
+              callId !== callIdRef.current
+            ) {
+              if (sess.userId > fromUser) {
+                logger.info("RTC", "Glare detected: yielding to incoming offer and auto-connecting", { callId });
+                soundManager.stopRingtone();
+                callIdRef.current = callId;
+                mediaE2EEForCallRef.current = mediaNegotiation.enabled;
+                setIncomingCall(null);
+                setCallStatus("connected");
+                setCallConnectedAt(Date.now());
+                await pcRef.current.setRemoteDescription({ type: decMsg.sdpType as RTCSdpType, sdp: String(decMsg.sdp) });
+                applyE2EEPreferencesToVideoTransceivers(pcRef.current);
+                await flushPendingIce(pcRef.current, callId);
+                const ans = await pcRef.current.createAnswer();
+                await pcRef.current.setLocalDescription(ans);
+                sendEncryptedSignal({ kind: "call.answer", sdp: ans.sdp, sdpType: ans.type });
+                if (clientSettingsRef.current.callSounds) soundManager.playCallConnected();
+              }
+            } else if (callId !== callIdRef.current && callStatusRef.current === "connected") {
+              logger.info("RTC", "Already in call — adding incoming caller to active call", { fromUser, callId });
+              const epc = await initPeerConnection();
+              extraPeersRef.current.set(callId, { pc: epc, callId, userId: fromUser });
+              epc.onicecandidate = (ev) => {
+                if (ev.candidate) {
+                  sendEncryptedSignal(
+                    {
+                      kind: "ice.candidate",
+                      candidate: ev.candidate.candidate,
+                      sdpMid: ev.candidate.sdpMid,
+                      sdpMLineIndex: ev.candidate.sdpMLineIndex,
+                    },
+                    callId,
+                    fromUser,
+                  );
+                }
+              };
+              const curLocal = localStreamRef.current;
+              if (curLocal) {
+                for (const t of curLocal.getTracks()) {
+                  const s = epc.addTrack(t, curLocal);
+                  attachMediaE2EE(s, "encode");
+                }
+              }
+              if (screenStreamRef.current) {
+                for (const t of screenStreamRef.current.getTracks()) {
+                  const s = epc.addTrack(t, screenStreamRef.current);
+                  attachMediaE2EE(s, "encode");
+                }
+              }
+              await epc.setRemoteDescription({ type: decMsg.sdpType as RTCSdpType, sdp: String(decMsg.sdp) });
+              applyE2EEPreferencesToVideoTransceivers(epc);
+              await flushPendingIce(epc, callId);
+              const ans = await epc.createAnswer();
+              await epc.setLocalDescription(ans);
+              sendEncryptedSignal({ kind: "call.answer", sdp: ans.sdp, sdpType: ans.type }, callId, fromUser);
+            } else if (callId === callIdRef.current) {
+              if (pcRef.current.signalingState !== "stable") {
+                await pcRef.current.setLocalDescription({ type: "rollback" });
+              }
+              await pcRef.current.setRemoteDescription({ type: decMsg.sdpType as RTCSdpType, sdp: String(decMsg.sdp) });
+              applyE2EEPreferencesToVideoTransceivers(pcRef.current);
+              await flushPendingIce(pcRef.current, callId);
+              const ans = await pcRef.current.createAnswer();
+              await pcRef.current.setLocalDescription(ans);
+              sendEncryptedSignal({ kind: "call.answer", sdp: ans.sdp, sdpType: ans.type });
+              pruneInactiveRemoteStreams(pcRef.current);
+            }
+          } else if (decMsg.kind === "call.answer" && callId === callIdRef.current && pcRef.current) {
+            const answerMediaE2EE = mediaE2EEAgreementMatches(
+              mediaE2EEForCallRef.current,
+              decMsg.mediaE2EE === true,
+              Number(decMsg.mediaE2EEVersion ?? 0),
+            );
+            if (!answerMediaE2EE) {
+              setCallError("Собеседник подтвердил несовместимый режим дополнительного шифрования медиапотока.");
+              cleanupCall(true);
+              return;
+            }
+            soundManager.stopRingtone();
+            await pcRef.current.setRemoteDescription({ type: decMsg.sdpType as RTCSdpType, sdp: String(decMsg.sdp) });
+            await flushPendingIce(pcRef.current, callId);
+            if (clientSettingsRef.current.callSounds) soundManager.playCallConnected();
+            setCallStatus("connected");
+            setCallConnectedAt((prev) => prev || Date.now());
+          } else if (decMsg.kind === "ice.candidate") {
+            const cand: RTCIceCandidateInit = {
+              candidate: String(decMsg.candidate),
+              sdpMid: decMsg.sdpMid as string | null,
+              sdpMLineIndex: decMsg.sdpMLineIndex as number | null,
+            };
+            const extra = extraPeersRef.current.get(callId);
+            if (extra && extra.pc.remoteDescription) {
+              await extra.pc.addIceCandidate(cand);
+            } else if (callId === callIdRef.current && pcRef.current && pcRef.current.remoteDescription) {
+              await pcRef.current.addIceCandidate(cand);
+            } else {
+              if (!pendingIceRef.current[callId]) pendingIceRef.current[callId] = [];
+              pendingIceRef.current[callId].push(cand);
+            }
+          } else if (decMsg.kind === "media.state" && typeof decMsg.mic === "boolean") {
+            if (clientSettingsRef.current.callSounds) {
+              if (decMsg.mic) soundManager.playMicUnmute();
+              else soundManager.playMicMute();
+            }
+          } else if (decMsg.kind === "media.state" && decMsg.screen === false) {
+            if (decMsg.stream_id) {
+              setRemoteStreams((prev) => prev.filter((s) => s.id !== decMsg.stream_id));
+            }
+            if (pcRef.current) {
+              pruneInactiveRemoteStreams(pcRef.current);
+            }
+          } else if (decMsg.kind === "media.state" && decMsg.cam === false) {
+            setRemoteStreams((prev) =>
+              prev.map((s) => ({
+                id: s.id,
+                stream: new MediaStream(s.stream.getAudioTracks()),
+              })),
+            );
+          } else if (
+            (decMsg.kind === "call.hangup" || decMsg.kind === "call.reject") &&
+            (callId === callIdRef.current ||
+              callId === incomingCallRef.current?.callId ||
+              extraPeersRef.current.has(callId))
+          ) {
+            if (decMsg.kind === "call.reject" && decMsg.reason === "media_e2ee_unsupported") {
+              setCallError(
+                "Собеседник не поддерживает дополнительное E2EE v4. Обычный звонок остаётся защищён DTLS-SRTP; отключите дополнительное E2EE, чтобы позвонить.",
+              );
+            }
+            const extra = extraPeersRef.current.get(callId);
+            if (extra) {
+              try {
+                extra.pc.close();
+              } catch {}
+              extraPeersRef.current.delete(callId);
+            } else {
+              cleanupCall(false);
+            }
+          }
+        } catch {}
+      });
+    },
+    [
+      applyE2EEPreferencesToVideoTransceivers,
+      attachMediaE2EE,
+      cleanupCall,
+      clientSettingsRef,
+      flushPendingIce,
+      initPeerConnection,
+      pruneInactiveRemoteStreams,
+      sendEncryptedSignal,
+      setCallError,
+    ],
+  );
+
+  return {
+    callStatus,
+    callConnectedAt,
+    iceState,
+    callConnectionInfo: getCallConnectionInfo(iceState),
+    showStreamSettings,
+    setShowStreamSettings,
+    callInputDevices,
+    callDeviceError,
+    streamAudioPrefs,
+    setStreamAudioPrefs,
+    streamStats,
+    packetLossPct,
+    floatingCall,
+    setFloatingCall,
+    floatingPos,
+    setFloatingPos,
+    mediaE2eeActive,
+    mediaE2EEForCallRef,
+    incomingCall,
+    micOn,
+    camOn,
+    screenOn,
+    localStream,
+    screenStream,
+    remoteStreams,
+    fullscreenStream,
+    setFullscreenStream,
+    peerUserIdRef,
+    cleanupCall,
+    startCall,
+    acceptCall,
+    rejectCall,
+    toggleMic,
+    changeCallInputDevice,
+    toggleCam,
+    toggleScreenShare,
+    applyLiveCallSettings,
+    restartIce,
+    handleIncomingCallSignal,
+  };
+}
