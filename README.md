@@ -1,6 +1,6 @@
 ![HyperCord](hypercord_banner.png)
 
-HyperCord is a private, self-hosted, invite-only **end-to-end encrypted (E2EE)** messenger for a trusted crew of 2–10+. Text, polls, threads, voice & video calls (P2P Mesh + embedded Go-SFU), screen sharing, resumable encrypted file transfers, Kanban v2, shared whiteboard, shared media player, and Zero-Knowledge MCP AI/bot integrations — all in one self-hosted stack.
+HyperCord is a private, self-hosted, invite-only **end-to-end encrypted (E2EE)** messenger for a trusted crew of 2–10+. Built on a **v2.0 modular Core + Modules architecture**, it combines text channels & private 2-party DMs, Discord-style multi-user Go-SFU voice channels alongside direct 1-on-1 P2P calls, screen sharing, resumable encrypted file transfers, and toggleable built-in/third-party modules (Kanban v2, Whiteboard, Zero-Knowledge MCP, Tamagotchi) in one self-hosted stack.
 
 ## Table of Contents
 
@@ -77,8 +77,14 @@ irm https://raw.githubusercontent.com/nexxrt/safkjkgfasgfkdjalkaffa/main/scripts
 - **Kanban v2:** Comments, subtask checklists, due dates & overdue badges, tags + filters, E2EE file attachments, create-task-from-message action, and clickable `#kanban:<task_id>` deep links.
 - **Tamagotchi Server Monitor:** Live Ping RTT, Availability %, and Packet Loss % sparklines; version hard-hat update notifier (yellow → white after update); read-only SSH failed-attempt counter (since boot / total); admin Prometheus `/api/admin/metrics/prometheus`.
 
-### Calls & Embedded Go-SFU
-- **WebRTC Calls:** Automatic P2P Mesh (2–4 participants) and embedded Go-SFU (`pion/webrtc/v4`, 5–10 participants forwarding opaque E2EE RTP frames).
+### Modular Architecture v2.0 (Core + Built-in & Installable Modules)
+- **Core:** Text channels, strict 2-party private DMs (`POST /api/channels/dm`), direct 1-on-1 P2P calls, multi-user Go-SFU voice channels, and E2EE file exchange (Server v2/v3 + P2P DataChannel v2).
+- **Built-in Modules (toggleable, protected from deletion):** `builtin.whiteboard`, `builtin.kanban`, `builtin.mcp`, and `builtin.tamagotchi`. Disabling a built-in module fail-closes its backend endpoints (`503`) and hides its client surface cleanly.
+- **Installable Third-Party Modules (`client` / `server` / `hybrid`):** Versioned manifests (`api_version: "2.0"`), SemVer dependency validation, explicit permission allowlists, isolated server KV (`module_kv`) & client storage, centralized EventBus, and synchronized lifecycle via `/api/modules*` and the in-app **Модули и плагины** dialog.
+
+### Calls, Multi-User Voice Channels & Embedded Go-SFU
+- **Discord-Style Voice Channels:** One-click join/switch/leave voice rooms directly under text channels (`Гостиная` seeded by default, 2–10 participants) powered by the embedded Pion Go-SFU (`pion/webrtc/v4`) from participant #1, with live WS presence, speaking indicators, server ACL eviction, client→server `sfu.offer` renegotiation (mid-call cam/screen share), RTCP PLI forwarding, opaque RTP forwarding preserving Media E2EE v4, and dynamic E2EE media key rotation on membership change.
+- **Direct 1-on-1 P2P Calls + Single Active Voice Session Rule:** Direct P2P calls (`RTCPeerConnection` + coturn fallback + `RTCDataChannel("files")`) are preserved intact. An incoming P2P call rings without leaving your voice room; accepting it (or placing an outgoing P2P call) cleanly disconnects from the voice room and connects P2P without auto-rejoining on hangup.
 - **Audio & Controls:** AudioWorklet spectral/RNNoise noise suppression (`/rnnoise-worklet.js`), configurable Push-to-Talk (PTT) with native desktop global hotkeys, and WebRTC Encoded Transform Media E2EE v4 with live room-key re-keying.
 
 ### Zero-Knowledge MCP UX v2 & Event-Driven Bots
