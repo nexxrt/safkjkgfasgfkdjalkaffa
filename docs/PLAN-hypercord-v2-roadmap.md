@@ -73,4 +73,4 @@
 - [x] Phase 3: Chat features, viewport read receipts, file progress, E2EE search, Kanban extensions, File v3
 - [x] Phase 4: Next-gen calls (RNNoise, PTT, Media E2EE) & embedded Go-SFU
 - [x] Phase 5: Windows, Android, Rust Linux Desktop (Tauri v2), and PWA
-- [ ] Phase 6: CI/CD cleanup, Linux & MCP releases, one-line installers, and docs sync
+- [x] Phase 6: CI/CD cleanup, Linux & MCP releases, one-line installers, and docs sync

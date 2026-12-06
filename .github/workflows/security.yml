@@ -229,7 +229,7 @@ jobs:
       - name: Build Android source for CodeQL
         if: matrix.language == 'java-kotlin'
         working-directory: android
-        run: ./gradlew --dependency-verification=strict :app:lintDebug :app:testDebugUnitTest :app:assembleDebug --no-daemon
+        run: ./gradlew --dependency-verification=strict :app:assembleDebug --no-daemon
 
       - name: Analyze and save SARIF without requiring GitHub Advanced Security
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
@@ -313,7 +313,7 @@ jobs:
           path: sarif-results
 
       - name: Test SARIF severity gate
-        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
+        run: python3 -m unittest discover -s scripts/tests -p 'test_check_sarif_security.py' -v
 
       - name: Fail on CodeQL High/Critical security findings
         run: python3 scripts/check_sarif_security.py sarif-results

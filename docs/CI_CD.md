@@ -4,11 +4,11 @@
 
 | Workflow | Trigger | Purpose |
 |---|---|---|
-| `ci.yml` | Pull request, pushes to `main`, merge queue, manual, reusable call | Canonical version consistency, Go, Web, Android, .NET Windows, server/Web E2E, Docker build/healthcheck/scan, QEMU multi-platform OCI build and aggregate quality gate |
-| `security.yml` | Pull request, pushes to `main`, merge queue, weekly schedule, manual, reusable call | Gitleaks, govulncheck, npm audit, Trivy, CodeQL, zizmor and actionlint |
-| `nightly.yml` | Daily schedule or manual | Five-minute TOTP fuzz run; Go, Web unit/type checks and Firefox E2E (P2P, media, server file transfer, chat virtualization), Android, and Windows regression |
-| `release-management.yml` | Push to `main` or manual dispatch from `main` | Release Please Conventional Commit analysis, Release PR/version/CHANGELOG updates, exact-head CI/Security dispatch, immutable tag creation and release-workflow dispatch |
-| `release.yml` | `v*` tag or explicit `workflow_dispatch` from Release management | Signed Android APK, WebView2 Windows executable, checksums, SBOM, attestations, scanned GHCR image and optional production rollout; repeats the SSH smoke gate when auto-deploy is enabled |
+| `ci.yml` | Pull request, pushes to `main`, merge queue, manual, reusable call | Canonical version consistency, Go (+ `cmd/mcp`/`cmd/kanban-bot` build), Web, Android, .NET Windows, **Rust Linux Desktop**, server/Web E2E, unified multi-arch OCI container build/smoke/Trivy scan/ShellCheck (including one-line installers) and `CI / quality-gate` |
+| `security.yml` | Pull request, pushes to `main`, merge queue, weekly schedule, manual, reusable call | Gitleaks, `govulncheck`, `npm audit --audit-level=high` (single canonical location), Trivy source+Cargo/npm/Go SBOM, CodeQL (Go, JS/TS, Kotlin compile-only, C#), targeted SARIF security gate, zizmor and actionlint |
+| `nightly.yml` | Daily schedule or manual | Extended 5-minute fuzzing (`internal/totp` + `internal/mcp` `FuzzParseRPCRequest`), Firefox browser E2E scenarios (`p2p`, `media`, `file`, `chat-virtualization`, `client-flows`), and Rust Linux `cargo clippy --all-targets --locked -- -D warnings` |
+| `release-management.yml` | Push to `main` or manual dispatch from `main` | Release Please Conventional Commit analysis, Release PR/version/CHANGELOG updates (including `linux/Cargo.toml` and `linux/tauri.conf.json`), exact-head CI/Security dispatch, immutable tag creation and release-workflow dispatch |
+| `release.yml` | `v*` tag or explicit `workflow_dispatch` from Release management | Signed Android APK, Windows x64 executable (with optional Authenticode signing via `WINDOWS_CERT_PFX_BASE64` / `WINDOWS_CERT_PASSWORD`), **Linux Rust/Tauri x86_64 archive (`linux-latest`)**, **cross-platform `hypercord-mcp` CLI binaries**, `SHA256SUMS`, SBOM, attestations, scanned GHCR image and optional production rollout |
 | `production-smoke.yml` | Manual `workflow_dispatch` against an existing `v*` tag | Validate the immutable release ref and test the restricted production SSH path without deploying or publishing artifacts |
 
 The two required merge checks are:
@@ -64,9 +64,11 @@ The prepared `1.1.0` remains a baseline, not an automatic initial release. The f
 
 A release tag must be exactly `v$(cat VERSION)`. The release validator rejects mismatched tags, tags not on `main`, and tags without the expected Release Please draft. A successful versioned release publishes:
 
-- `HyperCord-android.apk` — signed Android WebView + Push application.
-- `HyperCord-win-x64.exe` — existing .NET/WebView2 desktop wrapper (kept under the existing `windows-latest` alias for compatibility; currently unsigned).
-- SHA-256 checksums, CycloneDX SBOM and provenance attestations where GitHub supports them.
+- `HyperCord-android.apk` — signed Android WebView + Push application (`android-latest`).
+- `HyperCord-win-x64.exe` — .NET 10 / WebView2 desktop wrapper (`windows-latest`; automatically Authenticode-signed when `WINDOWS_CERT_PFX_BASE64` and `WINDOWS_CERT_PASSWORD` secrets are configured).
+- `HyperCord-linux-x86_64.tar.gz` — Rust / Tauri v2 / WebKitGTK Linux desktop client (`linux-latest`).
+- `hypercord-mcp-{linux-amd64,linux-arm64,windows-amd64.exe,darwin-arm64}` — cross-platform Zero-Knowledge E2EE MCP CLI binaries.
+- SHA-256 checksums (`SHA256SUMS` + per-client `.sha256`), CycloneDX SBOM and provenance attestations where GitHub supports them.
 - A multi-platform GHCR image tagged by release and commit, with its immutable digest scanned for both `linux/amd64` and `linux/arm64`.
 
 
@@ -133,6 +135,16 @@ dotnet publish windows/HyperCord.csproj --configuration Release --runtime win-x6
 ```
 
 The desktop wrapper targets .NET 10 LTS. The test project compiles the same URL policy source as the application and can run cross-platform. Both Windows and Android WebView wrappers use exact-origin HTTPS allowlists; unsafe schemes and userinfo are rejected.
+
+### Linux desktop client (Rust / Tauri v2)
+
+```bash
+cd linux
+cargo test --locked
+cargo build --release --features tauri-gui --locked
+```
+
+On Ubuntu/Debian hosts, install `libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf` before compiling `--features tauri-gui`. `linux/src/url_policy.rs` enforces the same structural HTTPS origin, `about:blank`/`blob:` navigation, external URL, and `SHA256SUMS` checks as Windows and Android.
 
 ### Containers
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-06 — HyperCord v2 Roadmap (PQC/CNSA, MCP UX v2, Go-SFU, Rust Linux Client, Kanban & Chat v2)
+
+- **MCP UX v2 & Event-Driven Bots:** 1-token Zero-Knowledge composite keys (`hcmcp2_...`), multi-epoch `room_keys_list` cache in `cmd/mcp`, Streamable HTTP `2025-03-26`, `mcp_whoami`, `#channel`/`@username` resolution, 1-click auto-E2EE wizard in Web Settings, WebSocket-first `kanban-bot` with slash commands (`/task`, `/kanban`, `/remind`, `/help`), and modular decomposition of `server/internal/api/handlers.go`.
+- **Security, Post-Quantum & Compliance:** Hybrid `X25519 + ML-KEM-1024` (FIPS 203 `hc-seal-v2`), CNSA 2.0 `AES-256-GCM` / `HKDF-SHA-384` message envelope v3, TLS 1.3 `X25519MLKEM768` + strict CSP in Caddy & Go, WebAuthn/Passkeys (ES256/Ed25519), single-use TOTP recovery codes, append-only `audit_logs`, Prometheus `/api/admin/metrics/prometheus`, and `GODEBUG=fips140=on` reporting.
+- **Tamagotchi & Live Kanban Tasks:** Live Ping RTT, Availability %, and Packet Loss % SVG charts; version hard-hat update indicator (`92ef7dde`); read-only failed SSH attempt counter (`7552281d`); viewport-only read receipts (`001664f7`); real file upload/download progress bars (`9400c21e`).
+- **Chat, Encrypted Search, Files v3 & Kanban v2:** Local `IndexedDB` encrypted full-history search (`XChaCha20-Poly1305` from `HKDF(KEK)`), E2EE Polls, E2EE Threads, `@mentions` + per-channel notify modes/drafts, resumable file upload v3 (`GET /api/files/{upload_id}/status`), client-side image compression + dimensions metadata, Kanban comments/checklists/due dates/tags/E2EE attachments/`#kanban:` deep links.
+- **Calls & Embedded Go-SFU:** AudioWorklet spectral/RNNoise noise suppression, Push-to-Talk (PTT) with native desktop global hotkeys, Media E2EE v4 live key rotation, and embedded `pion/webrtc/v4` Go-SFU for 5–10 participant E2EE rooms.
+- **Native Clients & PWA:** Upgraded Windows (.NET 10/WebView2: server switcher, DPAPI KEK vault, saved bounds, tray unread badge, global hotkeys, update verifier), Android (Foreground Call Service + Full-Screen Intent, Keystore AES-256-GCM vault, Share Sheet, configurable server URL, Firebase Installation ID push contract), new **Rust / Tauri v2 Linux desktop client (`linux/`)**, and static-only PWA offline shell (`manifest.webmanifest` + `sw.js`).
+- **CI/CD & One-Line Installers:** Eliminated all 5 workflow duplicates across `ci.yml`, `security.yml`, and `nightly.yml`; added Rust Linux CI/release + cross-platform `hypercord-mcp` CLI releases + optional Windows Authenticode signing + `FuzzParseRPCRequest` nightly fuzzing; added HTTPS + SHA-256 one-line installers (`scripts/install-server.sh`, `scripts/install-client.sh`, `scripts/install-client.ps1`).
+
 ## [1.5.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.4.0...v1.5.0) (2026-12-05)
 
 

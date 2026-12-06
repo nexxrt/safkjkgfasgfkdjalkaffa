@@ -32,6 +32,24 @@ The application directory, runtime secrets and Compose files remain root-owned. 
 
 Open the production firewall ports used by the stack: `80/tcp`, `443/tcp`, `3478/tcp+udp`, `5349/tcp`, and `49160-49200/udp`. Keep any existing host-specific firewall restrictions; do not expose the Docker API.
 
+## Quick one-line server bootstrap
+
+For a fresh Ubuntu/Debian VPS with Docker Engine + Docker Compose v2 installed:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nexxrt/safkjkgfasgfkdjalkaffa/main/scripts/install-server.sh | sudo HYPERCORD_DOMAIN=hc.example.com bash
+```
+
+The installer fetches Compose/Caddy/coturn configs over HTTPS, generates a random `TURN_SECRET` into mode `0600` `.env` (preserving any existing `.env`), pulls the release image, starts the stack, and verifies `/healthz`.
+
+### Optional read-only SSH failure counter (Tamagotchi monitor)
+
+To show failed host SSH authentication attempts (since boot / total) in the Tamagotchi Server Monitor without giving the container root privileges, mount the host auth log read-only into the `server` container and set `SSH_AUTH_LOG_PATH=/var/log/host-auth.log` in `.env`. When unmounted or unreadable, the server reports `ssh_log_available: false` and `0` safely.
+
+### TLS 1.3 PQC & strict CSP
+
+`deploy/Caddyfile` enforces TLS 1.2–1.3 with `x25519mlkem768` post-quantum hybrid key exchange, HSTS, `Referrer-Policy`, `Permissions-Policy`, and strict `Content-Security-Policy` headers matching the Go backend.
+
 ## One-time server setup
 
 1. Install Docker Engine, the Docker Compose v2 plugin and `flock` (provided by `util-linux`). Confirm `docker compose version` and `flock --version` work.

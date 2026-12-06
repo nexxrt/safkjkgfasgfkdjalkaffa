@@ -111,6 +111,13 @@ jobs:
         working-directory: server
         run: go test -race -coverprofile=coverage.out ./cmd/... ./internal/...
 
+      - name: Verify MCP CLI and Kanban bot binaries build cleanly
+        working-directory: server
+        run: |
+          CGO_ENABLED=0 go build -o /dev/null ./cmd/server
+          CGO_ENABLED=0 go build -o /dev/null ./cmd/mcp
+          CGO_ENABLED=0 go build -o /dev/null ./cmd/kanban-bot
+
       - name: Print total coverage
         working-directory: server
         run: go tool cover -func=coverage.out | tail -n 1
@@ -143,10 +150,6 @@ jobs:
       - name: Install locked dependencies
         working-directory: web
         run: npm ci
-
-      - name: Check dependency advisories
-        working-directory: web
-        run: npm audit --audit-level=high
 
       - name: TypeScript typecheck
         working-directory: web
@@ -279,10 +282,52 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  container:
-    name: Container / Build and scan
+  linux:
+    name: Client / Linux Desktop (Rust)
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux WebKitGTK and tray build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Run Rust Linux client unit tests (locked)
+        working-directory: linux
+        run: cargo test --locked
+
+      - name: Build Rust Linux desktop client (Tauri v2 / WebKitGTK)
+        working-directory: linux
+        run: cargo build --release --features tauri-gui --locked
+
+      - name: Package Linux desktop artifact
+        shell: bash
+        run: |
+          mkdir -p artifacts/linux
+          tar -C linux/target/release -czf artifacts/linux/HyperCord-linux-x86_64.tar.gz hypercord-linux
+
+      - name: Upload Linux x86_64 build for testing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hypercord-linux-x86_64
+          path: artifacts/linux/HyperCord-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  container:
+    name: Container / Build, multi-arch verify and scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -297,20 +342,61 @@ jobs:
           trap 'rm -f .env deploy/image.env' EXIT
           docker compose --env-file .env --env-file deploy/image.env -p deploy --project-directory deploy -f deploy/docker-compose.yml config --quiet
 
-      - name: ShellCheck deployment scripts
+      - name: ShellCheck deployment and installer scripts
         run: |
           docker run --rm -v "$PWD:/mnt:ro" \
             koalaman/shellcheck@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb \
-            /mnt/deploy/remote-deploy.sh /mnt/deploy/production-ssh-smoke.sh /mnt/deploy/tests/remote-deploy.test.sh
+            /mnt/deploy/remote-deploy.sh /mnt/deploy/production-ssh-smoke.sh /mnt/deploy/tests/remote-deploy.test.sh \
+            /mnt/scripts/install-server.sh /mnt/scripts/install-client.sh
 
       - name: Validate Bash syntax
-        run: bash -n deploy/remote-deploy.sh deploy/production-ssh-smoke.sh deploy/tests/remote-deploy.test.sh
+        run: bash -n deploy/remote-deploy.sh deploy/production-ssh-smoke.sh deploy/tests/remote-deploy.test.sh scripts/install-server.sh scripts/install-client.sh
 
       - name: Test production deployment and rollback script
         run: bash deploy/tests/remote-deploy.test.sh
 
-      - name: Build complete HyperCord image
-        run: docker build --pull --build-arg HYPERCORD_VERSION="$(cat VERSION)" --build-arg HYPERCORD_REVISION="$GITHUB_SHA" --tag hypercord:ci .
+      - name: Test OCI platform verifier
+        run: python3 -m unittest discover -s scripts/tests -p 'test_verify_oci_platforms.py' -v
+
+      - name: Set up QEMU for ARM64
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build multi-platform OCI archive (amd64 + arm64) and populate local build cache
+        shell: bash
+        run: |
+          image="$RUNNER_TEMP/hypercord-multiarch.oci.tar"
+          cache_dir="$RUNNER_TEMP/buildx-cache"
+          mkdir -p "$cache_dir"
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg HYPERCORD_VERSION="$(cat VERSION)" \
+            --build-arg HYPERCORD_REVISION="$GITHUB_SHA" \
+            --provenance=true \
+            --sbom=true \
+            --cache-to "type=local,dest=$cache_dir,mode=max" \
+            --output "type=oci,dest=$image" \
+            .
+          test -s "$image"
+          python3 scripts/verify_oci_platforms.py "$image" \
+            --require linux/amd64 \
+            --require linux/arm64
+
+      - name: Load amd64 image from local build cache for smoke test and Trivy scan
+        shell: bash
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --build-arg HYPERCORD_VERSION="$(cat VERSION)" \
+            --build-arg HYPERCORD_REVISION="$GITHUB_SHA" \
+            --cache-from "type=local,src=$RUNNER_TEMP/buildx-cache" \
+            --load \
+            --tag hypercord:ci \
+            .
 
       - name: Smoke-test the built production container
         shell: bash
@@ -369,53 +455,13 @@ jobs:
             image --scanners vuln --pkg-types os,library \
             --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 hypercord:ci
 
-  container-multiarch:
-    name: Container / Multi-platform build
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up QEMU for ARM64
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          platforms: arm64
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Test OCI platform verifier
-        run: python3 -m unittest discover -s scripts/tests -p 'test_verify_oci_platforms.py' -v
-
-      - name: Build OCI image for amd64 and arm64
-        shell: bash
-        run: |
-          image="$RUNNER_TEMP/hypercord-multiarch.oci.tar"
-          docker buildx build \
-            --platform linux/amd64,linux/arm64 \
-            --build-arg HYPERCORD_VERSION="$(cat VERSION)" \
-            --build-arg HYPERCORD_REVISION="$GITHUB_SHA" \
-            --provenance=true \
-            --sbom=true \
-            --output "type=oci,dest=$image" \
-            .
-          test -s "$image"
-          python3 scripts/verify_oci_platforms.py "$image" \
-            --require linux/amd64 \
-            --require linux/arm64
-
       - name: End-to-end test release image promotion and immutability
         run: bash scripts/tests/e2e/release-image-promotion.sh
 
   quality-gate:
     name: CI / quality-gate
     if: ${{ always() }}
-    needs: [version, pull-request-title, server, web, server-e2e, android, windows, container, container-multiarch]
+    needs: [version, pull-request-title, server, web, server-e2e, android, windows, linux, container]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -428,15 +474,14 @@ jobs:
           SERVER_E2E_RESULT: ${{ needs.server-e2e.result }}
           ANDROID_RESULT: ${{ needs.android.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
+          LINUX_RESULT: ${{ needs.linux.result }}
           CONTAINER_RESULT: ${{ needs.container.result }}
-          CONTAINER_MULTIARCH_RESULT: ${{ needs.container-multiarch.result }}
         shell: bash
         run: |
           failed=0
           for result in \
             "$VERSION_RESULT" "$PULL_REQUEST_TITLE_RESULT" "$SERVER_RESULT" "$WEB_RESULT" "$SERVER_E2E_RESULT" \
-            "$ANDROID_RESULT" "$WINDOWS_RESULT" \
-            "$CONTAINER_RESULT" "$CONTAINER_MULTIARCH_RESULT"; do
+            "$ANDROID_RESULT" "$WINDOWS_RESULT" "$LINUX_RESULT" "$CONTAINER_RESULT"; do
             if [[ "$result" != "success" ]]; then
               printf 'Required CI job result: %s\n' "$result"
               failed=1

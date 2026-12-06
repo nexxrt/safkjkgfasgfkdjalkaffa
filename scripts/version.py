@@ -108,6 +108,25 @@ def check_repository(root: Path) -> tuple[str, int]:
         "windows/HyperCord.csproj must not hard-code a second product version",
     )
 
+    linux_cargo_path = root / "linux/Cargo.toml"
+    if linux_cargo_path.exists():
+        cargo_text = linux_cargo_path.read_text(encoding="utf-8")
+        cargo_match = re.search(r'^version\s*=\s*"([^"]+)"\s*$', cargo_text, re.MULTILINE)
+        _require(
+            cargo_match is not None and cargo_match.group(1) == version,
+            errors,
+            f"linux/Cargo.toml must declare version {version}",
+        )
+
+    linux_tauri_path = root / "linux/tauri.conf.json"
+    if linux_tauri_path.exists():
+        tauri_conf = json.loads(linux_tauri_path.read_text(encoding="utf-8"))
+        _require(
+            tauri_conf.get("version") == version,
+            errors,
+            f"linux/tauri.conf.json must declare version {version}",
+        )
+
     for relative in ("Dockerfile",):
         dockerfile = (root / relative).read_text(encoding="utf-8")
         _require(
@@ -177,6 +196,26 @@ def set_version(root: Path, new_version: str) -> tuple[str, int]:
         pubspec_path.write_text(updated_pubspec, encoding="utf-8")
     package_path.write_text(json.dumps(package, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     lock_path.write_text(json.dumps(lock, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    linux_cargo_path = root / "linux/Cargo.toml"
+    if linux_cargo_path.exists():
+        cargo_text = linux_cargo_path.read_text(encoding="utf-8")
+        updated_cargo, count = re.subn(
+            r'^version\s*=\s*"[^"]+"\s*$',
+            f'version = "{new_version}"',
+            cargo_text,
+            count=1,
+            flags=re.MULTILINE,
+        )
+        if count != 1:
+            raise ValueError("Could not update exactly one version field in linux/Cargo.toml")
+        linux_cargo_path.write_text(updated_cargo, encoding="utf-8")
+
+    linux_tauri_path = root / "linux/tauri.conf.json"
+    if linux_tauri_path.exists():
+        tauri_conf = json.loads(linux_tauri_path.read_text(encoding="utf-8"))
+        tauri_conf["version"] = new_version
+        linux_tauri_path.write_text(json.dumps(tauri_conf, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     return check_repository(root)
 

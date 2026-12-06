@@ -1,253 +1,165 @@
 ![HyperCord](hypercord_banner.png)
 
-HyperCord is a private messenger for a crew of 2–10. It's self-hosted, invite-only, and end-to-end encrypted. Text, voice and video calls, screen sharing, file sharing, reactions, a shared whiteboard, and a media player — all in one place.
-
-Your conversations stay with your crew. No public sign-up; access stays invite-only. Keep it locked.
+HyperCord is a private, self-hosted, invite-only **end-to-end encrypted (E2EE)** messenger for a trusted crew of 2–10+. Text, polls, threads, voice & video calls (P2P Mesh + embedded Go-SFU), screen sharing, resumable encrypted file transfers, Kanban v2, shared whiteboard, shared media player, and Zero-Knowledge MCP AI/bot integrations — all in one self-hosted stack.
 
 ## Table of Contents
 
+- [One-Line Installation (Server & Client)](#one-line-installation-server--client)
 - [Project Layout](#project-layout)
 - [Features](#features)
-  - [Security and Authentication](#security-and-authentication)
-  - [Chat and Channels](#chat-and-channels)
-  - [Calls and Notifications](#calls-and-notifications)
-  - [MCP and Bots](#mcp-and-bots)
-- [Getting Started](#getting-started)
+- [Local Development](#local-development)
 - [Production Deployment](#production-deployment)
 - [Testing](#testing)
 - [Documentation](#documentation)
 
 ---
 
-## Project Layout
+## One-Line Installation (Server & Client)
 
-Here's the quick map of the repo. Each part has a clear job.
+> All installers enforce HTTPS (`TLS 1.2+`) and verify release binaries against `SHA256SUMS` before installing.
 
-| Path | What's in there |
-|:---|:---|
-| `server/` | Go backend handling the HTTP API, WebSocket hub, E2EE relay, FCM notifications, and RFC 6238 TOTP. Runs `coder/websocket` and `modernc.org/sqlite` without CGO. |
-| `web/` | Next.js web client with static export (`web/out`). The backend serves it directly, and WebView clients use the same build. |
-| `android/` | Kotlin Android client (`HyperCordAndroid`) with Firebase Cloud Messaging (FCM) and background push notifications. |
-| `windows/` | Windows desktop client built with .NET 10, WinForms, and WebView2. Comes with system tray integration, native notifications, and background startup. |
-| `deploy/` | Production Docker Compose setup, Caddyfile, and coturn configuration for Ubuntu VPS deployments. |
-| `SPEC.md` | Technical specs and cryptographic invariants. |
-| `docs/CI_CD.md` | CI/CD setup, security checks, and release procedures. |
-| `SECURITY.md` | How to report security vulnerabilities. |
+### Server (Ubuntu/Linux VPS with Docker Compose + Caddy + coturn)
 
-## Features
+```bash
+curl -fsSL https://raw.githubusercontent.com/nexxrt/safkjkgfasgfkdjalkaffa/main/scripts/install-server.sh | sudo HYPERCORD_DOMAIN=hc.example.com bash
+```
 
-### Security and Authentication
+Optional environment variables: `HYPERCORD_DIR=/opt/hypercord`, `HYPERCORD_VERSION=vX.Y.Z`, `HYPERCORD_IMAGE_DIGEST=sha256:...`. Existing `.env` secrets and volumes are preserved.
 
-Invite-only access, TOTP-backed login, and end-to-end encryption keep the circle tight.
+### Client — Linux Desktop (Rust / Tauri v2) & optional `hypercord-mcp` CLI
 
-- End-to-end encrypted messaging.
-- Username login with six-digit TOTP verification (RFC 6238).
-- Invite-only registration. No public signup.
-- Admin-controlled TOTP reset with a one-time six-digit recovery code.
-- QR-code enrollment when setting up a new TOTP authenticator.
-- Active device sessions: review devices signed into your account and revoke a device, its sessions, push registration, and WebSocket access.
-- Automatic room-key rotation whenever somebody new joins.
+```bash
+# Desktop client only:
+curl -fsSL https://raw.githubusercontent.com/nexxrt/safkjkgfasgfkdjalkaffa/main/scripts/install-client.sh | bash
 
-When someone new joins, the room key rotates automatically so everyone stays in sync.
+# Desktop client + hypercord-mcp CLI:
+curl -fsSL https://raw.githubusercontent.com/nexxrt/safkjkgfasgfkdjalkaffa/main/scripts/install-client.sh | bash -s -- --mcp
+```
 
-### Chat and Channels
+### Client — Windows Desktop (.NET 10 / WebView2) & optional `hypercord-mcp.exe`
 
-Set up channels around how your crew works.
+```powershell
+# Desktop client only:
+irm https://raw.githubusercontent.com/nexxrt/safkjkgfasgfkdjalkaffa/main/scripts/install-client.ps1 | iex
 
-- Text channels with configurable names and participant access lists (`allowed_users`).
-- Read receipts (`✓` / `✓✓`) so you can see when somebody got your message.
-- Silent messages using `/silent` when you don't want to ping the crew.
-- Built-in audio and video player.
-- Image viewer for checking out shared pictures.
-- Context menus with Discord- and Telegram-style interactions.
-
-Share files, media, and reactions without jumping between apps.
-
-### Calls and Notifications
-
-Desktop and mobile users can both catch incoming calls.
-
-- WebRTC voice and video calls.
-- Screen sharing.
-- Desktop-client prioritization for incoming calls.
-- Incoming-call buffering for offline users. If someone is offline when a call comes in, the notification is delivered when they next open the app.
-- FCM push notifications on Android.
-- System tray notifications on Windows.
-- Custom notification sounds and ringtones.
-- Presence states: `Online`, `Away`, and `Do Not Disturb`.
-- Device type indicators (desktop/mobile).
-
-### MCP and Bots
-
-Got agents handling the busywork? Connect them through MCP and keep permissions scoped.
-
-- Streamable HTTP MCP endpoint (`POST /mcp`).
-- Local `stdio` bridge (`server/cmd/mcp`).
-- Scoped API-key authentication (`hcmcp_...`).
-- Kanban board management.
-- User and channel management.
-- E2EE chat access, with optional local client-side encryption in `cmd/mcp`.
-- Chatbot integration with a separate `MAX_BOTS` quota.
-- Whiteboard management.
-- File operations.
-- Soundpad functionality.
-
-Agents can use only the tools their scoped API keys permit.
+# Desktop client + hypercord-mcp.exe CLI:
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/nexxrt/safkjkgfasgfkdjalkaffa/main/scripts/install-client.ps1))) -Mcp
+```
 
 ---
 
-## Getting Started
+## Project Layout
 
-Bruh, let's get HyperCord running locally.
+| Path | Description |
+|:---|:---|
+| `server/` | Go `1.26.11` backend (`coder/websocket`, `modernc.org/sqlite`, embedded `pion/webrtc` Go-SFU, PQC `crypto/mlkem`, Zero-Knowledge MCP, `cmd/mcp`, `cmd/kanban-bot`). |
+| `web/` | Next.js web & PWA client (`web/out` static export, `manifest.webmanifest`, static-only `sw.js`, AudioWorklet RNNoise, Media E2EE worker). |
+| `windows/` | Native Windows desktop client (.NET 10, WinForms, WebView2, DPAPI KEK vault, server switcher, tray unread badge, global hotkeys). |
+| `linux/` | Native Linux desktop client (**Rust / Tauri v2 / WebKitGTK**, strict `url_policy`, system tray, global shortcuts, server switcher). |
+| `android/` | Kotlin Android client (WebView, FCM + Firebase Installation ID, Foreground Call Service + Full-Screen Intent, Keystore AES-256-GCM vault, Share Sheet). |
+| `deploy/` | Production Docker Compose, Caddyfile (TLS 1.3 + `X25519MLKEM768` + strict CSP), coturn config, and rollback-safe SSH deploy tooling. |
+| `scripts/` | One-line server/client installers, version consistency checker (`version.py`), OCI multi-arch verifier, and CI/CD security gates. |
 
-### Requirements
+---
 
-Before you start, make sure you have:
+## Features
 
-- Go
-- Node.js and npm
-- .NET 10 SDK
-- Android SDK (if you're building the Android app)
+### Security, Post-Quantum Crypto & Authentication
+- **Hybrid Post-Quantum Key Exchange (`hc-seal-v2`):** `X25519 + ML-KEM-1024` (NIST FIPS 203) + `HKDF-SHA-384` + `AES-256-GCM` room-key wrapping.
+- **CNSA 2.0-aligned crypto profile v3:** `AES-256-GCM` / `HKDF-SHA-384` alongside backwards-compatible `XChaCha20-Poly1305` (v1/v2) + optional `GODEBUG=fips140=on`.
+- **Auth & MFA:** Invite-only signup, Ed25519 challenge-response, RFC 6238 TOTP, single-use TOTP recovery codes, **WebAuthn / Passkeys** (ES256/Ed25519), active device revocation, Safety Numbers, and append-only `audit_logs`.
+- **Transport Hardening:** Caddy TLS 1.3 with PQC key exchange (`X25519MLKEM768`), strict CSP, HSTS, and `Permissions-Policy`.
 
-### Backend and Web Client
+### Chat, Encrypted Search, Files & Kanban v2
+- **Chat:** Viewport-accurate read receipts, `@username`/`@all` mentions with per-channel notify modes (`all` / `mentions` / `muted`), per-channel persistent drafts, **E2EE Polls** (`/poll`), **E2EE Threads**, `/todo`, `/silent`, reactions, pins, and zero-layout-shift image attachments.
+- **Encrypted Full-History Search:** Local `IndexedDB` search index encrypted with `XChaCha20-Poly1305` derived from your KEK (`HKDF-SHA-256`), filtering by query, channel, author, date range, and attachment type.
+- **Resumable File Transfer v3:** 4 MiB independently authenticated chunks, chunk-level resume (`GET /api/files/{upload_id}/status`), live upload/download progress bars, client-side photo compression, and P2P DataChannel v2.
+- **Kanban v2:** Comments, subtask checklists, due dates & overdue badges, tags + filters, E2EE file attachments, create-task-from-message action, and clickable `#kanban:<task_id>` deep links.
+- **Tamagotchi Server Monitor:** Live Ping RTT, Availability %, and Packet Loss % sparklines; version hard-hat update notifier (yellow → white after update); read-only SSH failed-attempt counter (since boot / total); admin Prometheus `/api/admin/metrics/prometheus`.
 
-First, grab the environment config. Copy `.env.example` to `.env` in the repository root:
+### Calls & Embedded Go-SFU
+- **WebRTC Calls:** Automatic P2P Mesh (2–4 participants) and embedded Go-SFU (`pion/webrtc/v4`, 5–10 participants forwarding opaque E2EE RTP frames).
+- **Audio & Controls:** AudioWorklet spectral/RNNoise noise suppression (`/rnnoise-worklet.js`), configurable Push-to-Talk (PTT) with native desktop global hotkeys, and WebRTC Encoded Transform Media E2EE v4 with live room-key re-keying.
+
+### Zero-Knowledge MCP UX v2 & Event-Driven Bots
+- **1-Token E2EE Setup (`hcmcp2_...`):** Only `HYPERCORD_URL` and `HYPERCORD_MCP_KEY` are required; `cmd/mcp` splits the local X25519 seed locally and the server fail-closes (`400`) if a composite key ever leaks over HTTP.
+- **Streamable HTTP (`2025-03-26`):** `mcp_whoami`, `#channel` & `@username` resolution, 1-click key/bot setup & connection test in Settings, event-driven WebSocket `kanban-bot`, and slash commands (`/task`, `/kanban`, `/remind`, `/help`).
+
+---
+
+## Local Development
 
 ```powershell
+# 1. Copy environment config
 Copy-Item .env.example .env
-```
 
-Set `SETUP_TOKEN` in `.env` if you need to change it.
-
-Build the web client:
-
-```powershell
+# 2. Build static web client
 cd web
 npm ci
 npm run build
-```
 
-Start the backend:
-
-```powershell
+# 3. Run Go server (serves web/out on http://localhost:8080)
 cd ..\server
 go run ./cmd/server
 ```
 
-The server will be up at `http://localhost:8080`. It'll serve the web client from `web/out` and create the SQLite database under `./data`.
-
-### Windows Desktop
-
-To build the Windows client, restore dependencies and publish it:
+### Native Clients
 
 ```powershell
+# Windows (.NET 10)
 dotnet restore windows/HyperCord.csproj -r win-x64 --locked-mode
+dotnet publish windows/HyperCord.csproj -c Release -r win-x64 --self-contained true --no-restore -p:PublishSingleFile=true
 
-dotnet publish windows/HyperCord.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true
-```
+# Linux (Rust / Tauri v2, on Linux host with libwebkit2gtk-4.1-dev)
+cd linux
+cargo test --locked
+cargo build --release --features tauri-gui --locked
 
-That'll produce a self-contained Windows build.
-
-### Android
-
-To build the Android debug APK, run:
-
-```powershell
+# Android (Kotlin)
 cd android
-.\gradlew.bat :app:assembleDebug --no-daemon
+./gradlew --dependency-verification=strict :app:lintDebug :app:testDebugUnitTest :app:assembleDebug --no-daemon
 ```
 
 ---
 
 ## Production Deployment
 
-The production stack runs through `deploy/docker-compose.yml`.
-The host needs Docker Engine, the Docker Compose v2 plugin, and `flock` from `util-linux`.
-
-The stack has three main services:
-
-| Component | What it does |
-|:---|:---|
-| HyperCord Server | Runs the backend and application API. |
-| Caddy | Handles the reverse proxy and HTTPS. |
-| coturn | Handles TURN/STUN traffic for WebRTC connections. |
-
-For the full rundown, check [`deploy/README.md`](deploy/README.md). It's got the environment variables, persistent volumes, backup setup, and GitHub Container Registry (GHCR) configuration.
-
-### Network Ports
-
-Allow these ports through your firewall:
-
-| Port | Protocol |
-|:---|:---|
-| `80` | TCP |
-| `443` | TCP |
-| `3478` | TCP / UDP |
-| `5349` | TCP |
-| `49160–49200` | UDP |
-
-These rules allow WebRTC traffic to reach the TURN service.
+See [`deploy/README.md`](deploy/README.md) for the immutable GHCR rollout architecture, firewall ports (`80/tcp`, `443/tcp`, `3478/tcp+udp`, `5349/tcp`, `49160–49200/udp`), restricted SSH deployment, and backup/rollback recovery.
 
 ---
 
 ## Testing
 
-No cap: run the checks for each part of the stack before merging or releasing.
-
-### Go
-
 ```bash
-set -euo pipefail
-cd server
-unformatted=$(gofmt -l .)
-if [ -n "$unformatted" ]; then
-  echo "$unformatted"
-  exit 1
-fi
-go vet ./...
-go test -race ./...
-```
+# Go backend (formatting, vet, race tests, E2E)
+cd server && gofmt -l . && go vet ./... && go test -race ./...
 
-### Web
+# Web client (typecheck, Vitest + Media E2EE Node security tests, production build)
+cd web && npm ci && npm audit --audit-level=high && npm run typecheck && npm test && npm run build
 
-```bash
-set -euo pipefail
-cd web
-npm ci
-npm run typecheck
-npm test
-npm run build
-```
+# Rust Linux desktop client
+cd linux && cargo test --locked
 
-### Android
+# Windows desktop client
+dotnet restore windows/HyperCord.Tests/HyperCord.Tests.csproj --locked-mode
+dotnet test windows/HyperCord.Tests/HyperCord.Tests.csproj --configuration Release --no-restore
 
-```bash
-cd android
-./gradlew \
-  --dependency-verification=strict \
-  :app:lintDebug \
-  :app:testDebugUnitTest \
-  :app:assembleDebug \
-  --no-daemon
-```
+# Android client
+cd android && ./gradlew --dependency-verification=strict :app:lintDebug :app:testDebugUnitTest :app:assembleDebug --no-daemon
 
-### Windows
-
-```powershell
-dotnet test windows/HyperCord.Tests/HyperCord.Tests.csproj `
-  --configuration Release
+# Repository & CI/CD invariants
+python3 scripts/version.py check
+python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
 ```
 
 ---
 
 ## Documentation
 
-Need the full technical picture? Start here:
-
-| Document | What's covered |
+| Document | Contents |
 |:---|:---|
-| [`SPEC.md`](SPEC.md) | Technical specification and cryptographic invariants. |
-| [`SECURITY.md`](SECURITY.md) | Security vulnerability reporting. |
-| [`docs/CI_CD.md`](docs/CI_CD.md) | CI/CD, security checks, and release procedures. |
-| [`deploy/README.md`](deploy/README.md) | Production deployment instructions. |
-| [`CHANGELOG.md`](CHANGELOG.md) | Release history and changes. |
+| [`SPEC.md`](SPEC.md) | Technical architecture, E2EE/PQC/CNSA cryptography, SFU, MCP v2, and API specification. |
+| [`docs/CI_CD.md`](docs/CI_CD.md) | Deduplicated CI/CD pipelines, security gates, Linux/Windows/Android/MCP releases, and governance. |
+| [`deploy/README.md`](deploy/README.md) | Production Docker Compose, Caddy PQC TLS, coturn, SSH monitoring, and rollback deployment. |
+| [`SECURITY.md`](SECURITY.md) | Vulnerability reporting and security boundaries. |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release history and engineering notes. |

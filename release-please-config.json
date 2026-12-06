@@ -84,6 +84,16 @@
           "type": "json",
           "path": "web/package-lock.json",
           "jsonpath": "$.packages[''].version"
+        },
+        {
+          "type": "toml",
+          "path": "linux/Cargo.toml",
+          "jsonpath": "$.package.version"
+        },
+        {
+          "type": "json",
+          "path": "linux/tauri.conf.json",
+          "jsonpath": "$.version"
         }
       ]
     }
