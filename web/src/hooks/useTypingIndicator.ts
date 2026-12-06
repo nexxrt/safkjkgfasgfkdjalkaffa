@@ -59,10 +59,16 @@ export function useTypingIndicator() {
     [typingState, typingNowMs],
   );
 
+  const getActiveTypingUserIdsForChannel = useCallback(
+    (channelId: string, selfUserId: string) => getActiveTypingUserIds(typingState, channelId, selfUserId, typingNowMs),
+    [typingState, typingNowMs],
+  );
+
   return {
     handleIncomingTyping,
     clearPeerTyping,
     resetTyping,
     getActiveTypingNames,
+    getActiveTypingUserIds: getActiveTypingUserIdsForChannel,
   };
 }

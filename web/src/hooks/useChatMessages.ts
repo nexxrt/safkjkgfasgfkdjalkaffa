@@ -121,6 +121,7 @@ export interface UseChatMessagesParams {
   setShowFilesDrawer: React.Dispatch<React.SetStateAction<boolean>>;
   setCipherEmojis: React.Dispatch<React.SetStateAction<string[] | null>>;
   onClearComposer: () => void;
+  onMessagesLoaded?: (decoded: ChatMessage[]) => void;
   setTypingStateForPeerClear?: never;
 }
 
@@ -148,6 +149,7 @@ export function useChatMessages({
   setShowFilesDrawer,
   setCipherEmojis,
   onClearComposer,
+  onMessagesLoaded,
 }: Omit<UseChatMessagesParams, "setTypingStateForPeerClear">) {
   const [channels, setChannels] = useState<Channel[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
@@ -494,6 +496,9 @@ export function useChatMessages({
         );
         const arr = (res.messages || []) as Record<string, unknown>[];
         const decoded = arr.map((r) => decodeWireMessage(r, sess.bundle)).filter(Boolean) as ChatMessage[];
+        if (decoded.length > 0) {
+          onMessagesLoaded?.(decoded);
+        }
         if (decoded.length > 0 && sess.kekB64) {
           void upsertEncryptedSearchEntries(
             b64uDecode(sess.kekB64),

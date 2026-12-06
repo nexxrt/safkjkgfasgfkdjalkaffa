@@ -4,7 +4,11 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/rtcp"
@@ -15,6 +19,7 @@ const (
 	MaxParticipantsPerRoom = 10
 	MaxRooms               = 32
 	rtpForwardBufSize      = 4096
+	pliRateLimitInterval   = 500 * time.Millisecond
 )
 
 var (
@@ -26,6 +31,16 @@ var (
 
 // SignalFunc sends an SFU signaling message back to a connected device over WebSocket.
 type SignalFunc func(deviceID, eventType string, payload map[string]any)
+
+// MetricsSnapshot captures live SFU operational telemetry.
+type MetricsSnapshot struct {
+	ActiveRooms      int    `json:"active_rooms"`
+	ActivePeers      int    `json:"active_peers"`
+	ActiveTracks     int    `json:"active_tracks"`
+	ForwardedPackets uint64 `json:"forwarded_packets"`
+	ForwardedBytes   uint64 `json:"forwarded_bytes"`
+	PLIsForwarded    uint64 `json:"plis_forwarded"`
+}
 
 type peerSession struct {
 	userID             string
@@ -43,20 +58,25 @@ type peerSession struct {
 type publishedTrack struct {
 	ownerDeviceID string
 	ownerUserID   string
+	kind          string
 	track         *webrtc.TrackLocalStaticRTP
 	ssrc          webrtc.SSRC
 	publisher     *peerSession
+	pliMu         sync.Mutex
+	lastPLI       time.Time
 }
 
 type room struct {
-	id     string
-	peers  map[string]*peerSession    // deviceID -> peer
-	tracks map[string]*publishedTrack // trackID -> track
+	id       string
+	maxPeers int
+	peers    map[string]*peerSession    // deviceID -> peer
+	tracks   map[string]*publishedTrack // trackID -> track
 }
 
-// Manager coordinates embedded SFU rooms for 5–10 participant E2EE group calls.
-// All RTP media payloads are forwarded verbatim as opaque packets, preserving client-side
-// WebRTC Encoded Transform (Insertable Streams) Media E2EE.
+// Manager coordinates embedded Pion WebRTC SFU rooms for multi-user voice channels
+// (1 to 10 participants). All RTP media payloads are forwarded verbatim as opaque
+// packets, preserving client-side WebRTC Encoded Transform (Insertable Streams)
+// Media E2EE v4 without server access to plaintext audio/video.
 type Manager struct {
 	mu       sync.Mutex
 	rooms    map[string]*room
@@ -64,13 +84,18 @@ type Manager struct {
 	signal   SignalFunc
 	log      *slog.Logger
 	ice      []webrtc.ICEServer
+	api      *webrtc.API
+
+	forwardedPackets atomic.Uint64
+	forwardedBytes   atomic.Uint64
+	plisForwarded    atomic.Uint64
 }
 
 func NewManager(signal SignalFunc, log *slog.Logger, iceServers []webrtc.ICEServer) *Manager {
 	if log == nil {
 		log = slog.Default()
 	}
-	if len(iceServers) == 0 {
+	if iceServers == nil {
 		iceServers = []webrtc.ICEServer{
 			{URLs: []string{"stun:stun.l.google.com:19302"}},
 		}
@@ -81,7 +106,43 @@ func NewManager(signal SignalFunc, log *slog.Logger, iceServers []webrtc.ICEServ
 		signal:   signal,
 		log:      log,
 		ice:      iceServers,
+		api:      buildDefaultWebRTCAPI(log),
 	}
+}
+
+func buildDefaultWebRTCAPI(log *slog.Logger) *webrtc.API {
+	se := webrtc.SettingEngine{}
+	minPort, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("SFU_UDP_MIN_PORT")))
+	maxPort, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("SFU_UDP_MAX_PORT")))
+	if minPort > 0 && maxPort >= minPort && maxPort <= 65535 {
+		if err := se.SetEphemeralUDPPortRange(uint16(minPort), uint16(maxPort)); err != nil && log != nil {
+			log.Warn("invalid SFU UDP port range ignored", "min", minPort, "max", maxPort, "err", err)
+		}
+	}
+	if natIP := strings.TrimSpace(os.Getenv("SFU_NAT_1TO1_IP")); natIP != "" {
+		se.SetNAT1To1IPs([]string{natIP}, webrtc.ICECandidateTypeHost)
+	}
+	return webrtc.NewAPI(webrtc.WithSettingEngine(se))
+}
+
+// SetICEServers updates ICE/STUN/TURN configuration for newly created SFU PeerConnections.
+func (m *Manager) SetICEServers(servers []webrtc.ICEServer) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(servers) == 0 {
+		m.ice = []webrtc.ICEServer{}
+		return
+	}
+	cp := make([]webrtc.ICEServer, len(servers))
+	copy(cp, servers)
+	m.ice = cp
+}
+
+// SetWebRTCAPI allows tests or deployment configs to inject a custom Pion WebRTC API (e.g., VNet / SettingEngine).
+func (m *Manager) SetWebRTCAPI(api *webrtc.API) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.api = api
 }
 
 func validRoomID(id string) bool {
@@ -96,20 +157,56 @@ func validRoomID(id string) bool {
 	return true
 }
 
-// Join admits a peer into an SFU room using the client's SDP offer and returns an SDP answer.
-// Callers should send sfu.answer to the client and then invoke OnJoinAnswerSent so trickle ICE
-// candidates and follow-up renegotiation offers for existing room tracks arrive strictly after sfu.answer.
+func (m *Manager) newPeerConnection(ice []webrtc.ICEServer) (*webrtc.PeerConnection, error) {
+	m.mu.Lock()
+	api := m.api
+	m.mu.Unlock()
+	cfg := webrtc.Configuration{ICEServers: ice}
+	if api != nil {
+		return api.NewPeerConnection(cfg)
+	}
+	return webrtc.NewPeerConnection(cfg)
+}
+
+// Join admits a peer into an SFU room using the default participant cap (10).
 func (m *Manager) Join(roomID, userID, deviceID, offerSDP string) (string, int, error) {
+	return m.JoinWithLimit(roomID, userID, deviceID, offerSDP, MaxParticipantsPerRoom)
+}
+
+// JoinWithLimit admits a peer into an SFU room using the client's SDP offer and returns an SDP answer.
+// Callers must send sfu.answer to the client and then invoke OnJoinAnswerSent so trickle ICE
+// candidates and follow-up renegotiation offers for existing room tracks arrive strictly after sfu.answer.
+func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPeers int) (string, int, error) {
 	if !validRoomID(roomID) || deviceID == "" || offerSDP == "" {
 		return "", 0, ErrInvalidRoom
+	}
+	if maxPeers <= 0 || maxPeers > MaxParticipantsPerRoom {
+		maxPeers = MaxParticipantsPerRoom
 	}
 
 	// Clean up any prior room session for this device first.
 	m.RemoveDevice(deviceID)
 
-	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{
-		ICEServers: m.ice,
-	})
+	// Pre-check room & participant capacity BEFORE allocating WebRTC resources.
+	m.mu.Lock()
+	if rm, exists := m.rooms[roomID]; exists {
+		limit := rm.maxPeers
+		if limit <= 0 || limit > MaxParticipantsPerRoom {
+			limit = maxPeers
+		}
+		if len(rm.peers) >= limit {
+			m.mu.Unlock()
+			return "", 0, ErrRoomFull
+		}
+	} else if len(m.rooms) >= MaxRooms {
+		m.mu.Unlock()
+		return "", 0, ErrTooManyRoom
+	}
+	ice := make([]webrtc.ICEServer, len(m.ice))
+	copy(ice, m.ice)
+	m.mu.Unlock()
+
+	pc, err := m.newPeerConnection(ice)
 	if err != nil {
 		return "", 0, err
 	}
@@ -198,13 +295,18 @@ func (m *Manager) Join(roomID, userID, deviceID, offerSDP string) (string, int, 
 			return "", 0, ErrTooManyRoom
 		}
 		rm = &room{
-			id:     roomID,
-			peers:  make(map[string]*peerSession),
-			tracks: make(map[string]*publishedTrack),
+			id:       roomID,
+			maxPeers: maxPeers,
+			peers:    make(map[string]*peerSession),
+			tracks:   make(map[string]*publishedTrack),
 		}
 		m.rooms[roomID] = rm
 	}
-	if len(rm.peers) >= MaxParticipantsPerRoom {
+	limit := rm.maxPeers
+	if limit <= 0 || limit > MaxParticipantsPerRoom {
+		limit = maxPeers
+	}
+	if len(rm.peers) >= limit {
 		m.mu.Unlock()
 		peer.mu.Lock()
 		peer.closed = true
@@ -253,19 +355,19 @@ func (m *Manager) OnJoinAnswerSent(roomID, deviceID string) {
 	buffered := peer.pendingICE
 	peer.pendingICE = nil
 
-	addedAny := false
+	addedTracks := make([]*publishedTrack, 0, len(existingTracks))
 	for _, pt := range existingTracks {
 		if _, already := peer.senders[pt.track.ID()]; already {
 			continue
 		}
 		if sender, addErr := peer.pc.AddTrack(pt.track); addErr == nil {
 			peer.senders[pt.track.ID()] = sender
-			addedAny = true
-			go drainRTCP(sender)
-			m.requestPLI(pt.publisher, pt.ssrc)
+			addedTracks = append(addedTracks, pt)
+			go m.forwardSubscriberRTCP(sender, pt)
+			m.requestPLI(pt)
 		}
 	}
-	if addedAny {
+	if len(addedTracks) > 0 {
 		peer.needsRenegotiation = true
 	}
 	offer := m.prepareOfferLocked(peer)
@@ -278,6 +380,16 @@ func (m *Manager) OnJoinAnswerSent(roomID, deviceID string) {
 				"candidate": cand,
 			})
 		}
+		for _, pt := range addedTracks {
+			m.signal(deviceID, "sfu.track_meta", map[string]any{
+				"room_id":   roomID,
+				"track_id":  pt.track.ID(),
+				"stream_id": pt.track.StreamID(),
+				"user_id":   pt.ownerUserID,
+				"device_id": pt.ownerDeviceID,
+				"kind":      pt.kind,
+			})
+		}
 		if offer != nil {
 			m.signal(deviceID, "sfu.offer", map[string]any{
 				"room_id": roomID,
@@ -288,18 +400,100 @@ func (m *Manager) OnJoinAnswerSent(roomID, deviceID string) {
 	}
 }
 
-func (m *Manager) requestPLI(publisher *peerSession, ssrc webrtc.SSRC) {
-	if publisher == nil || ssrc == 0 {
+// HandleOffer processes a client-initiated SDP renegotiation offer (e.g., adding/removing camera,
+// screen share, or ICE restart) with rollback handling for SDP glare.
+// Callers should send sfu.answer to the client and then invoke FlushPendingRenegotiation.
+func (m *Manager) HandleOffer(roomID, deviceID, offerSDP string) (string, error) {
+	if offerSDP == "" {
+		return "", ErrInvalidRoom
+	}
+	m.mu.Lock()
+	rm, ok := m.rooms[roomID]
+	var peer *peerSession
+	if ok {
+		peer = rm.peers[deviceID]
+	}
+	m.mu.Unlock()
+	if peer == nil {
+		return "", ErrPeerMissing
+	}
+
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	if peer.closed || peer.pc == nil {
+		return "", ErrPeerMissing
+	}
+	if peer.pc.SignalingState() == webrtc.SignalingStateHaveLocalOffer {
+		// Client offer takes precedence during glare; mark renegotiation needed so any
+		// server-side tracks added in the rolled-back offer are re-offered cleanly after answer.
+		if err := peer.pc.SetLocalDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeRollback}); err != nil {
+			return "", err
+		}
+		peer.needsRenegotiation = true
+	}
+	if err := peer.pc.SetRemoteDescription(webrtc.SessionDescription{
+		Type: webrtc.SDPTypeOffer,
+		SDP:  offerSDP,
+	}); err != nil {
+		return "", err
+	}
+	answer, err := peer.pc.CreateAnswer(nil)
+	if err != nil {
+		return "", err
+	}
+	if err := peer.pc.SetLocalDescription(answer); err != nil {
+		return "", err
+	}
+	return answer.SDP, nil
+}
+
+// FlushPendingRenegotiation sends a queued server-initiated SDP offer if tracks changed during glare.
+func (m *Manager) FlushPendingRenegotiation(roomID, deviceID string) {
+	m.mu.Lock()
+	rm, ok := m.rooms[roomID]
+	var peer *peerSession
+	if ok {
+		peer = rm.peers[deviceID]
+	}
+	m.mu.Unlock()
+	if peer == nil {
 		return
 	}
-	publisher.mu.Lock()
-	pc := publisher.pc
-	closed := publisher.closed
-	publisher.mu.Unlock()
+	peer.mu.Lock()
+	offer := m.prepareOfferLocked(peer)
+	peer.mu.Unlock()
+	if offer != nil && m.signal != nil {
+		m.signal(deviceID, "sfu.offer", map[string]any{
+			"room_id": roomID,
+			"sdp":     offer.SDP,
+			"type":    offer.Type.String(),
+		})
+	}
+}
+
+func (m *Manager) requestPLI(pt *publishedTrack) {
+	if pt == nil || pt.publisher == nil || pt.ssrc == 0 || pt.kind != "video" {
+		return
+	}
+	now := time.Now()
+	pt.pliMu.Lock()
+	if !pt.lastPLI.IsZero() && now.Sub(pt.lastPLI) < pliRateLimitInterval {
+		pt.pliMu.Unlock()
+		return
+	}
+	pt.lastPLI = now
+	pt.pliMu.Unlock()
+
+	pt.publisher.mu.Lock()
+	pc := pt.publisher.pc
+	closed := pt.publisher.closed
+	pt.publisher.mu.Unlock()
 	if closed || pc == nil {
 		return
 	}
-	_ = pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(ssrc)}})
+	if err := pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(pt.ssrc)}}); err == nil {
+		m.plisForwarded.Add(1)
+	}
 }
 
 func (m *Manager) handleRemoteTrack(roomID string, publisher *peerSession, remote *webrtc.TrackRemote) {
@@ -314,9 +508,14 @@ func (m *Manager) handleRemoteTrack(roomID string, publisher *peerSession, remot
 		return
 	}
 
+	kind := "audio"
+	if remote.Kind() == webrtc.RTPCodecTypeVideo {
+		kind = "video"
+	}
 	pt := &publishedTrack{
 		ownerDeviceID: publisher.deviceID,
 		ownerUserID:   publisher.userID,
+		kind:          kind,
 		track:         localTrack,
 		ssrc:          remote.SSRC(),
 		publisher:     publisher,
@@ -338,7 +537,7 @@ func (m *Manager) handleRemoteTrack(roomID string, publisher *peerSession, remot
 	m.mu.Unlock()
 
 	for _, sub := range subscribers {
-		m.attachTrackAndRenegotiate(roomID, sub, localTrack)
+		m.attachPublishedTrackAndRenegotiate(roomID, sub, pt)
 	}
 
 	// Request initial keyframes for video streams safely without racing PeerConnection close.
@@ -360,12 +559,13 @@ func (m *Manager) handleRemoteTrack(roomID string, publisher *peerSession, remot
 				}); err != nil {
 					return
 				}
+				m.plisForwarded.Add(1)
 				<-ticker.C
 			}
 		}()
 	}
 
-	// Forward opaque RTP packets directly — zero payload inspection or decryption (E2EE safe).
+	// Forward opaque RTP packets directly — zero payload inspection or decryption (Media E2EE v4 safe).
 	buf := make([]byte, rtpForwardBufSize)
 	for {
 		n, _, readErr := remote.Read(buf)
@@ -379,6 +579,8 @@ func (m *Manager) handleRemoteTrack(roomID string, publisher *peerSession, remot
 			m.log.Debug("sfu track write ended", "room_id", roomID, "track_id", trackID, "err", writeErr)
 			break
 		}
+		m.forwardedPackets.Add(1)
+		m.forwardedBytes.Add(uint64(n))
 	}
 
 	m.removePublishedTrack(roomID, trackID)
@@ -405,33 +607,55 @@ func (m *Manager) prepareOfferLocked(peer *peerSession) *webrtc.SessionDescripti
 }
 
 func (m *Manager) attachTrackAndRenegotiate(roomID string, sub *peerSession, track *webrtc.TrackLocalStaticRTP) {
+	m.attachPublishedTrackAndRenegotiate(roomID, sub, &publishedTrack{
+		track: track,
+		kind:  "video",
+	})
+}
+
+func (m *Manager) attachPublishedTrackAndRenegotiate(roomID string, sub *peerSession, pt *publishedTrack) {
+	if pt == nil || pt.track == nil {
+		return
+	}
 	sub.mu.Lock()
 	if sub.closed || sub.pc == nil {
 		sub.mu.Unlock()
 		return
 	}
-	if _, already := sub.senders[track.ID()]; already {
+	if _, already := sub.senders[pt.track.ID()]; already {
 		sub.mu.Unlock()
 		return
 	}
-	sender, err := sub.pc.AddTrack(track)
+	sender, err := sub.pc.AddTrack(pt.track)
 	if err != nil {
 		sub.mu.Unlock()
 		return
 	}
-	sub.senders[track.ID()] = sender
-	go drainRTCP(sender)
+	sub.senders[pt.track.ID()] = sender
+	go m.forwardSubscriberRTCP(sender, pt)
 	sub.needsRenegotiation = true
 	offer := m.prepareOfferLocked(sub)
 	devID := sub.deviceID
 	sub.mu.Unlock()
 
-	if offer != nil && m.signal != nil {
-		m.signal(devID, "sfu.offer", map[string]any{
-			"room_id": roomID,
-			"sdp":     offer.SDP,
-			"type":    offer.Type.String(),
-		})
+	if m.signal != nil {
+		if pt.ownerDeviceID != "" {
+			m.signal(devID, "sfu.track_meta", map[string]any{
+				"room_id":   roomID,
+				"track_id":  pt.track.ID(),
+				"stream_id": pt.track.StreamID(),
+				"user_id":   pt.ownerUserID,
+				"device_id": pt.ownerDeviceID,
+				"kind":      pt.kind,
+			})
+		}
+		if offer != nil {
+			m.signal(devID, "sfu.offer", map[string]any{
+				"room_id": roomID,
+				"sdp":     offer.SDP,
+				"type":    offer.Type.String(),
+			})
+		}
 	}
 }
 
@@ -601,6 +825,83 @@ func (m *Manager) RemoveDevice(deviceID string) {
 	}
 }
 
+// EvictRoom forcefully disconnects all participants in an SFU room (e.g., when a voice channel is deleted).
+func (m *Manager) EvictRoom(roomID string) {
+	m.mu.Lock()
+	rm, ok := m.rooms[roomID]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	devIDs := make([]string, 0, len(rm.peers))
+	for devID := range rm.peers {
+		devIDs = append(devIDs, devID)
+	}
+	m.mu.Unlock()
+
+	for _, devID := range devIDs {
+		m.Leave(roomID, devID)
+		if m.signal != nil {
+			m.signal(devID, "sfu.evicted", map[string]any{
+				"room_id": roomID,
+				"reason":  "channel_closed",
+			})
+		}
+	}
+}
+
+// EvictUserFromRoom disconnects all devices of a specific user from an SFU room (e.g., on ACL revocation).
+func (m *Manager) EvictUserFromRoom(roomID, userID string) {
+	m.mu.Lock()
+	rm, ok := m.rooms[roomID]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	var devIDs []string
+	for devID, p := range rm.peers {
+		if p.userID == userID {
+			devIDs = append(devIDs, devID)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, devID := range devIDs {
+		m.Leave(roomID, devID)
+		if m.signal != nil {
+			m.signal(devID, "sfu.evicted", map[string]any{
+				"room_id": roomID,
+				"reason":  "access_revoked",
+			})
+		}
+	}
+}
+
+// CloseAll cleanly terminates every active SFU PeerConnection (called on graceful server shutdown).
+func (m *Manager) CloseAll() {
+	m.mu.Lock()
+	var pcs []*webrtc.PeerConnection
+	for _, rm := range m.rooms {
+		for _, peer := range rm.peers {
+			peer.mu.Lock()
+			peer.closed = true
+			if peer.pc != nil {
+				pcs = append(pcs, peer.pc)
+				peer.pc = nil
+			}
+			peer.pendingICE = nil
+			peer.mu.Unlock()
+		}
+	}
+	m.rooms = make(map[string]*room)
+	m.byDevice = make(map[string]string)
+	m.mu.Unlock()
+
+	for _, pc := range pcs {
+		_ = pc.Close()
+	}
+}
+
 // RoomStats returns active room IDs mapped to participant counts.
 func (m *Manager) RoomStats() map[string]int {
 	m.mu.Lock()
@@ -612,11 +913,43 @@ func (m *Manager) RoomStats() map[string]int {
 	return out
 }
 
-func drainRTCP(sender *webrtc.RTPSender) {
-	buf := make([]byte, 1500)
+// Metrics returns real-time operational counters for SFU observability and load verification.
+func (m *Manager) Metrics() MetricsSnapshot {
+	m.mu.Lock()
+	activeRooms := len(m.rooms)
+	activePeers := 0
+	activeTracks := 0
+	for _, rm := range m.rooms {
+		activePeers += len(rm.peers)
+		activeTracks += len(rm.tracks)
+	}
+	m.mu.Unlock()
+	return MetricsSnapshot{
+		ActiveRooms:      activeRooms,
+		ActivePeers:      activePeers,
+		ActiveTracks:     activeTracks,
+		ForwardedPackets: m.forwardedPackets.Load(),
+		ForwardedBytes:   m.forwardedBytes.Load(),
+		PLIsForwarded:    m.plisForwarded.Load(),
+	}
+}
+
+// forwardSubscriberRTCP drains RTCP from a subscriber's RTPSender and forwards keyframe requests
+// (PLI / FIR) back to the track's publisher with rate limiting.
+func (m *Manager) forwardSubscriberRTCP(sender *webrtc.RTPSender, pt *publishedTrack) {
 	for {
-		if _, _, err := sender.Read(buf); err != nil {
+		pkts, _, err := sender.ReadRTCP()
+		if err != nil {
 			return
+		}
+		if pt == nil || pt.kind != "video" {
+			continue
+		}
+		for _, pkt := range pkts {
+			switch pkt.(type) {
+			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+				m.requestPLI(pt)
+			}
 		}
 	}
 }

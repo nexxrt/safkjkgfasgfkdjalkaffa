@@ -85,6 +85,8 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			activeMCPKeys++
 		}
 	}
+	sfuStats := s.hub.SFUMetrics()
+	tamagotchiEnabled := s.modules == nil || s.modules.IsEnabled("builtin.tamagotchi")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":                s.serverVersion(),
 		"uptime_sec":             int64(time.Since(serverStartedAt).Seconds()),
@@ -104,6 +106,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		"fips140_enabled":        e2ee.FIPS140Enabled(),
 		"active_bots":            botCount,
 		"active_mcp_keys":        activeMCPKeys,
+		"sfu_rooms":              sfuStats.ActiveRooms,
+		"sfu_peers":              sfuStats.ActivePeers,
+		"sfu_forwarded_packets":  sfuStats.ForwardedPackets,
+		"tamagotchi_enabled":     tamagotchiEnabled,
 	})
 }
 
@@ -121,6 +127,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	wsClients := len(s.hub.OnlineDeviceIDs())
 	loadHigh := goroutines > 500 || allocMB > 512
 	sshStats := s.getSSHFailureMetrics()
+	sfuStats := s.hub.SFUMetrics()
+	tamagotchiEnabled := s.modules == nil || s.modules.IsEnabled("builtin.tamagotchi")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":               s.serverVersion(),
 		"uptime_sec":            int64(time.Since(serverStartedAt).Seconds()),
@@ -135,6 +143,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"ssh_failed_total":      sshStats.Total,
 		"ssh_log_available":     sshStats.Available,
 		"fips140_enabled":       e2ee.FIPS140Enabled(),
+		"sfu_rooms":             sfuStats.ActiveRooms,
+		"sfu_peers":             sfuStats.ActivePeers,
+		"tamagotchi_enabled":    tamagotchiEnabled,
 	})
 }
 

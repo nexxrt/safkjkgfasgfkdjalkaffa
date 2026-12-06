@@ -15,6 +15,8 @@ const VP8_PARTITION_SIZE_MAX = 0x7ffff;
 const VP8_ENVELOPE_OVERHEAD = ENVELOPE_BYTES + TAG_BYTES;
 
 let cryptoKey = null;
+let previousCryptoKey = null;
+let previousKeyExpiresAt = 0;
 let keyFingerprint = null;
 let senderSalt = null;
 let frameCounter = 0;
@@ -41,7 +43,7 @@ function reportDecryptFailure(code) {
   }
 }
 
-async function importMediaKey(rawBytes, requestId) {
+async function importMediaKey(rawBytes, requestId, options = {}) {
   if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(requestId)) {
     if (Array.isArray(rawBytes) || rawBytes instanceof Uint8Array) rawBytes.fill(0);
     throw new Error('invalid_key_request_id');
@@ -63,11 +65,27 @@ async function importMediaKey(rawBytes, requestId) {
   const fingerprint = Array.from(hash, (value) => value.toString(16).padStart(2, '0')).join('');
   if (cryptoKey && senderSalt && fingerprint === keyFingerprint) {
     hash.fill(0);
+    if (options.revokeOldKeys) {
+      previousCryptoKey = null;
+      previousKeyExpiresAt = 0;
+    }
     self.postMessage({ kind: 'keyReady', requestId });
     return;
   }
 
-  // Invalidate the old key before importing a new epoch. Frames must never
+  // Optionally preserve the immediately prior key for a bounded overlap grace window
+  // on member join (in-flight frames), or immediately revoke on member leave.
+  const oldKey = cryptoKey;
+  const graceMs = Number.isFinite(options.graceMs) ? Math.max(0, Math.min(10000, Math.floor(options.graceMs))) : 0;
+  if (options.revokeOldKeys || graceMs <= 0 || !oldKey) {
+    previousCryptoKey = null;
+    previousKeyExpiresAt = 0;
+  } else {
+    previousCryptoKey = oldKey;
+    previousKeyExpiresAt = Date.now() + graceMs;
+  }
+
+  // Invalidate the active key before importing a new epoch. Frames must never
   // fall back to plaintext while a key rotation or import is in progress.
   cryptoKey = null;
   senderSalt?.fill(0);
@@ -96,12 +114,14 @@ async function importMediaKey(rawBytes, requestId) {
   }
 }
 
-function queueKeyImport(rawBytes, requestId) {
+function queueKeyImport(rawBytes, requestId, options = {}) {
   keyReadyPromise = keyUpdateQueue
-    .then(() => importMediaKey(rawBytes, requestId))
+    .then(() => importMediaKey(rawBytes, requestId, options))
     .then(() => true)
     .catch(() => {
       cryptoKey = null;
+      previousCryptoKey = null;
+      previousKeyExpiresAt = 0;
       senderSalt?.fill(0);
       senderSalt = null;
       keyFingerprint = null;
@@ -282,21 +302,44 @@ async function decryptFrame(frame) {
 
   const nonce = packet.subarray(envelopeOffset + 2, envelopeOffset + ENVELOPE_BYTES);
   const ciphertext = packet.subarray(envelopeOffset + ENVELOPE_BYTES);
+  const aad = frameAAD(descriptor.typeCode, descriptor.clearHeader);
   let plaintext;
   try {
     plaintext = await crypto.subtle.decrypt(
       {
         name: 'AES-GCM',
         iv: nonce,
-        additionalData: frameAAD(descriptor.typeCode, descriptor.clearHeader),
+        additionalData: aad,
         tagLength: 128,
       },
       cryptoKey,
       ciphertext
     );
   } catch {
-    reportDecryptFailure('media_decrypt_failed');
-    return false;
+    if (previousCryptoKey && Date.now() <= previousKeyExpiresAt) {
+      try {
+        plaintext = await crypto.subtle.decrypt(
+          {
+            name: 'AES-GCM',
+            iv: nonce,
+            additionalData: aad,
+            tagLength: 128,
+          },
+          previousCryptoKey,
+          ciphertext
+        );
+      } catch {
+        reportDecryptFailure('media_decrypt_failed');
+        return false;
+      }
+    } else {
+      if (previousCryptoKey && Date.now() > previousKeyExpiresAt) {
+        previousCryptoKey = null;
+        previousKeyExpiresAt = 0;
+      }
+      reportDecryptFailure('media_decrypt_failed');
+      return false;
+    }
   }
 
   const body = new Uint8Array(plaintext);
@@ -324,7 +367,7 @@ async function decryptFrame(frame) {
 }
 
 function createTransform(operation, transformer = null) {
-  let reportedFirstFrame = false;
+  let lastReportedRequestId = null;
   let receivedKeyFrame = false;
   let keyFrameRequested = false;
   return new TransformStream({
@@ -342,8 +385,8 @@ function createTransform(operation, transformer = null) {
           ? await encryptFrame(frame)
           : await decryptFrame(frame);
         if (ok) {
-          if (!reportedFirstFrame) {
-            reportedFirstFrame = true;
+          if (lastReportedRequestId !== activeKeyRequestId) {
+            lastReportedRequestId = activeKeyRequestId;
             try {
               self.postMessage({
                 kind: 'firstFrameTransformed',
@@ -376,7 +419,10 @@ function pipeEncodedStreams(readable, writable, operation, transformer = null) {
 self.onmessage = (event) => {
   const data = event.data || {};
   if (data.kind === 'setKey' && data.keyBytes) {
-    return queueKeyImport(data.keyBytes, data.requestId);
+    return queueKeyImport(data.keyBytes, data.requestId, {
+      graceMs: data.graceMs,
+      revokeOldKeys: Boolean(data.revokeOldKeys),
+    });
   }
   if (data.operation === 'encode' || data.operation === 'decode') {
     pipeEncodedStreams(data.readable, data.writable, data.operation);

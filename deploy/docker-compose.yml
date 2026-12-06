@@ -20,6 +20,8 @@ services:
     restart: unless-stopped
     read_only: true
     user: "10001:10001"
+    group_add:
+      - "${HOST_ADM_GID:-4}"
     cap_drop:
       - ALL
     security_opt:
@@ -36,6 +38,7 @@ services:
     volumes:
       - app_data:/data
       - ../firebase-sa.json:/app/firebase-sa.json:ro
+      - ${SSH_HOST_LOG_DIR:-/var/log}:/host-log:ro
     expose:
       - "8080"
     stop_grace_period: 15s

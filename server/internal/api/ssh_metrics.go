@@ -3,6 +3,7 @@ package api
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -212,19 +213,59 @@ func isSafeRegularFile(path string) bool {
 	return st.Mode().IsRegular()
 }
 
+func isReadableRegularFile(path string) bool {
+	if !isSafeRegularFile(path) {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
+}
+
 func resolveSSHAuthLogPath(configured string) string {
 	if trimmed := strings.TrimSpace(configured); trimmed != "" {
-		if isSafeRegularFile(trimmed) {
+		if isReadableRegularFile(trimmed) {
 			return trimmed
 		}
 		return ""
 	}
-	for _, cand := range []string{"/host-log/auth.log", "/var/log/auth.log", "/var/log/secure"} {
-		if isSafeRegularFile(cand) {
+	for _, cand := range []string{
+		"/host-log/auth.log",
+		"/host-log/secure",
+		"/data/ssh-auth.log",
+		"/data/ssh-failed-count.json",
+		"/var/log/auth.log",
+		"/var/log/secure",
+	} {
+		if isReadableRegularFile(cand) {
 			return cand
 		}
 	}
 	return ""
+}
+
+func parseSSHJSONCounter(raw []byte) (sinceBoot, total int64, ok bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return 0, 0, false
+	}
+	var obj struct {
+		SinceBoot int64 `json:"since_boot"`
+		Total     int64 `json:"total"`
+	}
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return 0, 0, false
+	}
+	if obj.SinceBoot < 0 {
+		obj.SinceBoot = 0
+	}
+	if obj.Total < obj.SinceBoot {
+		obj.Total = obj.SinceBoot
+	}
+	return obj.SinceBoot, obj.Total, true
 }
 
 func (s *Server) getSSHFailureMetrics() SSHFailureMetrics {
@@ -240,19 +281,29 @@ func (s *Server) getSSHFailureMetrics() SSHFailureMetrics {
 		if f, err := os.Open(logPath); err == nil {
 			defer f.Close()
 			if st, err := f.Stat(); err == nil && st.Mode().IsRegular() {
-				var reader io.Reader = f
-				if st.Size() > maxSSHLogScanBytes {
-					if _, seekErr := f.Seek(st.Size()-maxSSHLogScanBytes, io.SeekStart); seekErr == nil {
-						br := bufio.NewReaderSize(f, 64*1024)
-						// Discard the partial line landed on after seeking to mid-file.
-						_, _, _ = readBoundedLine(br)
-						reader = br
+				if strings.HasSuffix(strings.ToLower(logPath), ".json") && st.Size() <= 16*1024 {
+					if raw, readErr := io.ReadAll(io.LimitReader(f, 16*1024)); readErr == nil {
+						if sb, tot, ok := parseSSHJSONCounter(raw); ok {
+							metrics.SinceBoot = sb
+							metrics.Total = tot
+							metrics.Available = true
+						}
 					}
+				} else {
+					var reader io.Reader = f
+					if st.Size() > maxSSHLogScanBytes {
+						if _, seekErr := f.Seek(st.Size()-maxSSHLogScanBytes, io.SeekStart); seekErr == nil {
+							br := bufio.NewReaderSize(f, 64*1024)
+							// Discard the partial line landed on after seeking to mid-file.
+							_, _, _ = readBoundedLine(br)
+							reader = br
+						}
+					}
+					sinceBoot, total := countSSHFailuresFromReader(reader, serverStartedAt, time.Now())
+					metrics.SinceBoot = sinceBoot
+					metrics.Total = total
+					metrics.Available = true
 				}
-				sinceBoot, total := countSSHFailuresFromReader(reader, serverStartedAt, time.Now())
-				metrics.SinceBoot = sinceBoot
-				metrics.Total = total
-				metrics.Available = true
 			}
 		}
 	}

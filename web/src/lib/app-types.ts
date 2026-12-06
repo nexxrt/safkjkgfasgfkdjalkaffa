@@ -4,8 +4,24 @@ import type { ClientSettings } from "@/components/SettingsModal";
 export interface Channel {
   channel_id: string;
   name: string;
+  kind?: "text" | "voice" | "dm";
+  max_participants?: number;
+  dm_peer_key?: string;
   allowed_users?: string[];
 }
+
+export interface VoiceParticipant {
+  user_id: string;
+  device_id: string;
+  muted: boolean;
+  deafened: boolean;
+  speaking: boolean;
+  cam_on: boolean;
+  screen_on: boolean;
+  joined_at: number;
+}
+
+export type VoiceRoomsMap = Record<string, VoiceParticipant[]>;
 
 export interface OutboxItem {
   message_id: string;

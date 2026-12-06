@@ -343,6 +343,9 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if req.AllowedUsers != nil && s.hub != nil {
+		s.hub.EvictUnauthorizedVoiceUsers(id)
+	}
 	s.hub.BroadcastEvent("channel.updated", map[string]any{}, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -355,7 +358,10 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name string `json:"name"`
+		Name            string   `json:"name"`
+		Kind            string   `json:"kind"`
+		MaxParticipants int      `json:"max_participants"`
+		AllowedUsers    []string `json:"allowed_users"`
 	}
 	if err := decodeJSONBody(w, r, &req, 64*1024); err != nil {
 		writeJSONDecodeError(w, err)
@@ -366,18 +372,95 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid channel name")
 		return
 	}
-	ch := store.Channel{
-		ChannelID: uuid.NewString()[:8],
-		Name:      name,
-		CreatedBy: userID,
-		CreatedAt: time.Now().Unix(),
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	if kind == "" {
+		kind = "text"
 	}
-	if err := s.store.CreateChannel(ch); err != nil {
-		writeErr(w, http.StatusInternalServerError, "db error")
+	if kind != "text" && kind != "voice" {
+		writeErr(w, http.StatusBadRequest, "kind must be text or voice")
+		return
+	}
+	maxP := req.MaxParticipants
+	if maxP <= 0 {
+		maxP = 10
+	}
+	if maxP > 10 {
+		maxP = 10
+	}
+	if kind == "voice" && maxP < 2 {
+		maxP = 2
+	}
+	prefix := ""
+	if kind == "voice" {
+		prefix = "voice-"
+	}
+	ch := store.Channel{
+		ChannelID:       prefix + uuid.NewString()[:8],
+		Name:            name,
+		Kind:            kind,
+		MaxParticipants: maxP,
+		CreatedBy:       userID,
+		CreatedAt:       time.Now().Unix(),
+		AllowedUsers:    req.AllowedUsers,
+	}
+	var createErr error
+	if len(req.AllowedUsers) > 0 {
+		createErr = s.store.CreateChannelWithACL(ch)
+	} else {
+		createErr = s.store.CreateChannel(ch)
+	}
+	if createErr != nil {
+		switch {
+		case errors.Is(createErr, store.ErrNotFound):
+			writeErr(w, http.StatusNotFound, "member not found")
+		case errors.Is(createErr, store.ErrInvalidChannelAccessList):
+			writeErr(w, http.StatusBadRequest, "invalid channel member list")
+		default:
+			writeErr(w, http.StatusInternalServerError, "db error")
+		}
 		return
 	}
 	s.hub.BroadcastEvent("channel.updated", map[string]any{}, "")
 	writeJSON(w, http.StatusCreated, ch)
+}
+
+func (s *Server) handleCreateDMChannel(w http.ResponseWriter, r *http.Request) {
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	var req struct {
+		UserID     string `json:"user_id"`
+		PeerUserID string `json:"peer_user_id"`
+	}
+	if err := decodeJSONBody(w, r, &req, 16*1024); err != nil {
+		writeJSONDecodeError(w, err)
+		return
+	}
+	peerID := strings.TrimSpace(req.UserID)
+	if peerID == "" {
+		peerID = strings.TrimSpace(req.PeerUserID)
+	}
+	if peerID == "" || peerID == userID {
+		writeErr(w, http.StatusBadRequest, "valid peer user_id required")
+		return
+	}
+	ch, err := s.store.GetOrCreateDMChannel(userID, peerID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "peer user not found")
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.hub.SendToUser(userID, "channel.updated", map[string]any{"channel_id": ch.ChannelID}, "")
+	s.hub.SendToUser(peerID, "channel.updated", map[string]any{"channel_id": ch.ChannelID}, "")
+	writeJSON(w, http.StatusOK, ch)
+}
+
+func (s *Server) handleListVoiceRooms(w http.ResponseWriter, r *http.Request) {
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	role, _ := r.Context().Value(ctxRole).(string)
+	rooms := s.hub.VoiceRoomsSnapshotForUser(userID, role)
+	writeJSON(w, http.StatusOK, map[string]any{"rooms": rooms})
 }
 
 func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
@@ -390,6 +473,9 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DeleteChannel(cid); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if s.hub != nil {
+		s.hub.EvictVoiceChannel(cid)
 	}
 	s.hub.BroadcastEvent("channel.updated", map[string]any{}, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

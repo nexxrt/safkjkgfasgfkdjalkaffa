@@ -104,6 +104,10 @@ func (c *Client) allowsOutboundEvent(eventType string) bool {
 		return c.hasScope("files:read")
 	case strings.HasPrefix(eventType, "media."):
 		return c.hasScope("chat:read") || c.hasScope("platform:read")
+	case strings.HasPrefix(eventType, "voice."):
+		return c.hasScope("channels:read") || c.hasScope("platform:read")
+	case strings.HasPrefix(eventType, "module."):
+		return c.hasScope("platform:read")
 	default:
 		return c.hasScope("platform:read")
 	}
@@ -281,6 +285,9 @@ type Hub struct {
 	pendingSignalBytes    int
 	lastMediaState        map[string]map[string]any
 	sfu                   *sfu.Manager
+	moduleEnabled         func(string) bool
+	voiceRooms            map[string]map[string]*VoiceParticipant // channel_id -> device_id -> participant
+	voiceDeviceRoom       map[string]string                       // device_id -> channel_id
 }
 
 func NewHub(st *store.Store, log *slog.Logger) *Hub {
@@ -293,6 +300,8 @@ func NewHub(st *store.Store, log *slog.Logger) *Hub {
 		lastCallNotification: make(map[string]int64),
 		pendingSignals:       make(map[string][]pendingSignal),
 		lastMediaState:       make(map[string]map[string]any),
+		voiceRooms:           make(map[string]map[string]*VoiceParticipant),
+		voiceDeviceRoom:      make(map[string]string),
 	}
 	h.sfu = sfu.NewManager(func(deviceID, eventType string, payload map[string]any) {
 		h.SendToDevice(deviceID, eventType, payload)
@@ -804,6 +813,7 @@ func (h *Hub) HandleWSWithOptions(w http.ResponseWriter, r *http.Request, userID
 		h.sendPresenceSnapshot(c)
 	}
 	if !c.isMCPClient() {
+		h.sendVoiceSnapshot(c)
 		h.deliverPendingSignals(c)
 	}
 	h.readLoop(ctx, c)
@@ -856,6 +866,7 @@ func (h *Hub) unregister(c *Client) {
 	if h.sfu != nil {
 		h.sfu.RemoveDevice(c.DeviceID)
 	}
+	h.removeDeviceFromVoice(c.DeviceID)
 	if !c.isMCPClient() {
 		h.broadcastPresence(c.UserID, c.DeviceID, false)
 	}
@@ -1589,11 +1600,15 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		}
 		switch p.Effect {
 		case "pee", "doodoo", "megadoodoo", "goyda":
+		case "soundpad":
+			if strings.TrimSpace(p.SoundID) == "" {
+				return
+			}
 		default:
 			return
 		}
 		if p.Effect == "soundpad" {
-			h.BroadcastEvent("fx.trigger", map[string]any{
+			h.BroadcastChannelEvent(p.ChannelID, "fx.trigger", map[string]any{
 				"from_user_id": c.UserID,
 				"effect":       p.Effect,
 				"channel_id":   p.ChannelID,
@@ -1611,6 +1626,9 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		}
 
 	case "board.draw":
+		if !h.isModuleEnabled("builtin.whiteboard") {
+			return
+		}
 		var p map[string]any
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
 			return
@@ -1623,6 +1641,9 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		h.BroadcastChannelEvent(channelID, "board.draw", p, c.DeviceID)
 
 	case "board.clear":
+		if !h.isModuleEnabled("builtin.whiteboard") {
+			return
+		}
 		var p map[string]any
 		if err := json.Unmarshal(env.Payload, &p); err != nil || p == nil {
 			return
@@ -1635,6 +1656,9 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		h.BroadcastChannelEvent(channelID, "board.clear", p, "")
 
 	case "wb.upsert":
+		if !h.isModuleEnabled("builtin.whiteboard") {
+			return
+		}
 		var p struct {
 			ID       string          `json:"id"`
 			BoardID  string          `json:"board_id"`
@@ -1688,6 +1712,9 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		}, c.DeviceID)
 
 	case "wb.delete":
+		if !h.isModuleEnabled("builtin.whiteboard") {
+			return
+		}
 		var p struct {
 			ID      string `json:"id"`
 			BoardID string `json:"board_id"`
@@ -1702,6 +1729,9 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		h.BroadcastEvent("wb.delete", map[string]any{"id": p.ID, "board_id": p.BoardID, "from_user_id": c.UserID}, c.DeviceID)
 
 	case "wb.clear":
+		if !h.isModuleEnabled("builtin.whiteboard") {
+			return
+		}
 		var p struct {
 			BoardID string `json:"board_id"`
 		}
@@ -1713,6 +1743,9 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		h.BroadcastEvent("wb.clear", map[string]any{"board_id": p.BoardID, "from_user_id": c.UserID}, "")
 
 	case "wb.cursor":
+		if !h.isModuleEnabled("builtin.whiteboard") {
+			return
+		}
 		var p struct {
 			BoardID string  `json:"board_id"`
 			X       float64 `json:"x"`
@@ -1860,7 +1893,87 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			"user_id": c.UserID,
 		}, c.DeviceID)
 
+	case "voice.join":
+		var p struct {
+			ChannelID string `json:"channel_id"`
+			Muted     bool   `json:"muted"`
+			Deafened  bool   `json:"deafened"`
+			CamOn     bool   `json:"cam_on"`
+			ScreenOn  bool   `json:"screen_on"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err == nil && p.ChannelID != "" {
+			h.handleVoiceJoin(c, p.ChannelID, p.Muted, p.Deafened, p.CamOn, p.ScreenOn)
+		}
+
+	case "voice.leave":
+		var p struct {
+			ChannelID string `json:"channel_id"`
+		}
+		_ = json.Unmarshal(env.Payload, &p)
+		h.handleVoiceLeave(c, p.ChannelID)
+
+	case "voice.state":
+		var p struct {
+			Muted    bool `json:"muted"`
+			Deafened bool `json:"deafened"`
+			Speaking bool `json:"speaking"`
+			CamOn    bool `json:"cam_on"`
+			ScreenOn bool `json:"screen_on"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err == nil {
+			h.handleVoiceState(c, p.Muted, p.Deafened, p.Speaking, p.CamOn, p.ScreenOn)
+		}
+
+	case "voice.key_dist":
+		var p struct {
+			ChannelID     string `json:"channel_id"`
+			ToDeviceID    string `json:"to_device_id"`
+			Epoch         int    `json:"epoch"`
+			SealedKey     string `json:"sealed_key"`
+			Nonce         string `json:"nonce"`
+			RevokeOldKeys bool   `json:"revoke_old_keys"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err == nil {
+			h.handleVoiceKeyDist(c, p.ChannelID, p.ToDeviceID, p.Epoch, p.SealedKey, p.Nonce, p.RevokeOldKeys)
+		}
+
 	case "sfu.join":
+		if c.isMCPClient() || h.sfu == nil {
+			return
+		}
+		var p struct {
+			RoomID string `json:"room_id"`
+			SDP    string `json:"sdp"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil || p.RoomID == "" || p.SDP == "" {
+			return
+		}
+		ch, ok := h.resolveSFUChannel(c, p.RoomID)
+		if !ok {
+			h.SendToDevice(c.DeviceID, "sfu.error", map[string]any{
+				"room_id": p.RoomID,
+				"error":   "channel access denied",
+			})
+			return
+		}
+		answerSDP, peerCount, err := h.sfu.JoinWithLimit(p.RoomID, c.UserID, c.DeviceID, p.SDP, ch.MaxParticipants)
+		if err != nil {
+			h.SendToDevice(c.DeviceID, "sfu.error", map[string]any{
+				"room_id": p.RoomID,
+				"error":   err.Error(),
+			})
+			return
+		}
+		h.SendToDevice(c.DeviceID, "sfu.answer", map[string]any{
+			"room_id":    p.RoomID,
+			"sdp":        answerSDP,
+			"type":       "answer",
+			"peer_count": peerCount,
+		})
+		// Flush buffered ICE candidates and send follow-up renegotiation offer strictly AFTER sfu.answer.
+		h.sfu.OnJoinAnswerSent(p.RoomID, c.DeviceID)
+
+	case "sfu.offer":
 		if c.isMCPClient() || h.sfu == nil {
 			return
 		}
@@ -1878,7 +1991,7 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			})
 			return
 		}
-		answerSDP, peerCount, err := h.sfu.Join(p.RoomID, c.UserID, c.DeviceID, p.SDP)
+		answerSDP, err := h.sfu.HandleOffer(p.RoomID, c.DeviceID, p.SDP)
 		if err != nil {
 			h.SendToDevice(c.DeviceID, "sfu.error", map[string]any{
 				"room_id": p.RoomID,
@@ -1887,13 +2000,11 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			return
 		}
 		h.SendToDevice(c.DeviceID, "sfu.answer", map[string]any{
-			"room_id":    p.RoomID,
-			"sdp":        answerSDP,
-			"type":       "answer",
-			"peer_count": peerCount,
+			"room_id": p.RoomID,
+			"sdp":     answerSDP,
+			"type":    "answer",
 		})
-		// Flush buffered ICE candidates and send follow-up renegotiation offer strictly AFTER sfu.answer.
-		h.sfu.OnJoinAnswerSent(p.RoomID, c.DeviceID)
+		h.sfu.FlushPendingRenegotiation(p.RoomID, c.DeviceID)
 
 	case "sfu.answer":
 		if c.isMCPClient() || h.sfu == nil {
@@ -1942,16 +2053,31 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 	}
 }
 
-func (h *Hub) canAccessSFURoom(c *Client, roomID string) bool {
+func (h *Hub) resolveSFUChannel(c *Client, roomID string) (store.Channel, bool) {
 	if h.store == nil || c == nil || c.isMCPClient() {
-		return false
+		return store.Channel{}, false
+	}
+	if !strings.HasPrefix(roomID, "room_") {
+		return store.Channel{}, false
 	}
 	channelID := strings.TrimPrefix(roomID, "room_")
 	if channelID == "" {
-		return false
+		return store.Channel{}, false
+	}
+	ch, err := h.store.GetChannel(channelID)
+	if err != nil || ch.Kind == "dm" {
+		return store.Channel{}, false
 	}
 	allowed, err := h.store.CanUserAccessChannel(channelID, c.UserID, c.Role)
-	return err == nil && allowed
+	if err != nil || !allowed {
+		return store.Channel{}, false
+	}
+	return ch, true
+}
+
+func (h *Hub) canAccessSFURoom(c *Client, roomID string) bool {
+	_, ok := h.resolveSFUChannel(c, roomID)
+	return ok
 }
 
 func (h *Hub) sendPresenceSnapshot(c *Client) {

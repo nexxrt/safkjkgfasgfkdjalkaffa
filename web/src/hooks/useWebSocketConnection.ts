@@ -86,11 +86,14 @@ export interface UseWebSocketConnectionParams {
   restoreOutboxForUser: (userId: string) => void;
   flushOutbox: (ws: WebSocket | null) => void;
   markMessageDelivered: (msgId: string, seq?: number) => void;
+  reconcileDeliveredMessages?: (persisted: Array<{ message_id: string; seq?: number }>) => void;
   markMessageFailed: (msgId: string) => void;
   handleIncomingTyping: (channelId: string, userId: string, active: boolean) => void;
   clearPeerTyping: (channelId: string, userId: string) => void;
   handleIncomingCallSignal: (payload: Record<string, unknown>, sess: SessionData) => void;
   handleIncomingSfuEvent?: (eventType: string, payload: Record<string, unknown>) => void;
+  handleIncomingVoiceEvent?: (eventType: string, payload: Record<string, unknown>) => void;
+  handleModuleWsEvent?: (eventType: string, payload: Record<string, unknown>) => void;
   setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
   setMembers: React.Dispatch<React.SetStateAction<Member[]>>;
   setHasMoreByChannel: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
@@ -142,11 +145,14 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     restoreOutboxForUser,
     flushOutbox,
     markMessageDelivered,
+    reconcileDeliveredMessages,
     markMessageFailed,
     handleIncomingTyping,
     clearPeerTyping,
     handleIncomingCallSignal,
     handleIncomingSfuEvent,
+    handleIncomingVoiceEvent,
+    handleModuleWsEvent,
     setMessages,
     setMembers,
     setHasMoreByChannel,
@@ -352,10 +358,13 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     handleIncomingCallSignal,
     handleIncomingSfuEvent,
     handleIncomingTyping,
+    handleIncomingVoiceEvent,
+    handleModuleWsEvent,
     loadChannelMessages,
     markMessageDelivered,
     markMessageFailed,
     persistSession,
+    reconcileDeliveredMessages,
     refreshChannels,
     refreshMembers,
     restoreOutboxForUser,
@@ -371,10 +380,13 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     handleIncomingCallSignal,
     handleIncomingSfuEvent,
     handleIncomingTyping,
+    handleIncomingVoiceEvent,
+    handleModuleWsEvent,
     loadChannelMessages,
     markMessageDelivered,
     markMessageFailed,
     persistSession,
+    reconcileDeliveredMessages,
     refreshChannels,
     refreshMembers,
     restoreOutboxForUser,
@@ -476,6 +488,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
                 .map((r) => wsHandlersRef.current.decodeWireMessage(r, sess.bundle))
                 .filter(Boolean) as ChatMessage[];
               setMessages(decoded);
+              wsHandlersRef.current.reconcileDeliveredMessages?.(decoded);
               break;
             }
             case "msg.new": {
@@ -882,6 +895,25 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
               break;
             case "signal": {
               wsHandlersRef.current.handleIncomingCallSignal(p, sess);
+              break;
+            }
+            case "voice.snapshot":
+            case "voice.room_update":
+            case "voice.speaking":
+            case "voice.key_dist":
+            case "voice.evicted":
+            case "voice.error": {
+              wsHandlersRef.current.handleIncomingVoiceEvent?.(env.t, p);
+              break;
+            }
+            case "sfu.track_meta":
+            case "sfu.evicted": {
+              wsHandlersRef.current.handleIncomingSfuEvent?.(env.t, p);
+              break;
+            }
+            case "module.updated":
+            case "module.event": {
+              wsHandlersRef.current.handleModuleWsEvent?.(env.t, p);
               break;
             }
           }

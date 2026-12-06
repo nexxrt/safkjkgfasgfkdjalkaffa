@@ -6,6 +6,8 @@ import type { OutboxItem } from "@/lib/app-types";
 import { upsertOrderedChatMessage } from "@/lib/chat-message-order";
 import { filterOutboxForUser } from "@/lib/session-cleanup";
 
+const OUTBOX_ACK_TIMEOUT_MS = 15000;
+
 export interface UseOutboxAndSyncParams {
   wsRef: React.MutableRefObject<WebSocket | null>;
   forceReconnectRef: React.MutableRefObject<(() => void) | null>;
@@ -14,6 +16,13 @@ export interface UseOutboxAndSyncParams {
 
 /**
  * Manages persisted encrypted outbox queue, ACK delivery timers, and retries.
+ *
+ * Fixes false "failed" status (Kanban 198899c6):
+ * - Always clears ACK timer & removes from outbox on ACK, even when seq is 0 or arrives
+ *   before React commits the optimistic message state.
+ * - Tracks deliveredIdsRef so a late timeout or stale outbox entry can never flip an
+ *   already-persisted message back to "failed".
+ * - Reconciles outbox against server-loaded / synced messages via reconcileDeliveredMessages.
  */
 export function useOutboxAndSync({
   wsRef,
@@ -22,6 +31,7 @@ export function useOutboxAndSync({
 }: UseOutboxAndSyncParams) {
   const outboxRef = useRef<OutboxItem[]>([]);
   const ackTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const deliveredIdsRef = useRef<Set<string>>(new Set());
 
   const persistOutbox = useCallback((items: OutboxItem[]) => {
     outboxRef.current = items;
@@ -36,10 +46,17 @@ export function useOutboxAndSync({
     }
     ackTimersRef.current = {};
     outboxRef.current = [];
+    deliveredIdsRef.current.clear();
   }, []);
 
   const markMessageDelivered = useCallback(
     (msgId: string, seq?: number) => {
+      if (!msgId) return;
+      deliveredIdsRef.current.add(msgId);
+      if (deliveredIdsRef.current.size > 500) {
+        const first = deliveredIdsRef.current.values().next().value;
+        if (first) deliveredIdsRef.current.delete(first);
+      }
       if (ackTimersRef.current[msgId]) {
         clearTimeout(ackTimersRef.current[msgId]);
         delete ackTimersRef.current[msgId];
@@ -48,29 +65,77 @@ export function useOutboxAndSync({
       if (nextOutbox.length !== outboxRef.current.length) {
         persistOutbox(nextOutbox);
       }
-      if (seq && seq > 0) {
-        setMessages((prev) => {
-          const message = prev.find((item) => item.message_id === msgId);
-          if (!message) return prev;
+      setMessages((prev) => {
+        const message = prev.find((item) => item.message_id === msgId);
+        if (!message) return prev;
+        const resolvedSeq = seq && seq > 0 ? seq : message.seq;
+        if (resolvedSeq && resolvedSeq > 0) {
           return upsertOrderedChatMessage(prev, {
             ...message,
-            seq,
+            seq: resolvedSeq,
             delivery_status: "sent",
           });
-        });
+        }
+        return prev.map((item) =>
+          item.message_id === msgId ? { ...item, delivery_status: "sent" } : item,
+        );
+      });
+    },
+    [persistOutbox, setMessages],
+  );
+
+  const reconcileDeliveredMessages = useCallback(
+    (persisted: Array<{ message_id: string; seq?: number }>) => {
+      if (!persisted || persisted.length === 0) return;
+      const deliveredMap = new Map<string, number>();
+      for (const m of persisted) {
+        if (m.message_id) {
+          deliveredMap.set(m.message_id, m.seq ?? 0);
+          deliveredIdsRef.current.add(m.message_id);
+          if (ackTimersRef.current[m.message_id]) {
+            clearTimeout(ackTimersRef.current[m.message_id]);
+            delete ackTimersRef.current[m.message_id];
+          }
+        }
       }
+      const nextOutbox = outboxRef.current.filter((it) => !deliveredMap.has(it.message_id));
+      if (nextOutbox.length !== outboxRef.current.length) {
+        persistOutbox(nextOutbox);
+      }
+      setMessages((prev) => {
+        let changed = false;
+        const next = prev.map((m) => {
+          const serverSeq = deliveredMap.get(m.message_id);
+          if (serverSeq === undefined) return m;
+          if (m.delivery_status !== "sent" || (serverSeq > 0 && m.seq !== serverSeq)) {
+            changed = true;
+            return {
+              ...m,
+              seq: serverSeq > 0 ? serverSeq : m.seq,
+              delivery_status: "sent" as const,
+            };
+          }
+          return m;
+        });
+        return changed ? next : prev;
+      });
     },
     [persistOutbox, setMessages],
   );
 
   const markMessageFailed = useCallback(
     (msgId: string) => {
+      if (deliveredIdsRef.current.has(msgId)) return;
       if (ackTimersRef.current[msgId]) {
         clearTimeout(ackTimersRef.current[msgId]);
         delete ackTimersRef.current[msgId];
       }
       setMessages((prev) =>
-        prev.map((m) => (m.message_id === msgId ? { ...m, delivery_status: "failed" } : m)),
+        prev.map((m) =>
+          m.message_id === msgId && m.delivery_status !== "sent"
+            ? { ...m, delivery_status: "failed" }
+            : m,
+        ),
       );
     },
     [setMessages],
@@ -78,24 +143,34 @@ export function useOutboxAndSync({
 
   const sendOutboxItemOverWs = useCallback(
     (ws: WebSocket | null, item: OutboxItem) => {
+      if (deliveredIdsRef.current.has(item.message_id)) {
+        const cleaned = outboxRef.current.filter((it) => it.message_id !== item.message_id);
+        if (cleaned.length !== outboxRef.current.length) persistOutbox(cleaned);
+        return;
+      }
       if (ackTimersRef.current[item.message_id]) {
         clearTimeout(ackTimersRef.current[item.message_id]);
       }
       setMessages((prev) =>
-        prev.map((m) => (m.message_id === item.message_id ? { ...m, delivery_status: "sending" } : m)),
+        prev.map((m) =>
+          m.message_id === item.message_id && m.delivery_status !== "sent"
+            ? { ...m, delivery_status: "sending" }
+            : m,
+        ),
       );
       ackTimersRef.current[item.message_id] = setTimeout(() => {
         delete ackTimersRef.current[item.message_id];
+        if (deliveredIdsRef.current.has(item.message_id)) return;
         if (outboxRef.current.some((x) => x.message_id === item.message_id)) {
           setMessages((prev) =>
             prev.map((m) =>
-              m.message_id === item.message_id && m.delivery_status === "sending"
+              m.message_id === item.message_id && m.delivery_status === "sending" && (!m.seq || m.seq <= 0)
                 ? { ...m, delivery_status: "failed" }
                 : m,
             ),
           );
         }
-      }, 6000);
+      }, OUTBOX_ACK_TIMEOUT_MS);
       if (ws && ws.readyState === WebSocket.OPEN) {
         try {
           ws.send(
@@ -118,7 +193,7 @@ export function useOutboxAndSync({
         }
       }
     },
-    [setMessages],
+    [persistOutbox, setMessages],
   );
 
   const flushOutbox = useCallback(
@@ -133,6 +208,7 @@ export function useOutboxAndSync({
 
   const retryOutboxMessage = useCallback(
     (msgId: string) => {
+      if (deliveredIdsRef.current.has(msgId)) return;
       const item = outboxRef.current.find((x) => x.message_id === msgId);
       if (!item) return;
       const ws = wsRef.current;
@@ -159,48 +235,48 @@ export function useOutboxAndSync({
   const restoreOutboxForUser = useCallback(
     (userId: string) => {
       try {
-        const rawOutbox = localStorage.getItem("hc_outbox_v1");
-        if (!rawOutbox) return;
-        const parsed = JSON.parse(rawOutbox) as OutboxItem[];
-        const mine = Array.isArray(parsed) ? filterOutboxForUser(parsed.filter(Boolean), userId) : [];
-        if (mine.length > 0) {
-          outboxRef.current = mine;
+        const raw = localStorage.getItem("hc_outbox_v1");
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        const filtered = filterOutboxForUser(Array.isArray(parsed) ? parsed : [], userId);
+        persistOutbox(filtered);
+        if (filtered.length > 0) {
           setMessages((prev) => {
-            const byId = new Map(prev.map((m) => [m.message_id, m]));
-            for (const item of mine) {
-              if (!byId.has(item.message_id)) {
-                byId.set(item.message_id, {
-                  seq: 0,
-                  message_id: item.message_id,
-                  channel_id: item.channel_id,
-                  sender_user_id: item.sender_user_id,
-                  sender_device_id: item.sender_device_id,
-                  key_epoch: item.key_epoch,
-                  text: item.text,
-                  reply_to: item.reply_to,
-                  created_at: item.created_at,
-                  silent: item.silent,
-                  delivery_status: "sending",
-                });
-              }
+            const existing = new Set(prev.map((m) => m.message_id));
+            const restored: ChatMessage[] = [];
+            for (const item of filtered) {
+              if (existing.has(item.message_id) || deliveredIdsRef.current.has(item.message_id)) continue;
+              restored.push({
+                seq: 0,
+                message_id: item.message_id,
+                channel_id: item.channel_id,
+                sender_user_id: item.sender_user_id,
+                sender_device_id: item.sender_device_id || "",
+                key_epoch: item.key_epoch,
+                created_at: item.created_at,
+                text: item.text,
+                reply_to: item.reply_to,
+                delivery_status: "failed",
+              });
             }
-            return Array.from(byId.values()).sort(
-              (a, b) =>
-                (a.seq || Number.MAX_SAFE_INTEGER) - (b.seq || Number.MAX_SAFE_INTEGER) ||
-                a.created_at - b.created_at,
-            );
+            return restored.length > 0 ? [...prev, ...restored] : prev;
           });
         }
-      } catch {}
+      } catch {
+        persistOutbox([]);
+      }
     },
-    [setMessages],
+    [persistOutbox, setMessages],
   );
 
   return {
     outboxRef,
+    ackTimersRef,
+    deliveredIdsRef,
     persistOutbox,
     clearOutbox,
     markMessageDelivered,
+    reconcileDeliveredMessages,
     markMessageFailed,
     sendOutboxItemOverWs,
     flushOutbox,

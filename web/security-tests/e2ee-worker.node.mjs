@@ -372,3 +372,35 @@ test('rejects an invalid key request id and zeroes the rejected key bytes', asyn
     message.kind === 'transformError' && message.code === 'key_import_failed' && message.fatal === true,
   ));
 });
+
+test('supports bounded overlap grace on member-join key rotation and immediate revocation on leave', async () => {
+  const senderOld = createWorker();
+  const receiver = createWorker();
+  const nextKey = Uint8Array.from({ length: 32 }, (_, i) => 100 + i);
+  await setKey(senderOld, 'join-epoch-1', roomKey);
+  await setKey(receiver, 'join-epoch-1', roomKey);
+
+  // Encrypt an in-flight frame under epoch 1 before receiver rotates with grace window.
+  const [inFlightOld] = await transform(senderOld, 'encode', [frame(undefined, 91)]);
+
+  // Rotate receiver with 5000ms overlap grace (member join) -> in-flight epoch 1 frame STILL decrypts!
+  const nextKeyCopy1 = Array.from(nextKey);
+  await receiver.send({ kind: 'setKey', keyBytes: nextKeyCopy1, requestId: 'join-epoch-2', graceMs: 5000 });
+  const decGrace = await transform(receiver, 'decode', [{ ...inFlightOld, data: inFlightOld.data.slice(0) }]);
+  assert.equal(decGrace.length, 1);
+
+  // Rotate receiver with revokeOldKeys: true (member leave) -> epoch 1 frame MUST fail closed immediately!
+  const keyEpoch3 = Uint8Array.from({ length: 32 }, (_, i) => 200 - i);
+  const keyEpoch3Copy = Array.from(keyEpoch3);
+  await receiver.send({ kind: 'setKey', keyBytes: keyEpoch3Copy, requestId: 'leave-epoch-3', revokeOldKeys: true });
+  const decRevoked = await transform(receiver, 'decode', [{ ...inFlightOld, data: inFlightOld.data.slice(0) }]);
+  assert.equal(decRevoked.length, 0);
+
+  // Also verify firstFrameTransformed re-emits for the new requestId after rotation!
+  const senderNew = createWorker();
+  await setKey(senderNew, 'leave-epoch-3', keyEpoch3);
+  const [freshFrame] = await transform(senderNew, 'encode', [frame(undefined, 92)]);
+  const decFresh = await transform(receiver, 'decode', [freshFrame]);
+  assert.equal(decFresh.length, 1);
+  assert.ok(receiver.messages.some((m) => m.kind === 'firstFrameTransformed' && m.requestId === 'leave-epoch-3'));
+});
