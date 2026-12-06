@@ -68,7 +68,7 @@
 
 ## Phase Progress
 - [x] Step 0: Audit git state, toolchains, Kanban tasks, compliance, and CI/CD; create `feat/hypercord-v2-roadmap` from `origin/main`
-- [ ] Phase 1: MCP UX v2, WS bots, slash-commands, and `handlers.go` refactor
+- [x] Phase 1: MCP UX v2, WS bots, slash-commands, and `handlers.go` refactor
 - [ ] Phase 2: Security hardening, PQC/CNSA crypto, Passkeys, Safety Numbers, Tamagotchi charts/hard-hat/SSH counter
 - [ ] Phase 3: Chat features, viewport read receipts, file progress, E2EE search, Kanban extensions, File v3
 - [ ] Phase 4: Next-gen calls (RNNoise, PTT, Media E2EE) & embedded Go-SFU

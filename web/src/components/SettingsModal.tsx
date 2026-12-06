@@ -150,6 +150,7 @@ export function SettingsModal({
   members = [],
   channels = [],
   onGrantBotRoomKeys,
+  onGrantMcpKeyRoomKeys,
   onMembersChanged,
   onReissueRoomKey,
   onLogout,
@@ -169,6 +170,7 @@ export function SettingsModal({
   members?: AdminMemberOption[];
   channels?: AdminChannelOption[];
   onGrantBotRoomKeys?: (botUserId: string, identityPubkeyB64: string) => Promise<number>;
+  onGrantMcpKeyRoomKeys?: (keyId: string, e2eePubkeyB64: string) => Promise<number>;
   onMembersChanged?: () => Promise<void> | void;
   onReissueRoomKey: () => Promise<void>;
   onLogout: () => void;
@@ -1664,6 +1666,7 @@ export function SettingsModal({
                 members={members}
                 channels={channels}
                 isOpen={isOpen}
+                onGrantMcpKeyRoomKeys={onGrantMcpKeyRoomKeys}
               />
             )}
 

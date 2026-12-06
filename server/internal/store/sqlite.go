@@ -379,6 +379,15 @@ CREATE TABLE IF NOT EXISTS mcp_api_keys (
 
 CREATE INDEX IF NOT EXISTS idx_mcp_keys_owner ON mcp_api_keys(owner_user_id);
 CREATE INDEX IF NOT EXISTS idx_mcp_keys_bot ON mcp_api_keys(bot_id);
+
+CREATE TABLE IF NOT EXISTS mcp_key_room_keys (
+  key_id             TEXT NOT NULL REFERENCES mcp_api_keys(key_id) ON DELETE CASCADE,
+  epoch              INTEGER NOT NULL,
+  encrypted_room_key TEXT NOT NULL,
+  granted_by         TEXT NOT NULL,
+  created_at         INTEGER NOT NULL,
+  PRIMARY KEY (key_id, epoch)
+);
 `
 	if _, err := s.DB.Exec(schema); err != nil {
 		return err
@@ -409,6 +418,8 @@ CREATE INDEX IF NOT EXISTS idx_mcp_keys_bot ON mcp_api_keys(bot_id);
 		{"channels", "allowed_users", "TEXT NOT NULL DEFAULT '[]'"},
 		{"whiteboard_elements", "board_id", "TEXT NOT NULL DEFAULT 'default'"},
 		{"kanban_tasks", "updated_by", "TEXT NOT NULL DEFAULT ''"},
+		{"mcp_api_keys", "e2ee_pubkey", "BLOB"},
+		{"bots", "has_client_e2ee_key", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, migration := range migrations {
 		if err := s.ensureColumn(migration.table, migration.column, migration.definition); err != nil {
@@ -1319,6 +1330,33 @@ func (s *Store) GetMessageChannelID(messageID string) (string, error) {
 		return "", ErrNotFound
 	}
 	return channelID, err
+}
+
+func (s *Store) GetMessageByID(messageID string) (Message, error) {
+	var m Message
+	var edited, exp sql.NullInt64
+	var deleted, pinned int
+	err := s.DB.QueryRow(
+		`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, expires_at
+		 FROM messages WHERE message_id = ?`, messageID,
+	).Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &edited, &deleted, &pinned, &exp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return m, ErrNotFound
+	}
+	if err != nil {
+		return m, err
+	}
+	if edited.Valid {
+		v := edited.Int64
+		m.EditedAt = &v
+	}
+	if exp.Valid {
+		v := exp.Int64
+		m.ExpiresAt = &v
+	}
+	m.Deleted = deleted != 0
+	m.Pinned = pinned != 0
+	return m, nil
 }
 
 // withMessageChannelAccess serializes the ACL check and a message mutation in

@@ -18,19 +18,20 @@ import (
 
 func botView(b store.Bot) map[string]any {
 	return map[string]any{
-		"bot_id":           b.BotID,
-		"user_id":          b.UserID,
-		"owner_user_id":    b.OwnerUserID,
-		"username":         b.Username,
-		"display_name":     b.DisplayName,
-		"description":      b.Description,
-		"avatar_color":     b.AvatarColor,
-		"identity_pubkey":  base64.RawURLEncoding.EncodeToString(b.IdentityPubkey),
-		"enabled":          b.Enabled,
-		"allowed_channels": b.AllowedChannels,
-		"scopes":           b.Scopes,
-		"created_at":       b.CreatedAt,
-		"updated_at":       b.UpdatedAt,
+		"bot_id":              b.BotID,
+		"user_id":             b.UserID,
+		"owner_user_id":       b.OwnerUserID,
+		"username":            b.Username,
+		"display_name":        b.DisplayName,
+		"description":         b.Description,
+		"avatar_color":        b.AvatarColor,
+		"identity_pubkey":     base64.RawURLEncoding.EncodeToString(b.IdentityPubkey),
+		"has_client_e2ee_key": b.HasClientE2EEKey,
+		"enabled":             b.Enabled,
+		"allowed_channels":    b.AllowedChannels,
+		"scopes":              b.Scopes,
+		"created_at":          b.CreatedAt,
+		"updated_at":          b.UpdatedAt,
 	}
 }
 
@@ -86,11 +87,13 @@ func (s *Server) CreateBot(ownerUserID string, p CreateBotParams) (store.Bot, st
 		return store.Bot{}, "", err
 	}
 	var idPub []byte
+	hasClientE2EEKey := false
 	if strings.TrimSpace(p.IdentityPubkey) != "" {
 		idPub, err = decodeB64Any(strings.TrimSpace(p.IdentityPubkey))
 		if err != nil || len(idPub) != 32 {
 			return store.Bot{}, "", fmt.Errorf("%w: identity_pubkey must decode to 32 bytes", errInvalidParams)
 		}
+		hasClientE2EEKey = true
 	} else {
 		priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 		if err != nil {
@@ -137,19 +140,20 @@ func (s *Server) CreateBot(ownerUserID string, p CreateBotParams) (store.Bot, st
 		allowedChans = []string{}
 	}
 	b := store.Bot{
-		BotID:           botID,
-		UserID:          userID,
-		OwnerUserID:     ownerUserID,
-		Username:        username,
-		DisplayName:     disp,
-		Description:     desc,
-		AvatarColor:     avCol,
-		IdentityPubkey:  idPub,
-		Enabled:         true,
-		AllowedChannels: allowedChans,
-		Scopes:          scopes,
-		CreatedAt:       now,
-		UpdatedAt:       now,
+		BotID:            botID,
+		UserID:           userID,
+		OwnerUserID:      ownerUserID,
+		Username:         username,
+		DisplayName:      disp,
+		Description:      desc,
+		AvatarColor:      avCol,
+		IdentityPubkey:   idPub,
+		HasClientE2EEKey: hasClientE2EEKey,
+		Enabled:          true,
+		AllowedChannels:  allowedChans,
+		Scopes:           scopes,
+		CreatedAt:        now,
+		UpdatedAt:        now,
 	}
 	k := store.MCPAPIKey{
 		KeyID:           uuid.NewString(),

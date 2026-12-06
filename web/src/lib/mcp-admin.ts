@@ -1,3 +1,6 @@
+import { x25519 } from "@noble/curves/ed25519.js";
+import { b64uEncode, randomBytes } from "./crypto";
+
 export const ALL_MCP_SCOPES = [
   "kanban:read",
   "kanban:write",
@@ -151,6 +154,7 @@ export interface MCPAPIKeyRecord {
   bot_id?: string;
   scopes: string[];
   allowed_channels: string[];
+  e2ee_pubkey?: string;
   created_by: string;
   created_at: number;
   expires_at?: number;
@@ -167,6 +171,7 @@ export interface BotRecord {
   description: string;
   avatar_color: string;
   identity_pubkey: string;
+  has_client_e2ee_key?: boolean;
   enabled: boolean;
   allowed_channels: string[];
   scopes: string[];
@@ -233,6 +238,7 @@ export interface CreateMCPKeyInput {
   scopes: readonly string[];
   allowedChannels?: readonly string[];
   expiresInHours?: number | null;
+  e2eePubkey?: string;
 }
 
 export interface CreateMCPKeyPayload {
@@ -241,6 +247,7 @@ export interface CreateMCPKeyPayload {
   scopes: MCPScope[];
   allowed_channels: string[];
   expires_in_hours?: number;
+  e2ee_pubkey?: string;
 }
 
 export function buildCreateMCPKeyPayload(
@@ -296,6 +303,10 @@ export function buildCreateMCPKeyPayload(
       return { ok: false, error: "Срок действия должен быть целым числом от 1 до 87600 часов." };
     }
     payload.expires_in_hours = hrs;
+  }
+  const e2eePub = (input.e2eePubkey ?? "").trim();
+  if (e2eePub) {
+    payload.e2ee_pubkey = e2eePub;
   }
 
   return { ok: true, payload };
@@ -463,32 +474,53 @@ export function formatUnixTimestamp(ts?: number): string {
   }
 }
 
+/** Generate a fresh client-side X25519 keypair purely in browser memory (private seed never leaves the client). */
+export function generateLocalMcpE2EEKeypair(): { seedB64: string; pubkeyB64: string } {
+  const seed = randomBytes(32);
+  const pub = x25519.getPublicKey(seed);
+  return {
+    seedB64: b64uEncode(seed),
+    pubkeyB64: b64uEncode(pub),
+  };
+}
+
+/** Combine a standard server API key (`hcmcp_<id>_<secret>`) with a local-only X25519 seed into a 1-token Zero-Knowledge bundle (`hcmcp2_...`). */
+export function buildCompositeMcpKey(authApiKey: string, seedB64: string): string {
+  const cleanAuth = authApiKey.trim();
+  const cleanSeed = seedB64.trim();
+  if (!cleanAuth || !cleanSeed) return cleanAuth;
+  if (cleanAuth.startsWith("hcmcp_")) {
+    return `hcmcp2_${cleanAuth.slice("hcmcp_".length)}.${cleanSeed}`;
+  }
+  return `${cleanAuth}.${cleanSeed}`;
+}
+
+export function scopesIncludeChat(scopes: readonly string[]): boolean {
+  return scopes.includes("chat:read") || scopes.includes("chat:write");
+}
+
 export function buildMcpConnectionSnippets(
   origin: string,
   apiKey: string,
-): { curlCmd: string; powershellCmd: string; stdioConfigJson: string } {
+  compositeE2EEKey?: string,
+): {
+  httpConfigJson: string;
+  stdioConfigJson: string;
+  kanbanBotEnv: string;
+  curlCmd: string;
+  powershellCmd: string;
+} {
   const cleanOrigin = origin.replace(/\/+$/, "") || "http://127.0.0.1:8080";
   const endpoint = `${cleanOrigin}/mcp`;
-  const curlCmd = [
-    `curl -X POST "${endpoint}" \\`,
-    `  -H "Authorization: Bearer ${apiKey}" \\`,
-    `  -H "Content-Type: application/json" \\`,
-    `  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`,
-  ].join("\n");
+  const localKey = compositeE2EEKey?.trim() || apiKey;
 
-  const powershellCmd = [
-    `$headers = @{ Authorization = "Bearer ${apiKey}"; "Content-Type" = "application/json" }`,
-    `Invoke-RestMethod -Method Post -Uri "${endpoint}" -Headers $headers -Body '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`,
-  ].join("\n");
-
-  const stdioConfigJson = JSON.stringify(
+  const httpConfigJson = JSON.stringify(
     {
       mcpServers: {
         hypercord: {
-          command: "/app/hypercord-mcp",
-          env: {
-            HYPERCORD_URL: cleanOrigin,
-            HYPERCORD_MCP_API_KEY: apiKey,
+          url: endpoint,
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
           },
         },
       },
@@ -497,5 +529,38 @@ export function buildMcpConnectionSnippets(
     2,
   );
 
-  return { curlCmd, powershellCmd, stdioConfigJson };
+  const stdioConfigJson = JSON.stringify(
+    {
+      mcpServers: {
+        hypercord: {
+          command: "hypercord-mcp",
+          env: {
+            HYPERCORD_URL: cleanOrigin,
+            HYPERCORD_MCP_API_KEY: localKey,
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+
+  const kanbanBotEnv = [
+    `HYPERCORD_URL=${cleanOrigin}`,
+    `HYPERCORD_MCP_API_KEY=${localKey}`,
+  ].join("\n");
+
+  const curlCmd = [
+    `curl -X POST "${endpoint}" \\`,
+    `  -H "Authorization: Bearer ${apiKey}" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mcp_whoami","arguments":{}}}'`,
+  ].join("\n");
+
+  const powershellCmd = [
+    `$headers = @{ Authorization = "Bearer ${apiKey}"; "Content-Type" = "application/json" }`,
+    `Invoke-RestMethod -Method Post -Uri "${endpoint}" -Headers $headers -Body '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mcp_whoami","arguments":{}}}'`,
+  ].join("\n");
+
+  return { httpConfigJson, stdioConfigJson, kanbanBotEnv, curlCmd, powershellCmd };
 }

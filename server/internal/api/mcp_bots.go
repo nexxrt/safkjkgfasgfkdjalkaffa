@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"hypercord/server/internal/auth"
 	"hypercord/server/internal/mcp"
 	"hypercord/server/internal/store"
 )
@@ -40,6 +41,7 @@ func (s *Server) handleCreateMCPKey(w http.ResponseWriter, r *http.Request) {
 		Preset          string   `json:"preset"`
 		AllowedChannels []string `json:"allowed_channels"`
 		ExpiresInHours  int      `json:"expires_in_hours"`
+		E2EEPubkey      string   `json:"e2ee_pubkey"`
 	}
 	if err := decodeJSONBody(w, r, &req, 64*1024); err != nil {
 		writeJSONDecodeError(w, err)
@@ -49,7 +51,7 @@ func (s *Server) handleCreateMCPKey(w http.ResponseWriter, r *http.Request) {
 	if ownerID == "" {
 		ownerID = adminUserID
 	}
-	k, rawKey, err := s.mcp.CreateMCPKeyForUser(adminUserID, ownerID, req.Name, req.Scopes, req.Preset, req.AllowedChannels, req.ExpiresInHours)
+	k, rawKey, err := s.mcp.CreateMCPKeyForUserWithE2EE(adminUserID, ownerID, req.Name, req.Scopes, req.Preset, req.AllowedChannels, req.ExpiresInHours, req.E2EEPubkey)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
@@ -62,6 +64,121 @@ func (s *Server) handleCreateMCPKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"key":     k,
 		"api_key": rawKey,
+	})
+}
+
+func (s *Server) handleGrantMCPKeyRoomKeys(w http.ResponseWriter, r *http.Request) {
+	role, _ := r.Context().Value(ctxRole).(string)
+	if role != "admin" {
+		writeErr(w, http.StatusForbidden, "admin only")
+		return
+	}
+	adminUserID, _ := r.Context().Value(ctxUserID).(string)
+	keyID := strings.TrimSpace(r.PathValue("id"))
+	if keyID == "" {
+		writeErr(w, http.StatusBadRequest, "missing key id")
+		return
+	}
+	var req struct {
+		Keys []struct {
+			Epoch            int    `json:"epoch"`
+			EncryptedRoomKey string `json:"encrypted_room_key"`
+		} `json:"keys"`
+	}
+	if err := decodeJSONBody(w, r, &req, 256*1024); err != nil {
+		writeJSONDecodeError(w, err)
+		return
+	}
+	if len(req.Keys) == 0 || len(req.Keys) > 1000 {
+		writeErr(w, http.StatusBadRequest, "keys array is required")
+		return
+	}
+	now := time.Now().Unix()
+	toSave := make([]store.RoomKey, 0, len(req.Keys))
+	for _, entry := range req.Keys {
+		if entry.Epoch < 1 || strings.TrimSpace(entry.EncryptedRoomKey) == "" || len(entry.EncryptedRoomKey) > 4096 {
+			writeErr(w, http.StatusBadRequest, "invalid room key entry")
+			return
+		}
+		toSave = append(toSave, store.RoomKey{
+			Epoch:            entry.Epoch,
+			UserID:           keyID,
+			EncryptedRoomKey: entry.EncryptedRoomKey,
+			GrantedBy:        adminUserID,
+			CreatedAt:        now,
+		})
+	}
+	if err := s.store.SaveMCPKeyRoomKeys(keyID, toSave); err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeErr(w, http.StatusNotFound, "key not found")
+		case errors.Is(err, store.ErrConflict):
+			writeErr(w, http.StatusConflict, "key is revoked")
+		default:
+			writeErr(w, http.StatusInternalServerError, "db error")
+		}
+		return
+	}
+	s.hub.BroadcastEvent("room.key_updated", map[string]any{"granted_by": adminUserID, "key_id": keyID}, "")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key_id": keyID, "count": len(toSave)})
+}
+
+func (s *Server) handleCreateMCPWebSocketTicket(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.MCPEnabled {
+		writeErr(w, http.StatusNotFound, "mcp endpoint is disabled")
+		return
+	}
+	ip := auth.ClientIP(r)
+	if !s.auth.CheckMCPAuthFailureLimit(ip) {
+		writeErr(w, http.StatusTooManyRequests, "too many failed mcp authentication attempts")
+		return
+	}
+	rawKey := ""
+	if h := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(h, "Bearer ") {
+		rawKey = strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	} else {
+		rawKey = strings.TrimSpace(r.Header.Get("X-MCP-API-Key"))
+	}
+	if mcp.IsLeakedCompositeKey(rawKey) {
+		s.auth.RecordMCPAuthFailure(ip)
+		writeErr(w, http.StatusBadRequest, "composite E2EE key (hcmcp2_...) must not be sent directly over HTTP; strip the local E2EE seed before authenticating")
+		return
+	}
+	actor, err := s.mcp.AuthenticateKey(rawKey)
+	if err != nil {
+		s.auth.RecordMCPAuthFailure(ip)
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if !s.auth.AllowMCPRequest(ip, actor.KeyPrefix) {
+		writeErr(w, http.StatusTooManyRequests, "mcp rate limit exceeded")
+		return
+	}
+	if !actor.HasScope(mcp.ScopeChatRead) && !actor.HasScope(mcp.ScopeKanbanRead) && !actor.HasScope(mcp.ScopePlatformRead) && !actor.HasScope(mcp.ScopeWhiteboardRead) && !actor.HasScope(mcp.ScopeUsersRead) && !actor.HasScope(mcp.ScopeChannelsRead) {
+		writeErr(w, http.StatusForbidden, "at least one read scope is required for WebSocket subscription")
+		return
+	}
+	scopes := make([]string, 0, len(actor.Scopes))
+	for sc := range actor.Scopes {
+		scopes = append(scopes, sc)
+	}
+	allowedChans := make([]string, 0, len(actor.AllowedChannels))
+	for ch := range actor.AllowedChannels {
+		allowedChans = append(allowedChans, ch)
+	}
+	ticket, expiresAt, err := s.auth.NewMCPWebSocketTicket(actor.UserID, actor.DeviceID, actor.Role, actor.KeyID, scopes, allowedChans)
+	if err != nil {
+		if errors.Is(err, auth.ErrWSTicketRateLimited) {
+			writeErr(w, http.StatusTooManyRequests, "websocket ticket requested too frequently")
+		} else {
+			writeErr(w, http.StatusServiceUnavailable, "websocket ticket capacity unavailable")
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"ticket":     ticket,
+		"expires_at": expiresAt.Unix(),
+		"ws_path":    "/ws?ticket=" + ticket,
 	})
 }
 
@@ -84,24 +201,27 @@ func (s *Server) handleRevokeMCPKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
 	}
+	s.auth.RevokeWebSocketTicketsForMCPKey(id)
+	s.hub.DisconnectDevice("mcp-" + id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func botRESTView(b store.Bot) map[string]any {
 	return map[string]any{
-		"bot_id":           b.BotID,
-		"user_id":          b.UserID,
-		"owner_user_id":    b.OwnerUserID,
-		"username":         b.Username,
-		"display_name":     b.DisplayName,
-		"description":      b.Description,
-		"avatar_color":     b.AvatarColor,
-		"identity_pubkey":  base64.RawURLEncoding.EncodeToString(b.IdentityPubkey),
-		"enabled":          b.Enabled,
-		"allowed_channels": b.AllowedChannels,
-		"scopes":           b.Scopes,
-		"created_at":       b.CreatedAt,
-		"updated_at":       b.UpdatedAt,
+		"bot_id":              b.BotID,
+		"user_id":             b.UserID,
+		"owner_user_id":       b.OwnerUserID,
+		"username":            b.Username,
+		"display_name":        b.DisplayName,
+		"description":         b.Description,
+		"avatar_color":        b.AvatarColor,
+		"identity_pubkey":     base64.RawURLEncoding.EncodeToString(b.IdentityPubkey),
+		"has_client_e2ee_key": b.HasClientE2EEKey,
+		"enabled":             b.Enabled,
+		"allowed_channels":    b.AllowedChannels,
+		"scopes":              b.Scopes,
+		"created_at":          b.CreatedAt,
+		"updated_at":          b.UpdatedAt,
 	}
 }
 

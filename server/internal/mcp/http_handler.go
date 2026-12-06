@@ -48,6 +48,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rawKey := extractHeaderKey(r)
+	if IsLeakedCompositeKey(rawKey) {
+		if s.auth != nil {
+			s.auth.RecordMCPAuthFailure(ip)
+		}
+		if s.log != nil {
+			s.log.Warn("mcp.leaked_composite_key_rejected", "ip", ip, "key_prefix", safeKeyPrefix(rawKey))
+		}
+		writeHTTPJSONError(w, http.StatusBadRequest, "composite E2EE key (hcmcp2_...) must not be sent directly over HTTP; use hypercord-mcp local bridge which strips the E2EE seed locally, and revoke/rotate this key")
+		return
+	}
 	actor, err := s.authenticateKey(rawKey)
 	if err != nil {
 		if s.auth != nil {
@@ -92,7 +102,50 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
+	if req.Method == "initialize" {
+		if m, ok := resp.Result.(map[string]any); ok {
+			if pv, ok := m["protocolVersion"].(string); ok && pv != "" {
+				w.Header().Set("MCP-Protocol-Version", pv)
+			}
+		}
+	}
 	writeRPCJSON(w, http.StatusOK, resp)
+}
+
+// IsLeakedCompositeKey detects a local composite E2EE key (hcmcp2_<id>_<secret>.<seed>)
+// mistakenly sent directly over HTTP to the server.
+func IsLeakedCompositeKey(rawKey string) bool {
+	k := strings.TrimSpace(rawKey)
+	if k == "" {
+		return false
+	}
+	if strings.HasPrefix(k, "hcmcp2_") {
+		return true
+	}
+	return strings.HasPrefix(k, "hcmcp_") && strings.Contains(k, ".")
+}
+
+func safeKeyPrefix(rawKey string) string {
+	k := strings.TrimSpace(rawKey)
+	if dot := strings.IndexByte(k, '.'); dot >= 0 {
+		k = k[:dot]
+	}
+	parts := strings.SplitN(k, "_", 3)
+	if len(parts) >= 2 {
+		return parts[0] + "_" + parts[1]
+	}
+	if len(k) > 12 {
+		return k[:12]
+	}
+	return k
+}
+
+// AuthenticateKey validates an MCP API key header value and returns the resolved Actor.
+func (s *Server) AuthenticateKey(rawKey string) (*Actor, error) {
+	if IsLeakedCompositeKey(rawKey) {
+		return nil, errors.New("composite E2EE key must not be sent directly to the server")
+	}
+	return s.authenticateKey(rawKey)
 }
 
 // ParseRPCRequest strictly decodes a single JSON-RPC 2.0 object and rejects trailing data.

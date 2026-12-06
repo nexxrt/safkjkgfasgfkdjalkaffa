@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/google/uuid"
 
 	"hypercord/server/internal/e2ee"
@@ -121,6 +122,24 @@ func loadConfigFromEnv() (botConfig, error) {
 		return botConfig{}, errors.New("HYPERCORD_MCP_API_KEY is required")
 	}
 
+	identitySeedB64 := strings.TrimSpace(os.Getenv("BOT_IDENTITY_SEED"))
+	if strings.HasPrefix(apiKey, "hcmcp2_") {
+		dot := strings.IndexByte(apiKey, '.')
+		if dot <= len("hcmcp2_") || dot == len(apiKey)-1 {
+			return botConfig{}, errors.New("invalid hcmcp2 composite key format")
+		}
+		if identitySeedB64 == "" {
+			identitySeedB64 = apiKey[dot+1:]
+		}
+		apiKey = "hcmcp_" + apiKey[len("hcmcp2_"):dot]
+	} else if strings.HasPrefix(apiKey, "hcmcp_") && strings.Contains(apiKey, ".") {
+		dot := strings.IndexByte(apiKey, '.')
+		if identitySeedB64 == "" {
+			identitySeedB64 = apiKey[dot+1:]
+		}
+		apiKey = apiKey[:dot]
+	}
+
 	ch := strings.TrimPrefix(strings.TrimSpace(os.Getenv("KANBAN_LOG_CHANNEL")), "#")
 	if ch == "" {
 		ch = "kanban-log"
@@ -173,7 +192,7 @@ func loadConfigFromEnv() (botConfig, error) {
 		APIKey:          apiKey,
 		Channel:         ch,
 		DataDir:         dataDir,
-		IdentitySeedB64: strings.TrimSpace(os.Getenv("BOT_IDENTITY_SEED")),
+		IdentitySeedB64: identitySeedB64,
 		ManualRoomKey:   manualRK,
 		ManualRoomEpoch: epoch,
 		PollInterval:    time.Duration(pollSec) * time.Second,
@@ -767,6 +786,212 @@ func parseCLIArgs(args []string) (cliFlags, error) {
 	return parsed, nil
 }
 
+func (b *kanbanBot) fetchWSTicket(ctx context.Context) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.cfg.BaseURL+"/api/mcp/ws-ticket", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+b.cfg.APIKey)
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("ws-ticket HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var out struct {
+		Ticket string `json:"ticket"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil || strings.TrimSpace(out.Ticket) == "" {
+		return "", errors.New("empty ws ticket in server response")
+	}
+	return strings.TrimSpace(out.Ticket), nil
+}
+
+func (b *kanbanBot) buildWSURL(ticket string) (string, error) {
+	u, err := url.Parse(b.cfg.BaseURL)
+	if err != nil {
+		return "", err
+	}
+	if u.Scheme == "https" {
+		u.Scheme = "wss"
+	} else {
+		u.Scheme = "ws"
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/ws"
+	q := u.Query()
+	q.Set("ticket", ticket)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+// handleIncomingSlashCommand decrypts a real-time WS msg.new event locally and processes
+// supported bot slash commands (/task <title>, /kanban, /remind <text>, /help) Zero-Knowledge.
+func (b *kanbanBot) handleIncomingSlashCommand(ctx context.Context, payload json.RawMessage) {
+	var msg struct {
+		MessageID      string `json:"message_id"`
+		ChannelID      string `json:"channel_id"`
+		SenderUserID   string `json:"sender_user_id"`
+		SenderDeviceID string `json:"sender_device_id"`
+		KeyEpoch       int    `json:"key_epoch"`
+		Ciphertext     string `json:"ciphertext"`
+		Nonce          string `json:"nonce"`
+	}
+	if err := json.Unmarshal(payload, &msg); err != nil {
+		return
+	}
+	if msg.SenderDeviceID == b.deviceID || msg.Ciphertext == "" || msg.Nonce == "" {
+		return
+	}
+	if len(b.roomKey) != e2ee.KeySize || b.roomEpoch != msg.KeyEpoch {
+		if err := b.ensureRoomKey(ctx, true); err != nil || len(b.roomKey) != e2ee.KeySize || b.roomEpoch != msg.KeyEpoch {
+			return
+		}
+	}
+	body, err := e2ee.DecryptMessage(b.roomKey, msg.MessageID, msg.SenderDeviceID, msg.KeyEpoch, msg.Ciphertext, msg.Nonce)
+	if err != nil {
+		return
+	}
+	text, _ := body["text"].(string)
+	text = strings.TrimSpace(text)
+	if !strings.HasPrefix(text, "/") {
+		return
+	}
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return
+	}
+	cmd := strings.ToLower(fields[0])
+	argText := strings.TrimSpace(strings.TrimPrefix(text, fields[0]))
+
+	switch cmd {
+	case "/task":
+		if argText == "" {
+			_ = b.postEncryptedLog(ctx, msg.ChannelID, uuid.NewString(), "Использование: `/task <название задачи>` (опционально `[high|medium|low]`)")
+			return
+		}
+		prio := "medium"
+		lower := strings.ToLower(argText)
+		for _, p := range []string{"[high]", "[medium]", "[low]"} {
+			if strings.Contains(lower, p) {
+				prio = strings.Trim(p, "[]")
+				idx := strings.Index(lower, p)
+				argText = strings.TrimSpace(argText[:idx] + " " + argText[idx+len(p):])
+				break
+			}
+		}
+		if argText == "" {
+			return
+		}
+		var created struct {
+			Task kanbanTask `json:"task"`
+		}
+		if err := b.callTool(ctx, "kanban_create_task", map[string]any{
+			"title":    argText,
+			"priority": prio,
+		}, &created); err != nil {
+			b.log.Warn("slash /task failed", "err", err)
+			return
+		}
+		reply := fmt.Sprintf("✅ Задача создана: **%s** (приоритет: `%s`) • `#kanban:%s`", created.Task.Title, created.Task.Priority, created.Task.TaskID)
+		_ = b.postEncryptedLog(ctx, msg.ChannelID, uuid.NewString(), reply)
+
+	case "/kanban":
+		var list struct {
+			Columns map[string]int `json:"columns"`
+			Total   int            `json:"total"`
+		}
+		if err := b.callTool(ctx, "kanban_list_tasks", map[string]any{}, &list); err != nil {
+			return
+		}
+		reply := fmt.Sprintf("📋 **Kanban** (всего: %d) — К выполнению: %d | В работе: %d | На проверке: %d | Готово: %d",
+			list.Total, list.Columns["todo"], list.Columns["in_progress"], list.Columns["review"], list.Columns["done"])
+		_ = b.postEncryptedLog(ctx, msg.ChannelID, uuid.NewString(), reply)
+
+	case "/help":
+		reply := "🤖 **Команды бота:**\n• `/task <название> [high|medium|low]` — создать задачу в Kanban\n• `/kanban` — сводка по доске\n• `/remind <текст>` — быстрая заметка-напоминание"
+		_ = b.postEncryptedLog(ctx, msg.ChannelID, uuid.NewString(), reply)
+
+	case "/remind":
+		if argText == "" {
+			return
+		}
+		reply := fmt.Sprintf("⏰ Напоминание зафиксировано: **%s**", argText)
+		_ = b.postEncryptedLog(ctx, msg.ChannelID, uuid.NewString(), reply)
+	}
+}
+
+func (b *kanbanBot) subscribeWSOnce(ctx context.Context, trigger chan<- struct{}) error {
+	ticket, err := b.fetchWSTicket(ctx)
+	if err != nil {
+		return err
+	}
+	wsURL, err := b.buildWSURL(ticket)
+	if err != nil {
+		return err
+	}
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		return err
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "shutdown")
+	b.log.Info("connected to HyperCord event-driven WebSocket")
+
+	for {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			return err
+		}
+		var env struct {
+			Type    string          `json:"t"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(data, &env) != nil {
+			continue
+		}
+		switch env.Type {
+		case "ping":
+			_ = conn.Write(ctx, websocket.MessageText, []byte(`{"t":"pong"}`))
+		case "kanban.updated":
+			select {
+			case trigger <- struct{}{}:
+			default:
+			}
+		case "room.key_updated":
+			_ = b.ensureRoomKey(ctx, true)
+		case "msg.new":
+			b.handleIncomingSlashCommand(ctx, env.Payload)
+		}
+	}
+}
+
+func (b *kanbanBot) runWSLoop(ctx context.Context, trigger chan<- struct{}) {
+	backoff := 2 * time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		err := b.subscribeWSOnce(ctx, trigger)
+		if ctx.Err() != nil {
+			return
+		}
+		b.log.Warn("ws event stream disconnected; falling back to polling until reconnect", "err", err, "retry_in", backoff.String())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 30*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	cli, err := parseCLIArgs(os.Args[1:])
@@ -805,16 +1030,27 @@ func main() {
 		return
 	}
 
-	ticker := time.NewTicker(cfg.PollInterval)
+	wsTrigger := make(chan struct{}, 1)
+	go bot.runWSLoop(ctx, wsTrigger)
+
+	reconcileInterval := cfg.PollInterval
+	if reconcileInterval < 30*time.Second {
+		reconcileInterval = 30 * time.Second
+	}
+	ticker := time.NewTicker(reconcileInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			log.Info("shutting down hypercord-kanban-bot")
 			return
+		case <-wsTrigger:
+			if err := bot.pollOnce(ctx); err != nil {
+				log.Warn("ws-triggered sync failed", "err", err)
+			}
 		case <-ticker.C:
 			if err := bot.pollOnce(ctx); err != nil {
-				log.Warn("poll cycle failed", "err", err)
+				log.Warn("reconcile poll failed", "err", err)
 			}
 		}
 	}

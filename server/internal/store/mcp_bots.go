@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -165,6 +166,72 @@ func (s *Store) GetChannel(channelID string) (Channel, error) {
 	return c, err
 }
 
+// GetChannelByNameOrID resolves a channel by exact channel_id first, then by case-insensitive name (ignoring optional leading '#').
+func (s *Store) GetChannelByNameOrID(ref string) (Channel, error) {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return s.GetChannel("general")
+	}
+	if ch, err := s.GetChannel(trimmed); err == nil {
+		return ch, nil
+	}
+	cleanName := strings.TrimSpace(strings.TrimPrefix(trimmed, "#"))
+	if cleanName == "" {
+		return Channel{}, ErrNotFound
+	}
+	if ch, err := s.GetChannel(cleanName); err == nil {
+		return ch, nil
+	}
+	rows, err := s.DB.Query(`SELECT channel_id, name, created_by, created_at, allowed_users FROM channels`)
+	if err != nil {
+		return Channel{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c Channel
+		var rawAllowed string
+		if err := rows.Scan(&c.ChannelID, &c.Name, &c.CreatedBy, &c.CreatedAt, &rawAllowed); err != nil {
+			return Channel{}, err
+		}
+		if strings.EqualFold(strings.TrimSpace(c.Name), cleanName) {
+			c.AllowedUsers, err = decodeChannelAllowedUsers(rawAllowed)
+			return c, err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return Channel{}, err
+	}
+	return Channel{}, ErrNotFound
+}
+
+// GetUserByUsernameOrID resolves a user by exact user_id first, then by case-insensitive username (ignoring optional leading '@').
+func (s *Store) GetUserByUsernameOrID(ref string) (User, error) {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return User{}, ErrNotFound
+	}
+	if u, err := s.GetUserByID(trimmed); err == nil {
+		return u, nil
+	}
+	clean := strings.TrimSpace(strings.TrimPrefix(trimmed, "@"))
+	if clean == "" {
+		return User{}, ErrNotFound
+	}
+	if u, err := s.GetUserByUsername(clean); err == nil {
+		return u, nil
+	}
+	users, err := s.ListActiveUsers()
+	if err != nil {
+		return User{}, err
+	}
+	for _, u := range users {
+		if strings.EqualFold(u.Username, clean) || strings.EqualFold(u.DisplayName, clean) {
+			return u, nil
+		}
+	}
+	return User{}, ErrNotFound
+}
+
 // MCPAPIKey represents a scoped key for authenticating MCP calls without exposing key_hash in JSON.
 type MCPAPIKey struct {
 	KeyID           string   `json:"key_id"`
@@ -175,6 +242,8 @@ type MCPAPIKey struct {
 	BotID           string   `json:"bot_id,omitempty"`
 	Scopes          []string `json:"scopes"`
 	AllowedChannels []string `json:"allowed_channels"`
+	E2EEPubkey      []byte   `json:"-"`
+	E2EEPubkeyB64   string   `json:"e2ee_pubkey,omitempty"`
 	CreatedBy       string   `json:"created_by"`
 	CreatedAt       int64    `json:"created_at"`
 	ExpiresAt       *int64   `json:"expires_at,omitempty"`
@@ -216,10 +285,14 @@ func insertMCPAPIKeyWith(tx messageQueryExecutor, k MCPAPIKey) error {
 	if err != nil {
 		return err
 	}
+	var e2eePub any
+	if len(k.E2EEPubkey) > 0 {
+		e2eePub = k.E2EEPubkey
+	}
 	_, err = tx.Exec(
-		`INSERT INTO mcp_api_keys (key_id, name, key_prefix, key_hash, owner_user_id, bot_id, scopes_json, allowed_channels_json, created_by, created_at, expires_at, last_used_at, revoked_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		k.KeyID, k.Name, k.KeyPrefix, k.KeyHash, k.OwnerUserID, k.BotID, scopesJSON, chansJSON, k.CreatedBy, k.CreatedAt, k.ExpiresAt, k.LastUsedAt, k.RevokedAt,
+		`INSERT INTO mcp_api_keys (key_id, name, key_prefix, key_hash, owner_user_id, bot_id, scopes_json, allowed_channels_json, e2ee_pubkey, created_by, created_at, expires_at, last_used_at, revoked_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		k.KeyID, k.Name, k.KeyPrefix, k.KeyHash, k.OwnerUserID, k.BotID, scopesJSON, chansJSON, e2eePub, k.CreatedBy, k.CreatedAt, k.ExpiresAt, k.LastUsedAt, k.RevokedAt,
 	)
 	return err
 }
@@ -231,10 +304,11 @@ func (s *Store) CreateMCPAPIKey(k MCPAPIKey) error {
 func scanMCPAPIKey(row interface{ Scan(...any) error }) (MCPAPIKey, error) {
 	var k MCPAPIKey
 	var scopesJSON, chansJSON string
+	var e2eePub []byte
 	var exp, lastUsed, revoked sql.NullInt64
 	if err := row.Scan(
 		&k.KeyID, &k.Name, &k.KeyPrefix, &k.KeyHash, &k.OwnerUserID, &k.BotID,
-		&scopesJSON, &chansJSON, &k.CreatedBy, &k.CreatedAt, &exp, &lastUsed, &revoked,
+		&scopesJSON, &chansJSON, &e2eePub, &k.CreatedBy, &k.CreatedAt, &exp, &lastUsed, &revoked,
 	); err != nil {
 		return k, err
 	}
@@ -246,6 +320,10 @@ func scanMCPAPIKey(row interface{ Scan(...any) error }) (MCPAPIKey, error) {
 	k.AllowedChannels, err = decodeStringSliceJSON(chansJSON)
 	if err != nil {
 		return k, err
+	}
+	if len(e2eePub) > 0 {
+		k.E2EEPubkey = e2eePub
+		k.E2EEPubkeyB64 = base64.RawURLEncoding.EncodeToString(e2eePub)
 	}
 	if exp.Valid {
 		v := exp.Int64
@@ -264,7 +342,7 @@ func scanMCPAPIKey(row interface{ Scan(...any) error }) (MCPAPIKey, error) {
 
 func (s *Store) GetMCPAPIKeyByHash(hash string) (MCPAPIKey, error) {
 	k, err := scanMCPAPIKey(s.DB.QueryRow(
-		`SELECT key_id, name, key_prefix, key_hash, owner_user_id, bot_id, scopes_json, allowed_channels_json, created_by, created_at, expires_at, last_used_at, revoked_at
+		`SELECT key_id, name, key_prefix, key_hash, owner_user_id, bot_id, scopes_json, allowed_channels_json, e2ee_pubkey, created_by, created_at, expires_at, last_used_at, revoked_at
 		 FROM mcp_api_keys WHERE key_hash = ?`, hash,
 	))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -275,7 +353,7 @@ func (s *Store) GetMCPAPIKeyByHash(hash string) (MCPAPIKey, error) {
 
 func (s *Store) GetMCPAPIKeyByID(keyID string) (MCPAPIKey, error) {
 	k, err := scanMCPAPIKey(s.DB.QueryRow(
-		`SELECT key_id, name, key_prefix, key_hash, owner_user_id, bot_id, scopes_json, allowed_channels_json, created_by, created_at, expires_at, last_used_at, revoked_at
+		`SELECT key_id, name, key_prefix, key_hash, owner_user_id, bot_id, scopes_json, allowed_channels_json, e2ee_pubkey, created_by, created_at, expires_at, last_used_at, revoked_at
 		 FROM mcp_api_keys WHERE key_id = ?`, keyID,
 	))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -289,12 +367,12 @@ func (s *Store) ListMCPAPIKeys(ownerUserID string, includeAll bool) ([]MCPAPIKey
 	var err error
 	if includeAll {
 		rows, err = s.DB.Query(
-			`SELECT key_id, name, key_prefix, key_hash, owner_user_id, bot_id, scopes_json, allowed_channels_json, created_by, created_at, expires_at, last_used_at, revoked_at
+			`SELECT key_id, name, key_prefix, key_hash, owner_user_id, bot_id, scopes_json, allowed_channels_json, e2ee_pubkey, created_by, created_at, expires_at, last_used_at, revoked_at
 			 FROM mcp_api_keys ORDER BY created_at DESC`,
 		)
 	} else {
 		rows, err = s.DB.Query(
-			`SELECT key_id, name, key_prefix, key_hash, owner_user_id, bot_id, scopes_json, allowed_channels_json, created_by, created_at, expires_at, last_used_at, revoked_at
+			`SELECT key_id, name, key_prefix, key_hash, owner_user_id, bot_id, scopes_json, allowed_channels_json, e2ee_pubkey, created_by, created_at, expires_at, last_used_at, revoked_at
 			 FROM mcp_api_keys WHERE owner_user_id = ? ORDER BY created_at DESC`, ownerUserID,
 		)
 	}
@@ -313,8 +391,90 @@ func (s *Store) ListMCPAPIKeys(ownerUserID string, includeAll bool) ([]MCPAPIKey
 	return out, rows.Err()
 }
 
+// ListActiveE2EEMCPKeys returns active non-revoked, non-expired MCP keys that have a 32-byte E2EE pubkey.
+func (s *Store) ListActiveE2EEMCPKeys(now int64) ([]MCPAPIKey, error) {
+	rows, err := s.DB.Query(
+		`SELECT key_id, name, key_prefix, key_hash, owner_user_id, bot_id, scopes_json, allowed_channels_json, e2ee_pubkey, created_by, created_at, expires_at, last_used_at, revoked_at
+		 FROM mcp_api_keys
+		 WHERE revoked_at IS NULL
+		   AND (expires_at IS NULL OR expires_at > ?)
+		   AND e2ee_pubkey IS NOT NULL
+		   AND length(e2ee_pubkey) = 32
+		 ORDER BY created_at DESC`, now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]MCPAPIKey, 0)
+	for rows.Next() {
+		k, err := scanMCPAPIKey(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SaveMCPKeyRoomKeys(keyID string, keys []RoomKey) error {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var revoked sql.NullInt64
+	if err := tx.QueryRow(`SELECT revoked_at FROM mcp_api_keys WHERE key_id = ?`, keyID).Scan(&revoked); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if revoked.Valid {
+		return ErrConflict
+	}
+	for _, rk := range keys {
+		if _, err := tx.Exec(
+			`INSERT OR REPLACE INTO mcp_key_room_keys (key_id, epoch, encrypted_room_key, granted_by, created_at)
+			 VALUES (?, ?, ?, ?, ?)`,
+			keyID, rk.Epoch, rk.EncryptedRoomKey, rk.GrantedBy, rk.CreatedAt,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) GetMCPKeyRoomKeys(keyID string) ([]RoomKey, error) {
+	rows, err := s.DB.Query(
+		`SELECT epoch, encrypted_room_key, granted_by, created_at
+		 FROM mcp_key_room_keys WHERE key_id = ? ORDER BY epoch ASC`, keyID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]RoomKey, 0)
+	for rows.Next() {
+		var rk RoomKey
+		if err := rows.Scan(&rk.Epoch, &rk.EncryptedRoomKey, &rk.GrantedBy, &rk.CreatedAt); err != nil {
+			return nil, err
+		}
+		rk.UserID = keyID
+		out = append(out, rk)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) RevokeMCPAPIKey(keyID string, now int64) error {
-	res, err := s.DB.Exec(
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(
 		`UPDATE mcp_api_keys SET revoked_at = COALESCE(revoked_at, ?) WHERE key_id = ?`,
 		now, keyID,
 	)
@@ -328,7 +488,10 @@ func (s *Store) RevokeMCPAPIKey(keyID string, now int64) error {
 	if n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if _, err := tx.Exec(`DELETE FROM mcp_key_room_keys WHERE key_id = ?`, keyID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) TouchMCPAPIKey(keyID string, now int64) error {
@@ -338,19 +501,20 @@ func (s *Store) TouchMCPAPIKey(keyID string, now int64) error {
 
 // Bot represents a platform chatbot backed by a dedicated bot user and scoped API keys.
 type Bot struct {
-	BotID           string   `json:"bot_id"`
-	UserID          string   `json:"user_id"`
-	OwnerUserID     string   `json:"owner_user_id"`
-	Username        string   `json:"username"`
-	DisplayName     string   `json:"display_name"`
-	Description     string   `json:"description"`
-	AvatarColor     string   `json:"avatar_color"`
-	IdentityPubkey  []byte   `json:"-"`
-	Enabled         bool     `json:"enabled"`
-	AllowedChannels []string `json:"allowed_channels"`
-	Scopes          []string `json:"scopes"`
-	CreatedAt       int64    `json:"created_at"`
-	UpdatedAt       int64    `json:"updated_at"`
+	BotID            string   `json:"bot_id"`
+	UserID           string   `json:"user_id"`
+	OwnerUserID      string   `json:"owner_user_id"`
+	Username         string   `json:"username"`
+	DisplayName      string   `json:"display_name"`
+	Description      string   `json:"description"`
+	AvatarColor      string   `json:"avatar_color"`
+	IdentityPubkey   []byte   `json:"-"`
+	HasClientE2EEKey bool     `json:"has_client_e2ee_key"`
+	Enabled          bool     `json:"enabled"`
+	AllowedChannels  []string `json:"allowed_channels"`
+	Scopes           []string `json:"scopes"`
+	CreatedAt        int64    `json:"created_at"`
+	UpdatedAt        int64    `json:"updated_at"`
 }
 
 // BotPatch holds optional updates for UpdateBot.
@@ -434,9 +598,9 @@ func (s *Store) CreateBotAtomic(maxBots int, u User, d Device, b Bot, initialKey
 		return err
 	}
 	if _, err := tx.Exec(
-		`INSERT INTO bots (bot_id, user_id, owner_user_id, description, enabled, allowed_channels_json, scopes_json, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		b.BotID, b.UserID, b.OwnerUserID, b.Description, boolToInt(b.Enabled), chansJSON, scopesJSON, b.CreatedAt, b.UpdatedAt,
+		`INSERT INTO bots (bot_id, user_id, owner_user_id, description, enabled, has_client_e2ee_key, allowed_channels_json, scopes_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		b.BotID, b.UserID, b.OwnerUserID, b.Description, boolToInt(b.Enabled), boolToInt(b.HasClientE2EEKey), chansJSON, scopesJSON, b.CreatedAt, b.UpdatedAt,
 	); err != nil {
 		return err
 	}
@@ -448,16 +612,17 @@ func (s *Store) CreateBotAtomic(maxBots int, u User, d Device, b Bot, initialKey
 
 func scanBot(row interface{ Scan(...any) error }) (Bot, error) {
 	var b Bot
-	var enabled int
+	var enabled, hasClientKey int
 	var chansJSON, scopesJSON string
 	if err := row.Scan(
 		&b.BotID, &b.UserID, &b.OwnerUserID, &b.Username, &b.DisplayName,
-		&b.Description, &b.AvatarColor, &b.IdentityPubkey, &enabled,
+		&b.Description, &b.AvatarColor, &b.IdentityPubkey, &enabled, &hasClientKey,
 		&chansJSON, &scopesJSON, &b.CreatedAt, &b.UpdatedAt,
 	); err != nil {
 		return b, err
 	}
 	b.Enabled = enabled != 0
+	b.HasClientE2EEKey = hasClientKey != 0
 	var err error
 	b.AllowedChannels, err = decodeStringSliceJSON(chansJSON)
 	if err != nil {
@@ -472,7 +637,7 @@ func scanBot(row interface{ Scan(...any) error }) (Bot, error) {
 
 func getBotWith(q messageQueryExecutor, botID string) (Bot, error) {
 	b, err := scanBot(q.QueryRow(
-		`SELECT b.bot_id, b.user_id, b.owner_user_id, u.username, u.display_name, b.description, u.avatar_color, u.identity_pubkey, b.enabled, b.allowed_channels_json, b.scopes_json, b.created_at, b.updated_at
+		`SELECT b.bot_id, b.user_id, b.owner_user_id, u.username, u.display_name, b.description, u.avatar_color, u.identity_pubkey, b.enabled, b.has_client_e2ee_key, b.allowed_channels_json, b.scopes_json, b.created_at, b.updated_at
 		 FROM bots b
 		 JOIN users u ON u.user_id = b.user_id
 		 WHERE b.bot_id = ?`, botID,
@@ -489,7 +654,7 @@ func (s *Store) GetBot(botID string) (Bot, error) {
 
 func (s *Store) ListBots() ([]Bot, error) {
 	rows, err := s.DB.Query(
-		`SELECT b.bot_id, b.user_id, b.owner_user_id, u.username, u.display_name, b.description, u.avatar_color, u.identity_pubkey, b.enabled, b.allowed_channels_json, b.scopes_json, b.created_at, b.updated_at
+		`SELECT b.bot_id, b.user_id, b.owner_user_id, u.username, u.display_name, b.description, u.avatar_color, u.identity_pubkey, b.enabled, b.has_client_e2ee_key, b.allowed_channels_json, b.scopes_json, b.created_at, b.updated_at
 		 FROM bots b
 		 JOIN users u ON u.user_id = b.user_id
 		 ORDER BY b.created_at ASC`,
@@ -544,6 +709,7 @@ func (s *Store) UpdateBot(botID string, patch BotPatch, now int64) (Bot, error) 
 	}
 	if patch.IdentityPubkey != nil {
 		cur.IdentityPubkey = *patch.IdentityPubkey
+		cur.HasClientE2EEKey = len(cur.IdentityPubkey) == 32
 	}
 	cur.UpdatedAt = now
 
@@ -556,8 +722,8 @@ func (s *Store) UpdateBot(botID string, patch BotPatch, now int64) (Bot, error) 
 		return Bot{}, err
 	}
 	if _, err := tx.Exec(
-		`UPDATE bots SET description = ?, enabled = ?, allowed_channels_json = ?, scopes_json = ?, updated_at = ? WHERE bot_id = ?`,
-		cur.Description, boolToInt(cur.Enabled), chansJSON, scopesJSON, cur.UpdatedAt, botID,
+		`UPDATE bots SET description = ?, enabled = ?, has_client_e2ee_key = ?, allowed_channels_json = ?, scopes_json = ?, updated_at = ? WHERE bot_id = ?`,
+		cur.Description, boolToInt(cur.Enabled), boolToInt(cur.HasClientE2EEKey), chansJSON, scopesJSON, cur.UpdatedAt, botID,
 	); err != nil {
 		return Bot{}, err
 	}

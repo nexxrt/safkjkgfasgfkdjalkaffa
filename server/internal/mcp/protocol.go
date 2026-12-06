@@ -21,8 +21,10 @@ import (
 )
 
 const (
-	// ProtocolVersion is the supported MCP specification version.
+	// ProtocolVersion is the default supported MCP specification version.
 	ProtocolVersion = "2024-11-05"
+	// ProtocolVersionStreamable is the newer Streamable HTTP MCP specification version.
+	ProtocolVersionStreamable = "2025-03-26"
 	// MaxRequestBytes limits HTTP MCP request payloads to 256 KiB.
 	MaxRequestBytes int64 = 256 * 1024
 
@@ -109,12 +111,117 @@ func NewServer(
 		originAllowed: originAllowed,
 		tools:         make(map[string]ToolDef),
 	}
+	s.registerSelfTools()
 	s.registerKanbanTools()
 	s.registerUserTools()
 	s.registerChatTools()
 	s.registerBotTools()
 	s.registerPlatformTools()
 	return s
+}
+
+func (s *Server) registerSelfTools() {
+	s.registerTool(ToolDef{
+		Name:          "mcp_whoami",
+		Description:   "Inspect the authenticated MCP actor, scopes, channel allowlist, device_id, and available E2EE room-key epochs",
+		RequiredScope: "",
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+		Handler: func(ctx context.Context, actor *Actor, args map[string]any) (any, error) {
+			scopes := make([]string, 0, len(actor.Scopes))
+			for sc := range actor.Scopes {
+				scopes = append(scopes, sc)
+			}
+			sortStrings(scopes)
+			allowedChans := sliceFromSet(actor.AllowedChannels)
+			sortStrings(allowedChans)
+			if allowedChans == nil {
+				allowedChans = []string{}
+			}
+			keys, keyScope := s.loadActorRoomKeys(actor)
+			epochs := make([]int, 0, len(keys))
+			latestEpoch := 0
+			for _, rk := range keys {
+				epochs = append(epochs, rk.Epoch)
+				if rk.Epoch > latestEpoch {
+					latestEpoch = rk.Epoch
+				}
+			}
+			return map[string]any{
+				"key_id":           actor.KeyID,
+				"key_prefix":       actor.KeyPrefix,
+				"user_id":          actor.UserID,
+				"username":         actor.Username,
+				"role":             actor.Role,
+				"bot_id":           actor.BotID,
+				"device_id":        actor.DeviceID,
+				"is_bootstrap":     actor.IsBootstrap,
+				"scopes":           scopes,
+				"allowed_channels": allowedChans,
+				"e2ee_ready":       len(epochs) > 0,
+				"e2ee_key_scope":   keyScope,
+				"e2ee_epochs":      epochs,
+				"latest_epoch":     latestEpoch,
+			}, nil
+		},
+	})
+
+	s.registerTool(ToolDef{
+		Name:          "ws_create_ticket",
+		Description:   "Issue a single-use short-lived WebSocket ticket for real-time event-driven bot/MCP subscriptions (/ws?ticket=...)",
+		RequiredScope: "",
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+		Handler: func(ctx context.Context, actor *Actor, args map[string]any) (any, error) {
+			if s.auth == nil {
+				return nil, fmt.Errorf("websocket auth unavailable")
+			}
+			if !actor.HasScope(ScopeChatRead) && !actor.HasScope(ScopeKanbanRead) && !actor.HasScope(ScopePlatformRead) && !actor.HasScope(ScopeWhiteboardRead) && !actor.HasScope(ScopeUsersRead) && !actor.HasScope(ScopeChannelsRead) {
+				return nil, fmt.Errorf("%w: at least one read scope is required for WebSocket subscription", errForbidden)
+			}
+			scopes := make([]string, 0, len(actor.Scopes))
+			for sc := range actor.Scopes {
+				scopes = append(scopes, sc)
+			}
+			allowedChans := sliceFromSet(actor.AllowedChannels)
+			ticket, expiresAt, err := s.auth.NewMCPWebSocketTicket(actor.UserID, actor.DeviceID, actor.Role, actor.KeyID, scopes, allowedChans)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"ticket":     ticket,
+				"expires_at": expiresAt.Unix(),
+				"ws_path":    "/ws?ticket=" + ticket,
+			}, nil
+		},
+	})
+}
+
+func (s *Server) loadActorRoomKeys(actor *Actor) ([]store.RoomKey, string) {
+	if actor == nil || s.store == nil {
+		return nil, "none"
+	}
+	if actor.BotID == "" && actor.KeyID != "" && actor.KeyID != "bootstrap" {
+		if keyRooms, err := s.store.GetMCPKeyRoomKeys(actor.KeyID); err == nil && len(keyRooms) > 0 {
+			return keyRooms, "mcp_key"
+		}
+	}
+	if userRooms, err := s.store.GetRoomKeysForUser(actor.UserID); err == nil && len(userRooms) > 0 {
+		return userRooms, "user"
+	}
+	return nil, "none"
+}
+
+func sortStrings(items []string) {
+	for i := 1; i < len(items); i++ {
+		for j := i; j > 0 && items[j] < items[j-1]; j-- {
+			items[j], items[j-1] = items[j-1], items[j]
+		}
+	}
 }
 
 func (s *Server) registerTool(def ToolDef) {
@@ -162,17 +269,26 @@ func (s *Server) HandleRPC(ctx context.Context, actor *Actor, req Request, clien
 
 	switch req.Method {
 	case "initialize":
+		negotiated := ProtocolVersion
+		if len(req.Params) > 0 {
+			var p struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			}
+			if json.Unmarshal(req.Params, &p) == nil && p.ProtocolVersion == ProtocolVersionStreamable {
+				negotiated = ProtocolVersionStreamable
+			}
+		}
 		return &Response{
 			JSONRPC: "2.0",
 			ID:      normalizeRPCID(req.ID),
 			Result: map[string]any{
-				"protocolVersion": ProtocolVersion,
+				"protocolVersion": negotiated,
 				"capabilities": map[string]any{
 					"tools": map[string]any{"listChanged": false},
 				},
 				"serverInfo": map[string]any{
 					"name":    "hypercord-mcp",
-					"version": "2.0.0",
+					"version": "2.1.0",
 				},
 			},
 		}
@@ -222,10 +338,14 @@ func (s *Server) HandleRPC(ctx context.Context, actor *Actor, req Request, clien
 		}
 		if !s.toolPermitted(actor, def) {
 			s.audit(actor, params.Name, "denied_scope", clientIP)
+			msg := fmt.Sprintf("insufficient scope or admin role required: tool %q requires scope %q", def.Name, def.RequiredScope)
+			if def.AdminOnly {
+				msg += " (admin only)"
+			}
 			return &Response{
 				JSONRPC: "2.0",
 				ID:      normalizeRPCID(req.ID),
-				Error:   &RPCError{Code: codeForbidden, Message: "insufficient scope or admin role required"},
+				Error:   &RPCError{Code: codeForbidden, Message: msg},
 			}
 		}
 		res, err := def.Handler(ctx, actor, params.Arguments)

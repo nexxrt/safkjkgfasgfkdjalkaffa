@@ -53,6 +53,17 @@ func validKanbanPriority(prio string) bool {
 	}
 }
 
+func (s *Server) resolveAssigneeRef(raw string) (string, error) {
+	ref := strings.TrimSpace(raw)
+	if ref == "" {
+		return "", nil
+	}
+	if u, err := s.store.GetUserByUsernameOrID(ref); err == nil && !u.Disabled {
+		return u.UserID, nil
+	}
+	return ref, nil
+}
+
 func (s *Server) registerKanbanTools() {
 	s.registerTool(ToolDef{
 		Name:          "kanban_list_tasks",
@@ -225,6 +236,13 @@ func (s *Server) registerKanbanTools() {
 			if err != nil {
 				return nil, err
 			}
+			if assigneeID == "" {
+				assigneeID, _, err = optString(args, "assignee")
+				if err != nil {
+					return nil, err
+				}
+			}
+			assigneeID, _ = s.resolveAssigneeRef(assigneeID)
 			if ok, err := s.store.ValidateActiveAssignee(assigneeID); err != nil {
 				return nil, err
 			} else if !ok {

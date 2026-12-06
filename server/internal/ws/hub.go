@@ -28,14 +28,24 @@ type Envelope struct {
 	Payload json.RawMessage `json:"payload,omitempty"`
 }
 
+// ClientOptions restricts an MCP/bot WebSocket client to explicit scopes and channels.
+type ClientOptions struct {
+	MCPKeyID        string
+	AllowedChannels []string
+	Scopes          []string
+}
+
 type Client struct {
-	UserID   string
-	DeviceID string
-	Role     string
-	IsMobile bool
-	Active   bool
-	Conn     *websocket.Conn
-	Send     chan []byte
+	UserID          string
+	DeviceID        string
+	Role            string
+	IsMobile        bool
+	Active          bool
+	MCPKeyID        string
+	AllowedChannels map[string]struct{}
+	Scopes          map[string]struct{}
+	Conn            *websocket.Conn
+	Send            chan []byte
 
 	sendMu               sync.RWMutex
 	sendClosed           bool
@@ -45,6 +55,70 @@ type Client struct {
 	ephemeralRateTokens  float64
 	ephemeralRateUpdated time.Time
 	lastPong             atomic.Int64
+}
+
+func (c *Client) isMCPClient() bool {
+	return c != nil && c.MCPKeyID != ""
+}
+
+func (c *Client) hasScope(scope string) bool {
+	if !c.isMCPClient() {
+		return true
+	}
+	_, ok := c.Scopes[scope]
+	return ok
+}
+
+func (c *Client) allowsChannel(channelID string) bool {
+	if !c.isMCPClient() || len(c.AllowedChannels) == 0 {
+		return true
+	}
+	_, ok := c.AllowedChannels[channelID]
+	return ok
+}
+
+func (c *Client) allowsOutboundEvent(eventType string) bool {
+	if !c.isMCPClient() {
+		return true
+	}
+	switch {
+	case eventType == "signal":
+		return false
+	case strings.HasPrefix(eventType, "msg."), eventType == "typing", eventType == "fx.trigger":
+		return c.hasScope("chat:read")
+	case strings.HasPrefix(eventType, "kanban."):
+		return c.hasScope("kanban:read")
+	case strings.HasPrefix(eventType, "wb."):
+		return c.hasScope("whiteboard:read")
+	case eventType == "room.key_updated", eventType == "room.key_needed":
+		return c.hasScope("chat:read") || c.hasScope("platform:read")
+	case strings.HasPrefix(eventType, "channel."):
+		return c.hasScope("channels:read") || c.hasScope("chat:read")
+	case strings.HasPrefix(eventType, "presence"), strings.HasPrefix(eventType, "user."), strings.HasPrefix(eventType, "room.member"):
+		return c.hasScope("users:read") || c.hasScope("platform:read")
+	case strings.HasPrefix(eventType, "file."):
+		return c.hasScope("files:read")
+	case strings.HasPrefix(eventType, "media."):
+		return c.hasScope("chat:read") || c.hasScope("platform:read")
+	default:
+		return c.hasScope("platform:read")
+	}
+}
+
+func (c *Client) allowsInboundType(msgType string) bool {
+	if !c.isMCPClient() {
+		return true
+	}
+	switch msgType {
+	case "ping", "pong", "client.focus":
+		return true
+	case "msg.send", "msg.edit", "msg.delete", "msg.react", "msg.pin", "msg.todo.toggle", "msg.read", "typing":
+		return c.hasScope("chat:write")
+	case "fx.trigger":
+		return c.hasScope("fx:trigger")
+	default:
+		return false
+	}
 }
 
 func (c *Client) trySend(payload []byte) (sent, open bool) {
@@ -664,6 +738,10 @@ func (h *Hub) notifyOfflineCall(ctx context.Context, fromUserID, toUserID, callI
 }
 
 func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request, userID, deviceID, role string) {
+	h.HandleWSWithOptions(w, r, userID, deviceID, role, ClientOptions{})
+}
+
+func (h *Hub) HandleWSWithOptions(w http.ResponseWriter, r *http.Request, userID, deviceID, role string, opts ClientOptions) {
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		h.log.Warn("ws accept failed", "err", err)
@@ -671,14 +749,38 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request, userID, deviceID,
 	}
 	conn.SetReadLimit(512 * 1024)
 
+	var allowedChans map[string]struct{}
+	if len(opts.AllowedChannels) > 0 {
+		allowedChans = make(map[string]struct{}, len(opts.AllowedChannels))
+		for _, ch := range opts.AllowedChannels {
+			ch = strings.TrimSpace(ch)
+			if ch != "" {
+				allowedChans[ch] = struct{}{}
+			}
+		}
+	}
+	var scopeSet map[string]struct{}
+	if opts.MCPKeyID != "" {
+		scopeSet = make(map[string]struct{}, len(opts.Scopes))
+		for _, s := range opts.Scopes {
+			s = strings.TrimSpace(s)
+			if s != "" {
+				scopeSet[s] = struct{}{}
+			}
+		}
+	}
+
 	c := &Client{
-		UserID:   userID,
-		DeviceID: deviceID,
-		Role:     role,
-		IsMobile: isMobileUA(r.Header.Get("User-Agent")),
-		Active:   true,
-		Conn:     conn,
-		Send:     make(chan []byte, 64),
+		UserID:          userID,
+		DeviceID:        deviceID,
+		Role:            role,
+		IsMobile:        isMobileUA(r.Header.Get("User-Agent")),
+		Active:          opts.MCPKeyID == "",
+		MCPKeyID:        opts.MCPKeyID,
+		AllowedChannels: allowedChans,
+		Scopes:          scopeSet,
+		Conn:            conn,
+		Send:            make(chan []byte, 64),
 	}
 	c.lastPong.Store(time.Now().Unix())
 
@@ -689,8 +791,12 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request, userID, deviceID,
 	defer cancel()
 
 	go h.writeLoop(ctx, c)
-	h.sendPresenceSnapshot(c)
-	h.deliverPendingSignals(c)
+	if c.allowsOutboundEvent("presence.snapshot") {
+		h.sendPresenceSnapshot(c)
+	}
+	if !c.isMCPClient() {
+		h.deliverPendingSignals(c)
+	}
 	h.readLoop(ctx, c)
 }
 
@@ -786,6 +892,9 @@ func (h *Hub) BroadcastEvent(eventType string, payload any, excludeDeviceID stri
 		if c.DeviceID == excludeDeviceID {
 			continue
 		}
+		if !c.allowsOutboundEvent(eventType) {
+			continue
+		}
 		sent, open := c.trySend(b)
 		if !sent && open {
 			h.log.Warn("ws send buffer full", "device_id", c.DeviceID)
@@ -847,6 +956,9 @@ func (h *Hub) BroadcastChannelEvent(channelID, eventType string, payload any, ex
 	}
 	for _, client := range h.snapshotClients() {
 		if client.DeviceID == excludeDeviceID {
+			continue
+		}
+		if !client.allowsOutboundEvent(eventType) || !client.allowsChannel(channelID) {
 			continue
 		}
 		if client.Role != "admin" && len(allowed) > 0 {
@@ -977,6 +1089,9 @@ func (h *Hub) canShareMediaURL(rawURL, channelID string) bool {
 
 func (h *Hub) canAccessChannel(client *Client, channelID string) bool {
 	if h.store == nil || client == nil || channelID == "" || len(channelID) > 128 {
+		return false
+	}
+	if !client.allowsChannel(channelID) {
 		return false
 	}
 	allowed, err := h.store.CanUserAccessChannel(channelID, client.UserID, client.Role)
@@ -1120,6 +1235,12 @@ func (h *Hub) readLoop(ctx context.Context, c *Client) {
 }
 
 func (h *Hub) handleMessage(c *Client, env Envelope) {
+	if !c.allowsInboundType(env.Type) {
+		if env.ID != "" && env.Type == "msg.send" {
+			h.sendRaw(c, Envelope{Type: "msg.rejected", ID: env.ID, TS: time.Now().Unix(), Payload: json.RawMessage(`{"reason":"forbidden"}`)})
+		}
+		return
+	}
 	switch env.Type {
 	case "ping":
 		h.sendRaw(c, Envelope{Type: "pong", ID: env.ID, TS: time.Now().Unix()})
@@ -1149,6 +1270,12 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		}
 		if p.ChannelID == "" {
 			p.ChannelID = "general"
+		}
+		if !c.allowsChannel(p.ChannelID) {
+			if requestID != "" {
+				h.sendRaw(c, Envelope{Type: "msg.rejected", ID: requestID, TS: time.Now().Unix(), Payload: json.RawMessage(`{"reason":"forbidden"}`)})
+			}
+			return
 		}
 		now := time.Now().Unix()
 		msg := store.Message{

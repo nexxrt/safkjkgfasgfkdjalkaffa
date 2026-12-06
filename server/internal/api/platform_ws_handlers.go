@@ -287,12 +287,12 @@ func (s *Server) handleCreateWebSocketTicket(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
-	userID, deviceID, role, ok := s.authenticateWebSocketRequest(r)
+	userID, deviceID, role, opts, ok := s.authenticateWebSocketRequest(r)
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	s.hub.HandleWS(w, r, userID, deviceID, role)
+	s.hub.HandleWSWithOptions(w, r, userID, deviceID, role, opts)
 }
 
 func (s *Server) handleRegisterPushToken(w http.ResponseWriter, r *http.Request) {

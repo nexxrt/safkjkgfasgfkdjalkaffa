@@ -1306,6 +1306,27 @@ export default function HyperCordPage() {
         onMembersChanged={async () => {
           await chat.refreshMembers(session.token);
         }}
+        onGrantMcpKeyRoomKeys={async (keyId, e2eePubkeyB64) => {
+          const pubBytes = b64uDecode(e2eePubkeyB64);
+          if (pubBytes.length !== 32) {
+            throw new Error("Некорректный X25519 e2ee_pubkey MCP-ключа");
+          }
+          const entries = Object.entries(session.bundle.room_keys)
+            .map(([epochStr, rkB64]) => ({ epoch: Number(epochStr), rkB64 }))
+            .filter((item) => Number.isInteger(item.epoch) && item.epoch > 0 && Boolean(item.rkB64));
+          if (entries.length === 0) {
+            throw new Error("Локальные ключи комнаты отсутствуют");
+          }
+          const keysPayload = entries.map(({ epoch, rkB64 }) => ({
+            epoch,
+            encrypted_room_key: sealRoomKey(b64uDecode(rkB64), pubBytes),
+          }));
+          await auth.apiFetch(`/api/admin/mcp-keys/${encodeURIComponent(keyId)}/room-keys`, {
+            method: "POST",
+            body: JSON.stringify({ keys: keysPayload }),
+          });
+          return keysPayload.length;
+        }}
         onGrantBotRoomKeys={async (botUserId, identityPubkeyB64) => {
           const pubBytes = b64uDecode(identityPubkeyB64);
           if (pubBytes.length !== 32) {
@@ -1341,6 +1362,24 @@ export default function HyperCordPage() {
             encrypted_room_key: sealRoomKey(newKey, b64uDecode(m.identity_pubkey)),
           }));
           await auth.apiFetch("/api/room/keys", { method: "POST", body: JSON.stringify({ keys: keysPayload }) });
+          // Automatically rotate new room-key epoch to active non-revoked E2EE MCP keys as well (forward secrecy).
+          try {
+            const membersRes = await auth.apiFetch("/api/room/members");
+            const activeE2EEKeys: Array<{ key_id: string; e2ee_pubkey: string }> = Array.isArray(membersRes?.e2ee_mcp_keys)
+              ? membersRes.e2ee_mcp_keys
+              : [];
+            for (const mk of activeE2EEKeys) {
+              if (!mk?.key_id || !mk?.e2ee_pubkey) continue;
+              const pub = b64uDecode(mk.e2ee_pubkey);
+              if (pub.length !== 32) continue;
+              await auth.apiFetch(`/api/admin/mcp-keys/${encodeURIComponent(mk.key_id)}/room-keys`, {
+                method: "POST",
+                body: JSON.stringify({
+                  keys: [{ epoch: nextEpoch, encrypted_room_key: sealRoomKey(newKey, pub) }],
+                }),
+              });
+            }
+          } catch {}
           const encB = encryptBundle(nextBundle, b64uDecode(session.kekB64));
           await auth.apiFetch("/api/users/me/bundle", {
             method: "PUT",

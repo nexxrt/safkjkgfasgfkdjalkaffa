@@ -461,6 +461,7 @@ func (s *Server) registerPlatformTools() {
 				"preset":           map[string]any{"type": "string", "enum": []string{"readonly", "kanban", "bot", "operator", "admin"}},
 				"allowed_channels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"expires_in_hours": map[string]any{"type": "integer", "minimum": 1},
+				"e2ee_pubkey":      map[string]any{"type": "string", "description": "Optional 32-byte X25519 public key (base64url) generated locally for key-scoped Zero-Knowledge E2EE"},
 			},
 		},
 		Handler: func(ctx context.Context, actor *Actor, args map[string]any) (any, error) {
@@ -491,11 +492,78 @@ func (s *Server) registerPlatformTools() {
 			if err != nil {
 				return nil, err
 			}
-			k, rawKey, err := s.CreateMCPKeyForUser(actor.UserID, ownerID, name, scopes, preset, allowedChans, expHours)
+			e2eePub, _, err := optString(args, "e2ee_pubkey")
+			if err != nil {
+				return nil, err
+			}
+			k, rawKey, err := s.CreateMCPKeyForUserWithE2EE(actor.UserID, ownerID, name, scopes, preset, allowedChans, expHours, e2eePub)
 			if err != nil {
 				return nil, err
 			}
 			return map[string]any{"key": k, "api_key": rawKey}, nil
+		},
+	})
+
+	s.registerTool(ToolDef{
+		Name:          "mcp_keys_grant_room_keys",
+		Description:   "Upload sealed E2EE room keys for a specific MCP API key (admin only)",
+		RequiredScope: ScopeKeysAdmin,
+		AdminOnly:     true,
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"key_id", "keys"},
+			"properties": map[string]any{
+				"key_id": map[string]any{"type": "string"},
+				"keys": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type":     "object",
+						"required": []string{"epoch", "encrypted_room_key"},
+						"properties": map[string]any{
+							"epoch":              map[string]any{"type": "integer", "minimum": 1},
+							"encrypted_room_key": map[string]any{"type": "string"},
+						},
+					},
+				},
+			},
+		},
+		Handler: func(ctx context.Context, actor *Actor, args map[string]any) (any, error) {
+			keyID, err := reqString(args, "key_id")
+			if err != nil {
+				return nil, err
+			}
+			rawKeys, ok := args["keys"].([]any)
+			if !ok || len(rawKeys) == 0 {
+				return nil, fmt.Errorf("%w: keys array is required", errInvalidParams)
+			}
+			now := time.Now().Unix()
+			toSave := make([]store.RoomKey, 0, len(rawKeys))
+			for _, item := range rawKeys {
+				m, ok := item.(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("%w: invalid key entry", errInvalidParams)
+				}
+				ep, hasEp, err := optInt(m, "epoch")
+				if err != nil || !hasEp || ep < 1 {
+					return nil, fmt.Errorf("%w: key epoch must be >= 1", errInvalidParams)
+				}
+				encKey, err := reqString(m, "encrypted_room_key")
+				if err != nil {
+					return nil, err
+				}
+				toSave = append(toSave, store.RoomKey{
+					Epoch:            ep,
+					UserID:           keyID,
+					EncryptedRoomKey: encKey,
+					GrantedBy:        actor.UserID,
+					CreatedAt:        now,
+				})
+			}
+			if err := s.store.SaveMCPKeyRoomKeys(keyID, toSave); err != nil {
+				return nil, err
+			}
+			s.broadcastEvent("room.key_updated", map[string]any{"granted_by": actor.UserID, "key_id": keyID})
+			return map[string]any{"ok": true, "key_id": keyID, "count": len(toSave)}, nil
 		},
 	})
 
@@ -519,6 +587,12 @@ func (s *Server) registerPlatformTools() {
 			if err := s.store.RevokeMCPAPIKey(keyID, time.Now().Unix()); err != nil {
 				return nil, err
 			}
+			if s.auth != nil {
+				s.auth.RevokeWebSocketTicketsForMCPKey(keyID)
+			}
+			if s.hub != nil {
+				s.hub.DisconnectDevice("mcp-" + keyID)
+			}
 			return map[string]any{"ok": true, "key_id": keyID}, nil
 		},
 	})
@@ -526,6 +600,11 @@ func (s *Server) registerPlatformTools() {
 
 // CreateMCPKeyForUser creates a scoped MCP key for an active user and returns the record plus one-time raw secret.
 func (s *Server) CreateMCPKeyForUser(createdBy, ownerUserID, name string, scopes []string, preset string, allowedChannels []string, expiresInHours int) (store.MCPAPIKey, string, error) {
+	return s.CreateMCPKeyForUserWithE2EE(createdBy, ownerUserID, name, scopes, preset, allowedChannels, expiresInHours, "")
+}
+
+// CreateMCPKeyForUserWithE2EE creates a scoped MCP key with an optional client-generated 32-byte X25519 public key.
+func (s *Server) CreateMCPKeyForUserWithE2EE(createdBy, ownerUserID, name string, scopes []string, preset string, allowedChannels []string, expiresInHours int, e2eePubkeyB64 string) (store.MCPAPIKey, string, error) {
 	name = stringsTrimMax(name, 80)
 	if name == "" {
 		return store.MCPAPIKey{}, "", fmt.Errorf("%w: key name is required", errInvalidParams)
@@ -543,6 +622,14 @@ func (s *Server) CreateMCPKeyForUser(createdBy, ownerUserID, name string, scopes
 	}
 	if err := ValidateMemberAssignableScopes(u.Role, resolved); err != nil {
 		return store.MCPAPIKey{}, "", fmt.Errorf("%w: %v", errForbidden, err)
+	}
+	var e2eePub []byte
+	trimmedPub := stringsTrim(e2eePubkeyB64)
+	if trimmedPub != "" {
+		e2eePub, err = decodeB64Any(trimmedPub)
+		if err != nil || len(e2eePub) != 32 {
+			return store.MCPAPIKey{}, "", fmt.Errorf("%w: e2ee_pubkey must decode to 32 bytes", errInvalidParams)
+		}
 	}
 
 	rawKey, prefix, hash, err := auth.NewMCPAPIKey()
@@ -566,6 +653,8 @@ func (s *Server) CreateMCPKeyForUser(createdBy, ownerUserID, name string, scopes
 		OwnerUserID:     u.UserID,
 		Scopes:          resolved,
 		AllowedChannels: allowedChannels,
+		E2EEPubkey:      e2eePub,
+		E2EEPubkeyB64:   trimmedPub,
 		CreatedBy:       createdBy,
 		CreatedAt:       now,
 		ExpiresAt:       exp,

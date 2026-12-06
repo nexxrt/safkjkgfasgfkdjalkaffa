@@ -69,7 +69,22 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
 			PresenceStatus:  s.store.GetUserPresenceStatus(u.UserID),
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"members": out})
+	resp := map[string]any{"members": out}
+	role, _ := r.Context().Value(ctxRole).(string)
+	if role == "admin" {
+		if e2eeKeys, err := s.store.ListActiveE2EEMCPKeys(time.Now().Unix()); err == nil && len(e2eeKeys) > 0 {
+			keyDTOs := make([]map[string]any, 0, len(e2eeKeys))
+			for _, k := range e2eeKeys {
+				keyDTOs = append(keyDTOs, map[string]any{
+					"key_id":      k.KeyID,
+					"name":        k.Name,
+					"e2ee_pubkey": k.E2EEPubkeyB64,
+				})
+			}
+			resp["e2ee_mcp_keys"] = keyDTOs
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleGetRoomKeys(w http.ResponseWriter, r *http.Request) {

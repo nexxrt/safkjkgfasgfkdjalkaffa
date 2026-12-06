@@ -20,13 +20,16 @@ import {
   MCP_PRESET_META,
   MCP_PRESET_SCOPES,
   MCP_SCOPE_GROUPS,
+  buildCompositeMcpKey,
   buildCreateBotPayload,
   buildUpdateBotPayload,
   filterAssignableScopes,
   formatKeyFingerprint,
   formatUnixTimestamp,
+  generateLocalMcpE2EEKeypair,
   getPresetsForRole,
   isAdminOnlyScope,
+  scopesIncludeChat,
   type AdminChannelOption,
   type BotRecord,
   type MCPScope,
@@ -38,6 +41,8 @@ const BOT_AVATAR_COLORS = ["#22c55e", "#5865F2", "#06b6d4", "#eab308", "#ec4899"
 interface RevealedBotSecret {
   bot: BotRecord;
   apiKey: string;
+  compositeE2EEKey?: string;
+  e2eeEpochsGranted?: number;
   actionLabel: string;
 }
 
@@ -165,6 +170,9 @@ export function AdminBotsTab({
     if (!token || creating) return;
     setError(null);
 
+    const wantsAutoE2EE = !customIdentityPubkey.trim() && Boolean(onGrantBotRoomKeys) && scopesIncludeChat(scopes);
+    const localPair = wantsAutoE2EE ? generateLocalMcpE2EEKeypair() : null;
+
     const built = buildCreateBotPayload({
       username,
       displayName,
@@ -172,7 +180,7 @@ export function AdminBotsTab({
       avatarColor,
       allowedChannels,
       scopes,
-      identityPubkey: customIdentityPubkey,
+      identityPubkey: customIdentityPubkey.trim() || localPair?.pubkeyB64,
     });
     if (!built.ok) {
       setError(built.error);
@@ -194,9 +202,27 @@ export function AdminBotsTab({
         throw new Error(data?.error || data?.message || `Ошибка создания бота (${res.status})`);
       }
       if (data?.bot && typeof data?.api_key === "string") {
+        let compositeE2EEKey: string | undefined;
+        let e2eeEpochsGranted: number | undefined;
+        if (onGrantBotRoomKeys && data.bot.identity_pubkey && (localPair || customIdentityPubkey.trim())) {
+          try {
+            e2eeEpochsGranted = await onGrantBotRoomKeys(data.bot.user_id, data.bot.identity_pubkey);
+            if (localPair) {
+              compositeE2EEKey = buildCompositeMcpKey(data.api_key, localPair.seedB64);
+            }
+          } catch (grantErr: unknown) {
+            setError(
+              `Бот создан, но не удалось автоматически выдать E2EE-ключи комнаты: ${
+                grantErr instanceof Error ? grantErr.message : String(grantErr)
+              }`,
+            );
+          }
+        }
         setRevealedSecret({
           bot: data.bot,
           apiKey: data.api_key,
+          compositeE2EEKey,
+          e2eeEpochsGranted,
           actionLabel: `Бот @${data.bot.username} создан`,
         });
       }
@@ -433,6 +459,30 @@ export function AdminBotsTab({
             </button>
           </div>
 
+          {revealedSecret.compositeE2EEKey && (
+            <div className="space-y-1">
+              <div className="text-[11px] font-semibold text-emerald-300">
+                Единый Zero-Knowledge E2EE ключ (URL + этот ключ; эпох выдано автоматически: {revealedSecret.e2eeEpochsGranted ?? 0})
+              </div>
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/40 bg-[#1e1f22] px-3 py-2">
+                <code
+                  data-testid="bot-e2ee-secret-value"
+                  className="flex-1 break-all font-mono text-xs text-emerald-300 select-all"
+                >
+                  {revealedSecret.compositeE2EEKey}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => handleCopySecret(revealedSecret.compositeE2EEKey!)}
+                  className="flex shrink-0 items-center gap-1 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                >
+                  {copiedSecret ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedSecret ? "Скопировано" : "Копировать E2EE"}
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-[#1e1f22] px-3 py-2">
             <code
               data-testid="bot-secret-value"
@@ -450,9 +500,9 @@ export function AdminBotsTab({
             </button>
           </div>
 
-          {onGrantBotRoomKeys && revealedSecret.bot.identity_pubkey && (
+          {onGrantBotRoomKeys && revealedSecret.bot.identity_pubkey && !revealedSecret.e2eeEpochsGranted && (
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-300">
-              <span>Чтобы бот расшифровывал E2EE-чат через hypercord-mcp, выдайте ему запечатанный ключ комнаты:</span>
+              <span>Чтобы бот расшифровывал E2EE-чат, выдайте ему запечатанный ключ комнаты:</span>
               <button
                 type="button"
                 disabled={busyBotId === revealedSecret.bot.bot_id}

@@ -123,7 +123,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/kanban/{id}", s.requireAuth(s.handleDeleteKanban))
 	mux.HandleFunc("GET /api/admin/mcp-keys", s.requireAuth(s.handleListMCPKeys))
 	mux.HandleFunc("POST /api/admin/mcp-keys", s.requireAuth(s.handleCreateMCPKey))
+	mux.HandleFunc("POST /api/admin/mcp-keys/{id}/room-keys", s.requireAuth(s.handleGrantMCPKeyRoomKeys))
 	mux.HandleFunc("DELETE /api/admin/mcp-keys/{id}", s.requireAuth(s.handleRevokeMCPKey))
+	mux.HandleFunc("POST /api/mcp/ws-ticket", s.handleCreateMCPWebSocketTicket)
 	mux.HandleFunc("GET /api/bots", s.requireAuth(s.handleListBots))
 	mux.HandleFunc("POST /api/bots", s.requireAuth(s.handleCreateBot))
 	mux.HandleFunc("GET /api/bots/{id}", s.requireAuth(s.handleGetBot))
@@ -258,22 +260,47 @@ func (s *Server) authenticateRequest(r *http.Request) (string, string, string, b
 	return s.authenticateToken(strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")))
 }
 
-func (s *Server) authenticateWebSocketRequest(r *http.Request) (string, string, string, bool) {
+func (s *Server) authenticateWebSocketRequest(r *http.Request) (string, string, string, ws.ClientOptions, bool) {
 	// Long-lived session tokens are never accepted in WebSocket URLs. A short-
 	// lived, single-use ticket is issued over authenticated HTTPS instead.
 	ticket, ok := s.auth.ConsumeWebSocketTicket(strings.TrimSpace(r.URL.Query().Get("ticket")))
 	if !ok {
-		return "", "", "", false
+		return "", "", "", ws.ClientOptions{}, false
 	}
-	userID, deviceID, err := s.store.ValidateSession(ticket.SessionTokenHash, time.Now().Unix())
+	now := time.Now().Unix()
+	if ticket.MCPKeyID != "" {
+		if ticket.MCPKeyID != "bootstrap" {
+			k, err := s.store.GetMCPAPIKeyByID(ticket.MCPKeyID)
+			if err != nil || k.RevokedAt != nil || (k.ExpiresAt != nil && *k.ExpiresAt <= now) {
+				return "", "", "", ws.ClientOptions{}, false
+			}
+			if k.BotID != "" {
+				bot, err := s.store.GetBot(k.BotID)
+				if err != nil || !bot.Enabled {
+					return "", "", "", ws.ClientOptions{}, false
+				}
+			}
+		}
+		user, err := s.store.GetUserByID(ticket.UserID)
+		if err != nil || user.Disabled {
+			return "", "", "", ws.ClientOptions{}, false
+		}
+		opts := ws.ClientOptions{
+			MCPKeyID:        ticket.MCPKeyID,
+			AllowedChannels: ticket.AllowedChannels,
+			Scopes:          ticket.Scopes,
+		}
+		return ticket.UserID, ticket.DeviceID, user.Role, opts, true
+	}
+	userID, deviceID, err := s.store.ValidateSession(ticket.SessionTokenHash, now)
 	if err != nil || userID != ticket.UserID || deviceID != ticket.DeviceID {
-		return "", "", "", false
+		return "", "", "", ws.ClientOptions{}, false
 	}
 	user, err := s.store.GetUserByID(userID)
 	if err != nil || user.Disabled {
-		return "", "", "", false
+		return "", "", "", ws.ClientOptions{}, false
 	}
-	return userID, deviceID, user.Role, true
+	return userID, deviceID, user.Role, ws.ClientOptions{}, true
 }
 
 func (s *Server) authenticateToken(token string) (string, string, string, bool) {

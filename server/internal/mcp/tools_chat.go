@@ -163,11 +163,12 @@ func (s *Server) registerChatTools() {
 
 	s.registerTool(ToolDef{
 		Name:          "chat_list_messages",
-		Description:   "Fetch encrypted message envelopes from an accessible channel with cursor pagination",
+		Description:   "Fetch encrypted message envelopes from an accessible channel (by channel_id or #name) with cursor pagination",
 		RequiredScope: ScopeChatRead,
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"channel":    map[string]any{"type": "string", "description": "Channel ID or name (e.g. 'general' or '#kanban-log')"},
 				"channel_id": map[string]any{"type": "string"},
 				"before_seq": map[string]any{"type": "integer", "minimum": 0},
 				"after_seq":  map[string]any{"type": "integer", "minimum": 0},
@@ -175,12 +176,9 @@ func (s *Server) registerChatTools() {
 			},
 		},
 		Handler: func(ctx context.Context, actor *Actor, args map[string]any) (any, error) {
-			channelID, hasCh, err := optString(args, "channel_id")
+			channelID, err := s.resolveChannelArg(args, "general")
 			if err != nil {
 				return nil, err
-			}
-			if !hasCh || channelID == "" {
-				channelID = "general"
 			}
 			allowed, err := actor.CanAccessChannel(s.store, channelID)
 			if errors.Is(err, store.ErrNotFound) || (err == nil && !allowed) {
@@ -241,38 +239,75 @@ func (s *Server) registerChatTools() {
 	})
 
 	s.registerTool(ToolDef{
+		Name:          "chat_get_message",
+		Description:   "Fetch a single encrypted message envelope by message_id (respecting channel ACL)",
+		RequiredScope: ScopeChatRead,
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"message_id"},
+			"properties": map[string]any{
+				"message_id": map[string]any{"type": "string"},
+			},
+		},
+		Handler: func(ctx context.Context, actor *Actor, args map[string]any) (any, error) {
+			messageID, err := reqString(args, "message_id")
+			if err != nil || !validSafeID(messageID) {
+				return nil, fmt.Errorf("%w: invalid message_id", errInvalidParams)
+			}
+			msg, err := s.store.GetMessageByID(messageID)
+			if err != nil {
+				return nil, err
+			}
+			allowed, err := actor.CanAccessChannel(s.store, msg.ChannelID)
+			if err != nil {
+				return nil, err
+			}
+			if !allowed {
+				return nil, fmt.Errorf("%w: channel not accessible", errForbidden)
+			}
+			return map[string]any{"message": msg}, nil
+		},
+	})
+
+	s.registerTool(ToolDef{
 		Name:          "room_keys_list",
-		Description:   "Fetch sealed E2EE room keys granted to the authenticated user or bot",
+		Description:   "Fetch sealed E2EE room keys granted to the authenticated MCP key, bot, or user",
 		RequiredScope: ScopeChatRead,
 		InputSchema: map[string]any{
 			"type":       "object",
 			"properties": map[string]any{},
 		},
 		Handler: func(ctx context.Context, actor *Actor, args map[string]any) (any, error) {
-			keys, err := s.store.GetRoomKeysForUser(actor.UserID)
-			if err != nil {
-				return nil, err
-			}
+			keys, keyScope := s.loadActorRoomKeys(actor)
 			if keys == nil {
 				keys = []store.RoomKey{}
 			}
+			latestEpoch := 0
+			for _, rk := range keys {
+				if rk.Epoch > latestEpoch {
+					latestEpoch = rk.Epoch
+				}
+			}
 			return map[string]any{
-				"user_id":   actor.UserID,
-				"device_id": actor.DeviceID,
-				"keys":      keys,
+				"user_id":      actor.UserID,
+				"device_id":    actor.DeviceID,
+				"key_scope":    keyScope,
+				"latest_epoch": latestEpoch,
+				"keys":         keys,
 			}, nil
 		},
 	})
 
 	s.registerTool(ToolDef{
 		Name:          "chat_send_message",
-		Description:   "Send a client-encrypted E2EE message envelope into an accessible channel (idempotent by message_id)",
+		Description:   "Send a client-encrypted E2EE message envelope into an accessible channel (by channel_id or #name; idempotent by message_id)",
 		RequiredScope: ScopeChatWrite,
 		InputSchema: map[string]any{
 			"type":     "object",
 			"required": []string{"ciphertext", "nonce"},
 			"properties": map[string]any{
 				"message_id":       map[string]any{"type": "string"},
+				"channel":          map[string]any{"type": "string", "description": "Channel ID or name (e.g. 'general' or '#kanban-log')"},
 				"channel_id":       map[string]any{"type": "string"},
 				"sender_device_id": map[string]any{"type": "string"},
 				"key_epoch":        map[string]any{"type": "integer", "minimum": 1},
@@ -582,16 +617,33 @@ func (s *Server) registerChatTools() {
 	})
 }
 
+func (s *Server) resolveChannelArg(args map[string]any, defaultChannel string) (string, error) {
+	ref, hasRef, err := optString(args, "channel_id")
+	if err != nil {
+		return "", err
+	}
+	if !hasRef || ref == "" {
+		ref, hasRef, err = optString(args, "channel")
+		if err != nil {
+			return "", err
+		}
+	}
+	if !hasRef || ref == "" {
+		return defaultChannel, nil
+	}
+	if len(ref) > 128 {
+		return "", fmt.Errorf("%w: channel_id too long", errInvalidParams)
+	}
+	if ch, err := s.store.GetChannelByNameOrID(ref); err == nil {
+		return ch.ChannelID, nil
+	}
+	return ref, nil
+}
+
 func (s *Server) sendMessageAs(actor *Actor, senderUserID, defaultDeviceID, senderRole string, args map[string]any) (any, error) {
-	channelID, hasCh, err := optString(args, "channel_id")
+	channelID, err := s.resolveChannelArg(args, "general")
 	if err != nil {
 		return nil, err
-	}
-	if !hasCh || channelID == "" {
-		channelID = "general"
-	}
-	if len(channelID) > 128 {
-		return nil, fmt.Errorf("%w: channel_id too long", errInvalidParams)
 	}
 	if ok, err := actor.CanAccessChannel(s.store, channelID); err != nil {
 		return nil, err
