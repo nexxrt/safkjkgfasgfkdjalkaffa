@@ -47,6 +47,9 @@ jobs:
       - name: Verify required executable file modes
         run: python3 -m unittest discover -s scripts/tests -p 'test_repository_file_modes.py' -v
 
+      - name: Test one-line client and server installers
+        run: python3 -m unittest discover -s scripts/tests -p 'test_installers.py' -v
+
   pull-request-title:
     name: Pull request / Conventional title
     runs-on: ubuntu-latest

@@ -15,7 +15,16 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls13
+} catch {
+    # Older Windows PowerShell 5.1 / .NET Framework 4.7.2 lacks Tls13 enum; TLS 1.2 remains active.
+}
+
+if ($Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+    throw "Invalid repository identifier '$Repo'."
+}
 
 function Write-Info([string]$Message) {
     Write-Host "[hypercord-client] $Message" -ForegroundColor Cyan
@@ -68,7 +77,11 @@ try {
     if (-not $McpOnly) {
         $exeSrc = Download-VerifiedAsset "HyperCord-win-x64.exe"
         $exeDst = Join-Path $InstallDir "HyperCord.exe"
-        Copy-Item -Path $exeSrc -Destination $exeDst -Force
+        try {
+            Copy-Item -Path $exeSrc -Destination $exeDst -Force
+        } catch {
+            throw "Could not overwrite '$exeDst'. Please close running HyperCord Desktop (including system tray) and re-run installer. Details: $_"
+        }
 
         try {
             $wsh = New-Object -ComObject WScript.Shell
@@ -89,6 +102,9 @@ try {
         $mcpDst = Join-Path $InstallDir "hypercord-mcp.exe"
         Copy-Item -Path $mcpSrc -Destination $mcpDst -Force
         Write-Info "Installed hypercord-mcp CLI to $mcpDst"
+        if (($env:PATH -split ';') -notcontains $InstallDir) {
+            Write-Info "Tip: add '$InstallDir' to your User PATH to run 'hypercord-mcp' directly from any terminal."
+        }
     }
 
     Write-Info "Done! HyperCord $Version installed cleanly."
