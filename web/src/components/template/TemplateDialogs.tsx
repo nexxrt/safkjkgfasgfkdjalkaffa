@@ -1,0 +1,1701 @@
+"use client";
+
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import type { ChatMessage, Member } from "@/lib/chat-types";
+import type { Channel, SessionData, VoiceParticipant } from "@/lib/app-types";
+import type { ClientSettings } from "@/components/SettingsModal";
+import {
+  BUILTIN_MODULE_IDS,
+  CORE_API_VERSION,
+  type ModuleManifest,
+  type ModuleState,
+} from "@/modules/contracts";
+import { TemplateAvatar, memberDisplayName } from "./TemplateAvatar";
+import { TIcon } from "./TemplateIcons";
+
+export interface TemplateUIPrefs {
+  layout: "team" | "focus" | "tabs";
+  compact: boolean;
+  seasonal: boolean;
+  smoothScroll: boolean;
+  enterToSend: boolean;
+  quietByDefault: boolean;
+  sounds: boolean;
+}
+
+export function StudioDialog({
+  id,
+  open,
+  onClose,
+  compact = false,
+  labelledBy,
+  children,
+}: {
+  id: string;
+  open: boolean;
+  onClose: () => void;
+  compact?: boolean;
+  labelledBy: string;
+  children: React.ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement | null>(null);
+  useEffect(() => {
+    const dlg = ref.current;
+    if (!dlg) return;
+    if (open) {
+      if (!dlg.open) {
+        try {
+          dlg.showModal();
+        } catch {}
+      }
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [open]);
+
+  return (
+    <dialog
+      ref={ref}
+      id={id}
+      className={`studio-window example-dialog${compact ? " studio-compact" : ""}`}
+      data-theme="graphite"
+      aria-labelledby={labelledBy}
+      onClose={onClose}
+      onClick={(e) => {
+        if (e.target === ref.current) onClose();
+      }}
+    >
+      {open ? children : null}
+    </dialog>
+  );
+}
+
+/* ---------------- 1. PROFILE DIALOG ---------------- */
+export function ProfileDialog({
+  open,
+  onClose,
+  session,
+  selfMember,
+  presenceStatus,
+  onSaveProfile,
+  onLogout,
+  onOpenSecurity,
+}: {
+  open: boolean;
+  onClose: () => void;
+  session: SessionData;
+  selfMember?: Member | null;
+  presenceStatus: string;
+  onSaveProfile: (patch: {
+    display_name: string;
+    bio: string;
+    avatar_color: string;
+    avatar_url: string;
+    status_text: string;
+    status_color: string;
+  }) => Promise<void>;
+  onLogout: () => void;
+  onOpenSecurity: () => void;
+}) {
+  const [displayName, setDisplayName] = useState("");
+  const [bio, setBio] = useState("");
+  const [statusText, setStatusText] = useState("");
+  const [avatarColor, setAvatarColor] = useState("#5865F2");
+  const [avatarUrl, setAvatarUrl] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setDisplayName(selfMember?.display_name || session.username);
+    setBio(selfMember?.bio || "");
+    setStatusText(selfMember?.status_text || "");
+    setAvatarColor(selfMember?.avatar_color || "#5865F2");
+    setAvatarUrl(selfMember?.avatar_url || "");
+  }, [open, selfMember, session.username]);
+
+  const statusLabels: Record<string, string> = {
+    online: "В сети",
+    dnd: "Не беспокоить",
+    idle: "Отошёл",
+  };
+
+  return (
+    <StudioDialog id="profile-dialog" open={open} onClose={onClose} labelledBy="profile-title">
+      <section className="modal">
+        <header className="modal-head">
+          <div className="modal-heading">
+            <span className="item-icon"><TIcon id="hash" /></span>
+            <div>
+              <h3 id="profile-title">Мой профиль</h3>
+              <p>Аватар, имя и информация о себе.</p>
+            </div>
+          </div>
+          <button type="button" className="x" aria-label="Закрыть профиль" onClick={onClose}>
+            <TIcon id="studio-x" />
+          </button>
+        </header>
+        <form
+          id="profile-form"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            setSaving(true);
+            try {
+              await onSaveProfile({
+                display_name: displayName.trim() || session.username,
+                bio: bio.trim(),
+                avatar_color: avatarColor,
+                avatar_url: avatarUrl,
+                status_text: statusText.trim(),
+                status_color: selfMember?.status_color || "#5865F2",
+              });
+              onClose();
+            } finally {
+              setSaving(false);
+            }
+          }}
+        >
+          <div className="modal-body">
+            <div className="profile-identity">
+              <TemplateAvatar
+                member={{
+                  display_name: displayName || session.username,
+                  username: session.username,
+                  avatar_color: avatarColor,
+                  avatar_url: avatarUrl,
+                }}
+                className="identity-icon"
+              />
+              <div>
+                <b id="profile-name">{displayName || session.username}</b>
+                <small>@{session.username} · {session.role === "admin" ? "Администратор" : "Участник"}</small>
+              </div>
+              <span className="soft-badge" id="profile-badge">
+                {statusLabels[presenceStatus] || "В сети"}
+              </span>
+            </div>
+            <div className="account-profile-fields">
+              <p className="group-caption">ПРОФИЛЬ</p>
+              <label className="field">
+                Отображаемое имя
+                <input
+                  id="display-name"
+                  maxLength={32}
+                  autoComplete="off"
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                />
+              </label>
+              <label className="field">
+                О себе
+                <textarea
+                  id="profile-bio"
+                  maxLength={200}
+                  rows={3}
+                  placeholder="Коротко о себе"
+                  value={bio}
+                  onChange={(e) => setBio(e.target.value)}
+                />
+              </label>
+              <label className="field">
+                Статус
+                <input
+                  maxLength={40}
+                  placeholder="Над чем работаете..."
+                  value={statusText}
+                  onChange={(e) => setStatusText(e.target.value)}
+                />
+              </label>
+            </div>
+          </div>
+          <footer className="modal-foot">
+            <div className="actions">
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  onClose();
+                  onOpenSecurity();
+                }}
+              >
+                Безопасность
+              </button>
+              <button type="button" className="secondary" onClick={onLogout}>
+                Выйти
+              </button>
+            </div>
+            <div className="actions">
+              <button type="button" className="secondary" id="profile-cancel" onClick={onClose}>
+                Отмена
+              </button>
+              <button type="submit" className="primary" disabled={saving}>
+                {saving ? "Сохранение…" : "Сохранить"}
+              </button>
+            </div>
+          </footer>
+        </form>
+      </section>
+    </StudioDialog>
+  );
+}
+
+/* ---------------- 2. SETTINGS DIALOG ---------------- */
+export function SettingsDialog({
+  open,
+  onClose,
+  uiPrefs,
+  onSaveUiPrefs,
+  clientSettings,
+  onUpdateClientSettings,
+  onOpenFullSettings,
+}: {
+  open: boolean;
+  onClose: () => void;
+  uiPrefs: TemplateUIPrefs;
+  onSaveUiPrefs: (next: TemplateUIPrefs) => void;
+  clientSettings: ClientSettings;
+  onUpdateClientSettings: (next: ClientSettings) => void;
+  onOpenFullSettings: () => void;
+}) {
+  const [tab, setTab] = useState<"appearance" | "messages" | "notifications" | "media">("appearance");
+  const [draft, setDraft] = useState<TemplateUIPrefs>(uiPrefs);
+  const [mediaE2EE, setMediaE2EE] = useState(clientSettings.mediaE2EE);
+  const [sfuEnabled, setSfuEnabled] = useState(clientSettings.sfuEnabled !== false);
+  const [pushToTalk, setPushToTalk] = useState(clientSettings.pushToTalk);
+
+  useEffect(() => {
+    if (!open) return;
+    setDraft(uiPrefs);
+    setMediaE2EE(clientSettings.mediaE2EE);
+    setSfuEnabled(clientSettings.sfuEnabled !== false);
+    setPushToTalk(clientSettings.pushToTalk);
+  }, [open, uiPrefs, clientSettings]);
+
+  return (
+    <StudioDialog id="settings-dialog" open={open} onClose={onClose} labelledBy="settings-title">
+      <section className="modal">
+        <header className="modal-head">
+          <div className="modal-heading">
+            <span className="item-icon"><TIcon id="tune" /></span>
+            <div>
+              <h3 id="settings-title">Настройки</h3>
+              <p>Интерфейс, сообщения, уведомления и WebRTC.</p>
+            </div>
+          </div>
+          <button type="button" className="x" aria-label="Закрыть настройки" onClick={onClose}>
+            <TIcon id="studio-x" />
+          </button>
+        </header>
+        <form
+          id="settings-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            onSaveUiPrefs(draft);
+            onUpdateClientSettings({
+              ...clientSettings,
+              messageSounds: draft.sounds,
+              callSounds: draft.sounds,
+              chatMode: draft.compact ? "compact" : "cozy",
+              mediaE2EE,
+              sfuEnabled,
+              pushToTalk,
+            });
+            onClose();
+          }}
+        >
+          <div className="modal-body settings-layout">
+            <div className="settings-nav" role="tablist" aria-label="Категории настроек">
+              <button
+                type="button"
+                className="settings-tab"
+                role="tab"
+                aria-selected={tab === "appearance"}
+                onClick={() => setTab("appearance")}
+              >
+                <TIcon id="tiles" />Интерфейс
+              </button>
+              <button
+                type="button"
+                className="settings-tab"
+                role="tab"
+                aria-selected={tab === "messages"}
+                onClick={() => setTab("messages")}
+              >
+                <TIcon id="hash" />Сообщения
+              </button>
+              <button
+                type="button"
+                className="settings-tab"
+                role="tab"
+                aria-selected={tab === "notifications"}
+                onClick={() => setTab("notifications")}
+              >
+                <TIcon id="bell" />Уведомления
+              </button>
+              <button
+                type="button"
+                className="settings-tab"
+                role="tab"
+                aria-selected={tab === "media"}
+                onClick={() => setTab("media")}
+              >
+                <TIcon id="mic" />Звонки и E2EE
+              </button>
+            </div>
+            <div>
+              <section className="settings-panel" hidden={tab !== "appearance"}>
+                <h4>Интерфейс</h4>
+                <p>Плотность ленты, раскладка и оформление переписки.</p>
+                <label className="pref">
+                  <span>
+                    <strong>Режим раскладки</strong>
+                    <small>Команда (с панелью участников), Фокус или Вкладки.</small>
+                  </span>
+                  <select
+                    className="control-select"
+                    value={draft.layout}
+                    onChange={(e) => setDraft({ ...draft, layout: e.target.value as TemplateUIPrefs["layout"] })}
+                  >
+                    <option value="team">Команда</option>
+                    <option value="focus">Фокус</option>
+                    <option value="tabs">Вкладки</option>
+                  </select>
+                </label>
+                <label className="pref">
+                  <span>
+                    <strong>Компактная лента</strong>
+                    <small>Уменьшает расстояние между строками.</small>
+                  </span>
+                  <input
+                    id="profile-compact"
+                    type="checkbox"
+                    checked={draft.compact}
+                    onChange={(e) => setDraft({ ...draft, compact: e.target.checked })}
+                  />
+                </label>
+                <label className="pref">
+                  <span>
+                    <strong>Сезонные эффекты</strong>
+                    <small>Лёгкий снег и иней вокруг поля ввода.</small>
+                  </span>
+                  <input
+                    id="profile-seasonal"
+                    type="checkbox"
+                    checked={draft.seasonal}
+                    onChange={(e) => setDraft({ ...draft, seasonal: e.target.checked })}
+                  />
+                </label>
+                <label className="pref">
+                  <span>
+                    <strong>Плавная прокрутка</strong>
+                    <small>Прокрутка колёсиком и переходы без рывков.</small>
+                  </span>
+                  <input
+                    id="profile-smooth"
+                    type="checkbox"
+                    checked={draft.smoothScroll}
+                    onChange={(e) => setDraft({ ...draft, smoothScroll: e.target.checked })}
+                  />
+                </label>
+              </section>
+
+              <section className="settings-panel" hidden={tab !== "messages"}>
+                <h4>Сообщения</h4>
+                <p>Управление отправкой в зашифрованных чатах.</p>
+                <label className="pref">
+                  <span>
+                    <strong>Отправлять по Enter</strong>
+                    <small>Shift + Enter оставляет перенос строки.</small>
+                  </span>
+                  <input
+                    id="profile-enter"
+                    type="checkbox"
+                    checked={draft.enterToSend}
+                    onChange={(e) => setDraft({ ...draft, enterToSend: e.target.checked })}
+                  />
+                </label>
+                <label className="pref">
+                  <span>
+                    <strong>Отправлять без уведомления по умолчанию</strong>
+                    <small>Колокольчик в поле ввода меняет режим для открытого чата.</small>
+                  </span>
+                  <input
+                    id="profile-quiet"
+                    type="checkbox"
+                    checked={draft.quietByDefault}
+                    onChange={(e) => setDraft({ ...draft, quietByDefault: e.target.checked })}
+                  />
+                </label>
+              </section>
+
+              <section className="settings-panel" hidden={tab !== "notifications"}>
+                <h4>Уведомления</h4>
+                <p>Предпочтения для звуков сообщений и звонков.</p>
+                <label className="pref">
+                  <span>
+                    <strong>Звуки уведомлений и звонков</strong>
+                    <small>Воспроизводить системные звуки HyperCord.</small>
+                  </span>
+                  <input
+                    id="profile-sounds"
+                    type="checkbox"
+                    checked={draft.sounds}
+                    onChange={(e) => setDraft({ ...draft, sounds: e.target.checked })}
+                  />
+                </label>
+              </section>
+
+              <section className="settings-panel" hidden={tab !== "media"}>
+                <h4>Голос, SFU и Media E2EE</h4>
+                <p>Параметры многопользовательских комнат и P2P-звонков.</p>
+                <label className="pref">
+                  <span>
+                    <strong>Дополнительное Media E2EE v4</strong>
+                    <small>Сквозное шифрование RTP-кадров с динамической ротацией ключей.</small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={mediaE2EE}
+                    onChange={(e) => setMediaE2EE(e.target.checked)}
+                  />
+                </label>
+                <label className="pref">
+                  <span>
+                    <strong>Встроенный Go-SFU</strong>
+                    <small>Голосовые каналы до 10 участников без нагрузки на клиентов.</small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={sfuEnabled}
+                    onChange={(e) => setSfuEnabled(e.target.checked)}
+                  />
+                </label>
+                <label className="pref">
+                  <span>
+                    <strong>Push-to-Talk (рация)</strong>
+                    <small>Удерживайте клавишу V для передачи голоса.</small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={pushToTalk}
+                    onChange={(e) => setPushToTalk(e.target.checked)}
+                  />
+                </label>
+              </section>
+            </div>
+          </div>
+          <footer className="modal-foot">
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => {
+                onClose();
+                onOpenFullSettings();
+              }}
+            >
+              Расширенные настройки / Админ…
+            </button>
+            <div className="actions">
+              <button type="button" className="secondary" onClick={onClose}>
+                Отмена
+              </button>
+              <button type="submit" className="primary">
+                Сохранить
+              </button>
+            </div>
+          </footer>
+        </form>
+      </section>
+    </StudioDialog>
+  );
+}
+
+/* ---------------- 3. MODULES / PLUGINS DIALOG (REAL MODULAR ARCHITECTURE) ---------------- */
+export function PluginsDialog({
+  open,
+  onClose,
+  isAdmin,
+  modules,
+  pinnedIds,
+  onTogglePin,
+  onOpenModule,
+  onSetModuleEnabled,
+  onInstallModule,
+  onUninstallModule,
+  onUpdateModuleSettings,
+}: {
+  open: boolean;
+  onClose: () => void;
+  isAdmin: boolean;
+  modules: ModuleState[];
+  pinnedIds: string[];
+  onTogglePin: (moduleId: string) => void;
+  onOpenModule: (mod: ModuleState) => void;
+  onSetModuleEnabled: (moduleId: string, enabled: boolean) => Promise<unknown>;
+  onInstallModule: (manifest: ModuleManifest) => Promise<unknown>;
+  onUninstallModule: (moduleId: string) => Promise<unknown>;
+  onUpdateModuleSettings: (moduleId: string, settings: Record<string, unknown>) => Promise<unknown>;
+}) {
+  const [tab, setTab] = useState<"installed" | "install">("installed");
+  const [search, setSearch] = useState("");
+  const [onlyPinned, setOnlyPinned] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [selectedSettingsMod, setSelectedSettingsMod] = useState<ModuleState | null>(null);
+
+  // Install third-party module form state
+  const [newId, setNewId] = useState("");
+  const [newName, setNewName] = useState("");
+  const [newDesc, setNewDesc] = useState("");
+  const [newKind, setNewKind] = useState<"client" | "server" | "hybrid">("hybrid");
+  const [newVersion, setNewVersion] = useState("1.0.0");
+  const [rawJsonMode, setRawJsonMode] = useState(false);
+  const [rawJson, setRawJson] = useState("");
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLocaleLowerCase("ru");
+    return modules.filter((m) => {
+      if (onlyPinned && !pinnedIds.includes(m.module_id)) return false;
+      if (!q) return true;
+      return (
+        m.manifest.name.toLocaleLowerCase("ru").includes(q) ||
+        (m.manifest.description || "").toLocaleLowerCase("ru").includes(q) ||
+        m.module_id.toLocaleLowerCase("ru").includes(q)
+      );
+    });
+  }, [modules, onlyPinned, pinnedIds, search]);
+
+  const builtins = filtered.filter((m) => m.builtin);
+  const thirdParty = filtered.filter((m) => !m.builtin);
+
+  const iconForModule = (m: ModuleState): string => {
+    if (m.module_id === BUILTIN_MODULE_IDS.WHITEBOARD) return "board";
+    if (m.module_id === BUILTIN_MODULE_IDS.KANBAN) return "check";
+    if (m.module_id === BUILTIN_MODULE_IDS.MCP) return "tiles";
+    if (m.module_id === BUILTIN_MODULE_IDS.TAMAGOTCHI) return "tune";
+    return m.manifest.icon || "puzzle";
+  };
+
+  const handleInstallSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback("");
+    try {
+      let manifest: ModuleManifest;
+      if (rawJsonMode) {
+        manifest = JSON.parse(rawJson) as ModuleManifest;
+      } else {
+        const cleanId = newId.trim() || `community.${newName.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+        manifest = {
+          id: cleanId,
+          name: newName.trim(),
+          version: newVersion.trim() || "1.0.0",
+          description: newDesc.trim() || "Сторонний модуль HyperCord",
+          kind: newKind,
+          api_version: CORE_API_VERSION,
+          icon: "puzzle",
+          permissions:
+            newKind === "client"
+              ? ["ui:rail", "storage:module", "events:subscribe"]
+              : newKind === "server"
+                ? ["server:kv", "events:emit"]
+                : ["ui:rail", "storage:module", "server:kv", "events:emit", "events:subscribe"],
+          entrypoints: {
+            ...(newKind !== "server"
+              ? {
+                  client: {
+                    slot: "modal",
+                    view_type: "declarative",
+                    title: newName.trim(),
+                    declarative_markdown: newDesc.trim() || "Установленный модуль работает через Core API v2.0.",
+                    actions: newKind === "hybrid" ? [{ id: "ping", label: "Проверить сервер (ping)", server_action: "ping" }] : [],
+                  },
+                }
+              : {}),
+            ...(newKind !== "client"
+              ? {
+                  server: {
+                    actions: ["ping", "kv.set", "kv.get", "kv.list", "event.emit"],
+                  },
+                }
+              : {}),
+          },
+        };
+      }
+      setBusyId("install");
+      await onInstallModule(manifest);
+      setFeedback(`Модуль «${manifest.name}» (${manifest.kind}) установлен`);
+      setNewId("");
+      setNewName("");
+      setNewDesc("");
+      setRawJson("");
+      setTab("installed");
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Ошибка установки модуля");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <StudioDialog id="plugins-dialog" open={open} onClose={onClose} labelledBy="plugins-title">
+      <section className="modal">
+        <header className="modal-head">
+          <div className="modal-heading">
+            <span className="item-icon"><TIcon id="tiles" /></span>
+            <div>
+              <h3 id="plugins-title">Модули и плагины</h3>
+              <p>Встроенные и сторонние client / server / hybrid модули (API v{CORE_API_VERSION}).</p>
+            </div>
+          </div>
+          <button type="button" className="x" aria-label="Закрыть плагины" onClick={onClose}>
+            <TIcon id="studio-x" />
+          </button>
+        </header>
+
+        <div className="modal-body">
+          <label className="pattern">
+            <TIcon id="search" />
+            <input
+              id="plugin-search"
+              type="search"
+              aria-label="Поиск модулей"
+              placeholder="Найти модуль…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </label>
+          <div className="filter-row" aria-label="Фильтр">
+            <button
+              type="button"
+              className="filter-pill"
+              aria-pressed={tab === "installed"}
+              onClick={() => setTab("installed")}
+            >
+              Установленные ({modules.length})
+            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                className="filter-pill"
+                aria-pressed={tab === "install"}
+                onClick={() => setTab("install")}
+              >
+                Установить модуль
+              </button>
+            )}
+          </div>
+
+          {tab === "installed" && (
+            <>
+              <details className="studio-options" id="plugin-settings">
+                <summary>Фильтры отображения</summary>
+                <label className="choice">
+                  <input
+                    id="plugins-only-pinned"
+                    type="checkbox"
+                    checked={onlyPinned}
+                    onChange={(e) => setOnlyPinned(e.target.checked)}
+                  />
+                  Только закреплённые на панели
+                </label>
+              </details>
+
+              <div id="plugin-catalog">
+                {builtins.length > 0 && (
+                  <section className="plugin-group">
+                    <span className="group-caption">ВСТРОЕННЫЕ МОДУЛИ (НЕУДАЛЯЕМЫЕ)</span>
+                    <div className="items">
+                      {builtins.map((m) => {
+                        const isPinned = pinnedIds.includes(m.module_id);
+                        return (
+                          <div key={m.module_id} className="catalog-pair" style={{ alignItems: "center", gap: "6px" }}>
+                            <button
+                              type="button"
+                              className="item"
+                              aria-pressed={isPinned}
+                              onClick={() => {
+                                if (m.enabled) onOpenModule(m);
+                              }}
+                              title={m.enabled ? `Открыть ${m.manifest.name}` : "Модуль отключён"}
+                            >
+                              <span className="item-icon"><TIcon id={iconForModule(m)} /></span>
+                              <span className="item-text">
+                                <strong>
+                                  {m.manifest.name}{" "}
+                                  <span style={{ opacity: 0.6, fontWeight: 400 }}>
+                                    v{m.version} · {m.kind}
+                                  </span>
+                                </strong>
+                                <small>{m.manifest.description || m.module_id}</small>
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary"
+                              title={isPinned ? "Открепить с панели" : "Закрепить на панели"}
+                              onClick={() => onTogglePin(m.module_id)}
+                              disabled={!m.enabled}
+                            >
+                              {isPinned ? "Открепить" : "На панель"}
+                            </button>
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                className={m.enabled ? "secondary" : "primary"}
+                                disabled={busyId === m.module_id}
+                                onClick={async () => {
+                                  setBusyId(m.module_id);
+                                  try {
+                                    await onSetModuleEnabled(m.module_id, !m.enabled);
+                                    setFeedback(`${m.manifest.name}: ${!m.enabled ? "включён" : "отключён"}`);
+                                  } catch (err) {
+                                    setFeedback(err instanceof Error ? err.message : "Ошибка");
+                                  } finally {
+                                    setBusyId(null);
+                                  }
+                                }}
+                              >
+                                {m.enabled ? "Выкл" : "Вкл"}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
+
+                {thirdParty.length > 0 && (
+                  <section className="plugin-group">
+                    <span className="group-caption">СТОРОННИЕ МОДУЛИ</span>
+                    <div className="items">
+                      {thirdParty.map((m) => {
+                        const isPinned = pinnedIds.includes(m.module_id);
+                        return (
+                          <div key={m.module_id} className="catalog-pair" style={{ alignItems: "center", gap: "6px" }}>
+                            <button
+                              type="button"
+                              className="item"
+                              aria-pressed={isPinned}
+                              onClick={() => {
+                                if (m.enabled) onOpenModule(m);
+                              }}
+                            >
+                              <span className="item-icon"><TIcon id={iconForModule(m)} /></span>
+                              <span className="item-text">
+                                <strong>
+                                  {m.manifest.name}{" "}
+                                  <span style={{ opacity: 0.6, fontWeight: 400 }}>
+                                    v{m.version} · {m.kind}
+                                  </span>
+                                </strong>
+                                <small>{m.last_error || m.manifest.description || m.module_id}</small>
+                              </span>
+                            </button>
+                            {m.kind !== "server" && m.enabled && (
+                              <button type="button" className="secondary" onClick={() => onTogglePin(m.module_id)}>
+                                {isPinned ? "Открепить" : "На панель"}
+                              </button>
+                            )}
+                            {isAdmin && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="secondary"
+                                  disabled={busyId === m.module_id}
+                                  onClick={async () => {
+                                    setBusyId(m.module_id);
+                                    try {
+                                      await onSetModuleEnabled(m.module_id, !m.enabled);
+                                      setFeedback(`${m.manifest.name}: ${!m.enabled ? "включён" : "отключён"}`);
+                                    } catch (err) {
+                                      setFeedback(err instanceof Error ? err.message : "Ошибка");
+                                    } finally {
+                                      setBusyId(null);
+                                    }
+                                  }}
+                                >
+                                  {m.enabled ? "Выкл" : "Вкл"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="secondary"
+                                  disabled={busyId === m.module_id}
+                                  onClick={async () => {
+                                    setBusyId(m.module_id);
+                                    try {
+                                      await onUninstallModule(m.module_id);
+                                      setFeedback(`Модуль ${m.manifest.name} удалён`);
+                                    } catch (err) {
+                                      setFeedback(err instanceof Error ? err.message : "Ошибка удаления");
+                                    } finally {
+                                      setBusyId(null);
+                                    }
+                                  }}
+                                >
+                                  Удалить
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
+
+                {selectedSettingsMod && isAdmin && (
+                  <div style={{ marginTop: "10px" }}>
+                    <p className="group-caption">НАСТРОЙКИ: {selectedSettingsMod.manifest.name}</p>
+                    {(selectedSettingsMod.manifest.settings_schema || []).map((field) => (
+                      <label key={field.key} className="field">
+                        {field.label}
+                        <input
+                          defaultValue={String(selectedSettingsMod.settings?.[field.key] ?? field.default ?? "")}
+                          onBlur={(e) => {
+                            const val = field.type === "number" ? Number(e.target.value) : e.target.value;
+                            void onUpdateModuleSettings(selectedSettingsMod.module_id, { [field.key]: val });
+                          }}
+                        />
+                      </label>
+                    ))}
+                  </div>
+                )}
+
+                {filtered.length === 0 && <p className="empty">Модули не найдены</p>}
+              </div>
+            </>
+          )}
+
+          {tab === "install" && isAdmin && (
+            <form id="new-plugin-form" className="new-plugin" onSubmit={handleInstallSubmit}>
+              <label className="choice" style={{ marginBottom: "8px" }}>
+                <input
+                  type="checkbox"
+                  checked={rawJsonMode}
+                  onChange={(e) => setRawJsonMode(e.target.checked)}
+                />
+                Вставить полный JSON-манифест вручную
+              </label>
+              {rawJsonMode ? (
+                <label className="field">
+                  Манифест модуля (JSON)
+                  <textarea
+                    rows={8}
+                    required
+                    value={rawJson}
+                    onChange={(e) => setRawJson(e.target.value)}
+                    placeholder='{"id":"community.demo","name":"Demo","version":"1.0.0","kind":"hybrid","api_version":"2.0",...}'
+                  />
+                </label>
+              ) : (
+                <>
+                  <label className="field">
+                    Идентификатор (например community.notes)
+                    <input
+                      value={newId}
+                      onChange={(e) => setNewId(e.target.value)}
+                      placeholder="community.standup"
+                      maxLength={64}
+                    />
+                  </label>
+                  <label className="field">
+                    Название
+                    <input
+                      id="new-plugin-name"
+                      required
+                      maxLength={64}
+                      value={newName}
+                      onChange={(e) => setNewName(e.target.value)}
+                      placeholder="Стендап-помощник"
+                    />
+                  </label>
+                  <label className="field">
+                    Описание
+                    <input
+                      id="new-plugin-description"
+                      maxLength={200}
+                      value={newDesc}
+                      onChange={(e) => setNewDesc(e.target.value)}
+                      placeholder="Что делает модуль"
+                    />
+                  </label>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+                    <label className="field">
+                      Тип архитектуры
+                      <select
+                        className="control-select"
+                        value={newKind}
+                        onChange={(e) => setNewKind(e.target.value as "client" | "server" | "hybrid")}
+                      >
+                        <option value="hybrid">Hybrid (клиент + сервер)</option>
+                        <option value="client">Client-side</option>
+                        <option value="server">Server-side</option>
+                      </select>
+                    </label>
+                    <label className="field">
+                      Версия (SemVer)
+                      <input value={newVersion} onChange={(e) => setNewVersion(e.target.value)} />
+                    </label>
+                  </div>
+                </>
+              )}
+              <div className="actions" style={{ justifyContent: "flex-end", marginTop: "6px" }}>
+                <button type="button" className="secondary" onClick={() => setTab("installed")}>
+                  Отмена
+                </button>
+                <button type="submit" className="primary" disabled={busyId === "install"}>
+                  {busyId === "install" ? "Установка…" : "Установить"}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+
+        <footer className="modal-foot">
+          <p id="plugin-feedback" role="status" aria-live="polite">
+            {feedback || `Активно модулей: ${modules.filter((m) => m.enabled).length} из ${modules.length}`}
+          </p>
+          <div className="actions">
+            <button type="button" className="secondary" onClick={onClose}>
+              Закрыть
+            </button>
+            {isAdmin && tab === "installed" && (
+              <button type="button" className="primary" id="plugin-new" onClick={() => setTab("install")}>
+                Добавить
+              </button>
+            )}
+          </div>
+        </footer>
+      </section>
+    </StudioDialog>
+  );
+}
+
+/* ---------------- 4. THIRD-PARTY MODULE RUNTIME MODAL ---------------- */
+export function CustomModuleDialog({
+  mod,
+  onClose,
+  onInvokeAction,
+}: {
+  mod: ModuleState | null;
+  onClose: () => void;
+  onInvokeAction: (moduleId: string, action: string, payload?: Record<string, unknown>) => Promise<Record<string, unknown>>;
+}) {
+  const [actionOutput, setActionOutput] = useState<string>("");
+  const [running, setRunning] = useState(false);
+
+  useEffect(() => {
+    setActionOutput("");
+  }, [mod?.module_id]);
+
+  return (
+    <StudioDialog id="custom-module-dialog" open={Boolean(mod)} onClose={onClose} labelledBy="custom-module-title">
+      {mod && (
+        <section className="modal">
+          <header className="modal-head">
+            <div className="modal-heading">
+              <span className="item-icon"><TIcon id={mod.manifest.icon || "puzzle"} /></span>
+              <div>
+                <h3 id="custom-module-title">{mod.manifest.name}</h3>
+                <p>{mod.module_id} · v{mod.version} · {mod.kind}</p>
+              </div>
+            </div>
+            <button type="button" className="x" aria-label="Закрыть модуль" onClick={onClose}>
+              <TIcon id="studio-x" />
+            </button>
+          </header>
+          <div className="modal-body">
+            <p style={{ fontSize: "13px", color: "var(--ink)", margin: "0 0 10px" }}>
+              {mod.manifest.entrypoints.client?.declarative_markdown || mod.manifest.description || "Модуль активен."}
+            </p>
+            {mod.manifest.entrypoints.server?.actions && mod.manifest.entrypoints.server.actions.length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginBottom: "10px" }}>
+                {mod.manifest.entrypoints.server.actions.map((act) => (
+                  <button
+                    key={act}
+                    type="button"
+                    className="secondary"
+                    disabled={running}
+                    onClick={async () => {
+                      setRunning(true);
+                      try {
+                        const res = await onInvokeAction(mod.module_id, act, {});
+                        setActionOutput(JSON.stringify(res, null, 2));
+                      } catch (err) {
+                        setActionOutput(err instanceof Error ? err.message : "Ошибка выполнения");
+                      } finally {
+                        setRunning(false);
+                      }
+                    }}
+                  >
+                    Выполнить: {act}
+                  </button>
+                ))}
+              </div>
+            )}
+            {actionOutput && (
+              <pre
+                style={{
+                  background: "var(--fill-side)",
+                  padding: "8px",
+                  borderRadius: "6px",
+                  fontSize: "11px",
+                  maxHeight: "180px",
+                  overflow: "auto",
+                  margin: 0,
+                }}
+              >
+                {actionOutput}
+              </pre>
+            )}
+          </div>
+          <footer className="modal-foot">
+            <p>Core API v{CORE_API_VERSION}</p>
+            <div className="actions">
+              <button type="button" className="secondary" onClick={onClose}>
+                Закрыть
+              </button>
+            </div>
+          </footer>
+        </section>
+      )}
+    </StudioDialog>
+  );
+}
+
+/* ---------------- 5. MESSAGE SEARCH DIALOG ---------------- */
+export function MessageSearchDialog({
+  open,
+  onClose,
+  scopeLabel,
+  messages,
+  members,
+  onJumpToMessage,
+}: {
+  open: boolean;
+  onClose: () => void;
+  scopeLabel: string;
+  messages: ChatMessage[];
+  members: Member[];
+  onJumpToMessage: (msg: ChatMessage) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [kind, setKind] = useState<"all" | "text" | "attachment">("all");
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setQuery("");
+      setKind("all");
+      setTimeout(() => inputRef.current?.focus(), 20);
+    }
+  }, [open]);
+
+  const results = useMemo(() => {
+    const q = query.trim().toLocaleLowerCase("ru");
+    if (!q) return [];
+    return [...messages]
+      .reverse()
+      .filter((m) => {
+        const hasAtt = Boolean(m.file_blob_id || m.file_name);
+        if (kind === "attachment" && !hasAtt) return false;
+        if (kind === "text" && hasAtt) return false;
+        const author = memberDisplayName(members.find((u) => u.user_id === m.sender_user_id), m.sender_user_id);
+        return (
+          m.text.toLocaleLowerCase("ru").includes(q) ||
+          (m.file_name || "").toLocaleLowerCase("ru").includes(q) ||
+          author.toLocaleLowerCase("ru").includes(q)
+        );
+      })
+      .slice(0, 40);
+  }, [kind, members, messages, query]);
+
+  return (
+    <StudioDialog id="message-search-dialog" open={open} onClose={onClose} labelledBy="message-search-title">
+      <section className="modal">
+        <header className="modal-head">
+          <div className="modal-heading">
+            <span className="item-icon"><TIcon id="search" /></span>
+            <div>
+              <h3 id="message-search-title">Поиск по сообщениям</h3>
+              <p id="search-scope">{scopeLabel}</p>
+            </div>
+          </div>
+          <button type="button" className="x" aria-label="Закрыть поиск" onClick={onClose}>
+            <TIcon id="studio-x" />
+          </button>
+        </header>
+        <div className="modal-body">
+          <form
+            id="message-search-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (results[0]) {
+                onClose();
+                onJumpToMessage(results[0]);
+              }
+            }}
+          >
+            <label className="pattern">
+              <TIcon id="search" />
+              <input
+                ref={inputRef}
+                id="message-search-input"
+                type="search"
+                aria-label="Запрос поиска"
+                placeholder="Слово, имя автора или файл…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+              <kbd>Enter</kbd>
+            </label>
+          </form>
+          <div className="filter-row" aria-label="Фильтр">
+            {(["all", "text", "attachment"] as const).map((k) => (
+              <button
+                key={k}
+                type="button"
+                className="filter-pill"
+                aria-pressed={kind === k}
+                onClick={() => setKind(k)}
+              >
+                {k === "all" ? "Все" : k === "text" ? "Сообщения" : "Вложения"}
+              </button>
+            ))}
+          </div>
+          <div className="items dense-rows" id="message-search-results" aria-label="Результаты поиска">
+            {results.map((m) => {
+              const author = memberDisplayName(members.find((u) => u.user_id === m.sender_user_id), "Участник");
+              const t = new Date(m.created_at * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+              return (
+                <button
+                  key={m.message_id}
+                  type="button"
+                  className="item"
+                  onClick={() => {
+                    onClose();
+                    onJumpToMessage(m);
+                  }}
+                >
+                  <span className="item-icon"><TIcon id={m.file_blob_id ? "file" : "hash"} /></span>
+                  <span className="item-text">
+                    <strong>{author}</strong>
+                    <small>{m.file_name ? `📎 ${m.file_name} — ${m.text}` : m.text}</small>
+                  </span>
+                  <span className="metadata">{t}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <footer className="modal-foot">
+          <p id="message-search-summary" role="status" aria-live="polite">
+            {!query.trim()
+              ? "Локальный E2EE поиск по открытой переписке"
+              : results.length
+                ? `Найдено: ${results.length}`
+                : "Ничего не найдено"}
+          </p>
+          <div className="actions">
+            <button type="button" className="secondary" onClick={onClose}>
+              Отмена
+            </button>
+            <button
+              type="button"
+              className="primary"
+              id="search-go"
+              disabled={results.length === 0}
+              onClick={() => {
+                if (results[0]) {
+                  onClose();
+                  onJumpToMessage(results[0]);
+                }
+              }}
+            >
+              Перейти
+            </button>
+          </div>
+        </footer>
+      </section>
+    </StudioDialog>
+  );
+}
+
+/* ---------------- 6. COMMAND PALETTE DIALOG (Ctrl+K) ---------------- */
+export interface PaletteCommand {
+  id: string;
+  group: string;
+  title: string;
+  detail: string;
+  icon: string;
+  keys: string;
+  run: () => void;
+}
+
+export function PaletteDialog({
+  open,
+  onClose,
+  commands,
+}: {
+  open: boolean;
+  onClose: () => void;
+  commands: PaletteCommand[];
+}) {
+  const [query, setQuery] = useState("");
+  const [selectedIdx, setSelectedIdx] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setQuery("");
+      setSelectedIdx(0);
+      setTimeout(() => inputRef.current?.focus(), 20);
+    }
+  }, [open]);
+
+  const filtered = useMemo(() => {
+    const parts = query.trim().toLocaleLowerCase("ru").replace(/ё/g, "е").split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return commands.slice(0, 18);
+    return commands.filter((c) => {
+      const hay = `${c.title} ${c.detail} ${c.keys}`.toLocaleLowerCase("ru").replace(/ё/g, "е");
+      return parts.every((p) => hay.includes(p));
+    });
+  }, [commands, query]);
+
+  useEffect(() => {
+    setSelectedIdx(0);
+  }, [query]);
+
+  const grouped = useMemo(() => {
+    const map = new Map<string, Array<{ cmd: PaletteCommand; flatIdx: number }>>();
+    filtered.forEach((cmd, flatIdx) => {
+      const list = map.get(cmd.group) || [];
+      list.push({ cmd, flatIdx });
+      map.set(cmd.group, list);
+    });
+    return Array.from(map.entries());
+  }, [filtered]);
+
+  return (
+    <StudioDialog id="palette-dialog" open={open} onClose={onClose} labelledBy="palette-title">
+      <section className="modal">
+        <h3 id="palette-title" className="palette-sr">Командная палитра</h3>
+        <div className="palette-search">
+          <TIcon id="search" />
+          <input
+            ref={inputRef}
+            id="palette-query"
+            type="text"
+            role="combobox"
+            aria-controls="palette-rows"
+            aria-expanded={filtered.length > 0}
+            aria-autocomplete="list"
+            aria-label="Поиск действий, каналов и модулей"
+            placeholder="Действие, канал, голос или модуль…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setSelectedIdx((i) => (filtered.length ? (i + 1) % filtered.length : 0));
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setSelectedIdx((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0));
+              } else if (e.key === "Enter" && filtered[selectedIdx]) {
+                e.preventDefault();
+                const cmd = filtered[selectedIdx];
+                onClose();
+                cmd.run();
+              }
+            }}
+          />
+          <button type="button" className="x" aria-label="Закрыть команды" onClick={onClose}>
+            <TIcon id="studio-x" />
+          </button>
+        </div>
+        <div className="palette-rows" id="palette-rows" role="listbox" aria-label="Подходящие команды">
+          {grouped.map(([label, entries]) => (
+            <div key={label} className="palette-group" role="group" aria-label={label}>
+              <span className="group-caption">{label}</span>
+              {entries.map(({ cmd, flatIdx }) => (
+                <div
+                  key={cmd.id}
+                  className="palette-row"
+                  role="option"
+                  aria-selected={flatIdx === selectedIdx}
+                  onMouseEnter={() => setSelectedIdx(flatIdx)}
+                  onClick={() => {
+                    onClose();
+                    cmd.run();
+                  }}
+                >
+                  <span className="item-icon"><TIcon id={cmd.icon} /></span>
+                  <span className="palette-copy">
+                    <span className="palette-title">{cmd.title}</span>
+                    <span className="palette-detail">{cmd.detail}</span>
+                  </span>
+                  <span className="palette-key" aria-hidden="true">↵</span>
+                </div>
+              ))}
+            </div>
+          ))}
+          {filtered.length === 0 && (
+            <p className="palette-empty">Ничего не найдено. Попробуйте другой запрос.</p>
+          )}
+        </div>
+        <footer className="modal-foot palette-foot">
+          <p id="palette-count" role="status" aria-live="polite">
+            {filtered.length ? `Найдено: ${filtered.length}` : "Нет результатов"}
+          </p>
+          <div className="actions" aria-hidden="true">
+            <span><kbd className="palette-key">↑↓</kbd> выбор</span>
+            <span><kbd className="palette-key">↵</kbd> открыть</span>
+            <span><kbd className="palette-key">Esc</kbd> закрыть</span>
+          </div>
+        </footer>
+      </section>
+    </StudioDialog>
+  );
+}
+
+/* ---------------- 7. GIF DIALOG (REAL /api/giphy) ---------------- */
+export function GifDialog({
+  open,
+  onClose,
+  apiFetch,
+  onSelectGifUrl,
+  onUploadLocalGif,
+}: {
+  open: boolean;
+  onClose: () => void;
+  apiFetch: (path: string, opts?: RequestInit, tok?: string) => Promise<Record<string, unknown>>;
+  onSelectGifUrl: (url: string) => void;
+  onUploadLocalGif: (file: File) => void;
+}) {
+  const [q, setQ] = useState("");
+  const [items, setItems] = useState<Array<{ id: string; title: string; url: string; preview?: string }>>([]);
+  const [loading, setLoading] = useState(false);
+  const localRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    const timer = setTimeout(async () => {
+      setLoading(true);
+      try {
+        const res = await apiFetch(`/api/giphy?q=${encodeURIComponent(q.trim())}`);
+        if (!alive) return;
+        const arr = Array.isArray(res.items) ? (res.items as Array<{ id: string; title: string; url: string; preview?: string }>) : [];
+        setItems(arr);
+      } catch {
+        if (alive) setItems([]);
+      } finally {
+        if (alive) setLoading(false);
+      }
+    }, 180);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [open, q, apiFetch]);
+
+  return (
+    <StudioDialog id="gif-dialog" open={open} onClose={onClose} compact labelledBy="gif-dialog-heading">
+      <section className="modal">
+        <header className="modal-head">
+          <div className="modal-heading">
+            <span className="item-icon"><TIcon id="studio-photo" /></span>
+            <div>
+              <h3 id="gif-dialog-heading">GIF</h3>
+              <p>Выберите GIF для открытой переписки.</p>
+            </div>
+          </div>
+          <button type="button" className="x" aria-label="Закрыть окно" onClick={onClose}>
+            <TIcon id="studio-x" />
+          </button>
+        </header>
+        <div className="modal-body">
+          <label className="pattern" style={{ marginBottom: "8px" }}>
+            <TIcon id="search" />
+            <input
+              type="search"
+              placeholder="Найти GIF…"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+            />
+          </label>
+          <div id="gif-grid">
+            {items.map((g) => (
+              <button
+                key={g.id || g.url}
+                type="button"
+                className="gif-tile"
+                onClick={() => {
+                  onSelectGifUrl(g.url);
+                  onClose();
+                }}
+              >
+                <img src={g.preview || g.url} alt={g.title || "GIF"} draggable={false} />
+              </button>
+            ))}
+          </div>
+          {!loading && items.length === 0 && <p className="empty">GIF не найдены.</p>}
+          <input
+            ref={localRef}
+            id="gif-local"
+            type="file"
+            accept="image/gif,.gif"
+            hidden
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) {
+                onUploadLocalGif(f);
+                onClose();
+              }
+              e.target.value = "";
+            }}
+          />
+        </div>
+        <footer className="modal-foot">
+          <p>{loading ? "Загрузка…" : "Giphy / локальный файл"}</p>
+          <div className="actions">
+            <button type="button" className="secondary" onClick={onClose}>
+              Закрыть
+            </button>
+            <button type="button" className="primary" id="gif-local-button" onClick={() => localRef.current?.click()}>
+              Выбрать GIF с устройства
+            </button>
+          </div>
+        </footer>
+      </section>
+    </StudioDialog>
+  );
+}
+
+/* ---------------- 8. MEDIA VIEWER DIALOG ---------------- */
+export function MediaViewerDialog({
+  media,
+  onClose,
+}: {
+  media: { url: string; name: string } | null;
+  onClose: () => void;
+}) {
+  return (
+    <StudioDialog id="media-viewer" open={Boolean(media)} onClose={onClose} compact labelledBy="media-viewer-heading">
+      {media && (
+        <section className="modal">
+          <header className="modal-head">
+            <div className="modal-heading">
+              <span className="item-icon"><TIcon id="studio-photo" /></span>
+              <div>
+                <h3 id="media-viewer-heading">Просмотр вложения</h3>
+                <p>Расшифрованное E2EE изображение.</p>
+              </div>
+            </div>
+            <button type="button" className="x" aria-label="Закрыть окно" onClick={onClose}>
+              <TIcon id="studio-x" />
+            </button>
+          </header>
+          <div className="modal-body studio-media">
+            <img id="media-full" src={media.url} alt={media.name} draggable={false} />
+          </div>
+          <footer className="modal-foot">
+            <p id="studio-media-caption">{media.name}</p>
+            <div className="actions">
+              <a className="secondary" href={media.url} download={media.name} style={{ textDecoration: "none" }}>
+                Скачать
+              </a>
+              <button type="button" className="secondary" onClick={onClose}>
+                Закрыть
+              </button>
+            </div>
+          </footer>
+        </section>
+      )}
+    </StudioDialog>
+  );
+}
+
+/* ---------------- 9. VOICE ROOM PARTICIPANTS DIALOG ---------------- */
+export function VoiceRoomDialog({
+  room,
+  participants,
+  members,
+  selfUserId,
+  onJoin,
+  onClose,
+}: {
+  room: Channel | null;
+  participants: VoiceParticipant[];
+  members: Member[];
+  selfUserId: string;
+  onJoin: (channelId: string) => void;
+  onClose: () => void;
+}) {
+  return (
+    <StudioDialog id="voice-dialog" open={Boolean(room)} onClose={onClose} compact labelledBy="voice-dialog-heading">
+      {room && (
+        <section className="modal">
+          <header className="modal-head">
+            <div className="modal-heading">
+              <span className="item-icon"><TIcon id="mic" /></span>
+              <div>
+                <h3 id="voice-dialog-heading">
+                  <span id="voice-dialog-title">
+                    {room.name} · {participants.length}
+                  </span>
+                </h3>
+                <p>Участники голосового канала (макс. {room.max_participants || 10}).</p>
+              </div>
+            </div>
+            <button type="button" className="x" aria-label="Закрыть окно" onClick={onClose}>
+              <TIcon id="studio-x" />
+            </button>
+          </header>
+          <div className="modal-body">
+            <ul id="voice-dialog-list">
+              {participants.length === 0 && <li>Сейчас никого нет</li>}
+              {participants.map((p) => {
+                const mem = members.find((m) => m.user_id === p.user_id);
+                return (
+                  <li key={p.device_id}>
+                    <TemplateAvatar member={mem} className="voice-avatar" speaking={p.speaking} />
+                    <span>
+                      {memberDisplayName(mem, p.user_id.slice(0, 8))}
+                      {p.user_id === selfUserId ? " (Вы)" : ""}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+          <footer className="modal-foot">
+            <p>Go-SFU голосовой канал</p>
+            <div className="actions">
+              <button type="button" className="secondary" onClick={onClose}>
+                Закрыть
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => {
+                  onJoin(room.channel_id);
+                  onClose();
+                }}
+              >
+                Войти в комнату
+              </button>
+            </div>
+          </footer>
+        </section>
+      )}
+    </StudioDialog>
+  );
+}
+
+/* ---------------- 10. CREATE CHANNEL (TEXT OR VOICE) DIALOG ---------------- */
+export function CreateChannelDialog({
+  open,
+  defaultKind,
+  onClose,
+  onCreate,
+}: {
+  open: boolean;
+  defaultKind: "text" | "voice";
+  onClose: () => void;
+  onCreate: (name: string, kind: "text" | "voice", maxParticipants: number) => Promise<void>;
+}) {
+  const [name, setName] = useState("");
+  const [kind, setKind] = useState<"text" | "voice">(defaultKind);
+  const [maxP, setMaxP] = useState(10);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setName("");
+      setKind(defaultKind);
+      setMaxP(10);
+    }
+  }, [open, defaultKind]);
+
+  return (
+    <StudioDialog id="create-channel-dialog" open={open} onClose={onClose} compact labelledBy="create-channel-heading">
+      <section className="modal">
+        <header className="modal-head">
+          <div className="modal-heading">
+            <span className="item-icon"><TIcon id={kind === "voice" ? "phone" : "hash"} /></span>
+            <div>
+              <h3 id="create-channel-heading">
+                {kind === "voice" ? "Новый голосовой канал" : "Новый текстовый канал"}
+              </h3>
+              <p>Будет доступен участникам рабочего пространства.</p>
+            </div>
+          </div>
+          <button type="button" className="x" aria-label="Закрыть окно" onClick={onClose}>
+            <TIcon id="studio-x" />
+          </button>
+        </header>
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!name.trim()) return;
+            setSaving(true);
+            try {
+              await onCreate(name.trim(), kind, maxP);
+              onClose();
+            } finally {
+              setSaving(false);
+            }
+          }}
+        >
+          <div className="modal-body">
+            <label className="field">
+              Тип канала
+              <select
+                className="control-select"
+                value={kind}
+                onChange={(e) => setKind(e.target.value as "text" | "voice")}
+              >
+                <option value="text">Текстовый канал (#)</option>
+                <option value="voice">Голосовой канал (SFU)</option>
+              </select>
+            </label>
+            <label className="field">
+              Название
+              <input
+                required
+                maxLength={32}
+                placeholder={kind === "voice" ? "Переговорная" : "обсуждение"}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+              />
+            </label>
+            {kind === "voice" && (
+              <label className="field">
+                Максимум участников (2–10)
+                <input
+                  type="number"
+                  min={2}
+                  max={10}
+                  value={maxP}
+                  onChange={(e) => setMaxP(Math.max(2, Math.min(10, Number(e.target.value) || 10)))}
+                />
+              </label>
+            )}
+          </div>
+          <footer className="modal-foot">
+            <p>{kind === "voice" ? "Многопользовательский SFU" : "E2EE текстовый канал"}</p>
+            <div className="actions">
+              <button type="button" className="secondary" onClick={onClose}>
+                Отмена
+              </button>
+              <button type="submit" className="primary" disabled={saving || !name.trim()}>
+                {saving ? "Создание…" : "Создать"}
+              </button>
+            </div>
+          </footer>
+        </form>
+      </section>
+    </StudioDialog>
+  );
+}
