@@ -1,0 +1,268 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"hypercord/server/internal/store"
+)
+
+func (s *Server) handleGetWhiteboard(w http.ResponseWriter, r *http.Request) {
+	boardID := strings.TrimSpace(r.URL.Query().Get("board_id"))
+	if boardID == "" || len(boardID) > 64 {
+		boardID = "default"
+	}
+	items, err := s.store.ListWhiteboardElements(boardID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	boards, _ := s.store.ListWhiteboardBoards()
+	writeJSON(w, http.StatusOK, map[string]any{"elements": items, "boards": boards, "board_id": boardID})
+}
+
+func (s *Server) handleListKanban(w http.ResponseWriter, r *http.Request) {
+	tasks, err := s.store.ListKanbanTasks()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
+}
+
+func (s *Server) handleGetKanban(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "missing task id")
+		return
+	}
+	task, err := s.store.GetKanbanTask(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "task not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	writeJSON(w, http.StatusOK, task)
+}
+
+func (s *Server) handleCreateKanban(w http.ResponseWriter, r *http.Request) {
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	var req struct {
+		Title       string `json:"title"`
+		Description string `json:"description"`
+		ColumnID    string `json:"column_id"`
+		Priority    string `json:"priority"`
+		AssigneeID  string `json:"assignee_id"`
+	}
+	if err := decodeJSONBody(w, r, &req, 64*1024); err != nil {
+		writeJSONDecodeError(w, err)
+		return
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" || len([]rune(title)) > 200 {
+		writeErr(w, http.StatusBadRequest, "invalid title")
+		return
+	}
+	desc := strings.TrimSpace(req.Description)
+	if len([]rune(desc)) > 8000 {
+		writeErr(w, http.StatusBadRequest, "description too long")
+		return
+	}
+	col := req.ColumnID
+	if col != "todo" && col != "in_progress" && col != "review" && col != "done" {
+		col = "todo"
+	}
+	prio := req.Priority
+	if prio != "low" && prio != "medium" && prio != "high" {
+		prio = "medium"
+	}
+	assigneeID := strings.TrimSpace(req.AssigneeID)
+	if ok, err := s.store.ValidateActiveAssignee(assigneeID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	} else if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid assignee_id")
+		return
+	}
+	now := time.Now().Unix()
+	t := store.KanbanTask{
+		TaskID:      uuid.NewString(),
+		Title:       title,
+		Description: desc,
+		ColumnID:    col,
+		Priority:    prio,
+		AssigneeID:  assigneeID,
+		Position:    int(now % 1000000),
+		CreatedBy:   userID,
+		UpdatedBy:   userID,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := s.store.CreateKanbanTask(t); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	if afterBytes, err := json.Marshal(t); err == nil {
+		_, _ = s.store.RecordKanbanEvent(store.KanbanEvent{
+			TaskID:      t.TaskID,
+			Action:      "create",
+			ActorUserID: userID,
+			AfterJSON:   string(afterBytes),
+			CreatedAt:   now,
+		})
+	}
+	s.hub.BroadcastEvent("kanban.updated", map[string]any{"action": "create", "task": t}, "")
+	writeJSON(w, http.StatusCreated, t)
+}
+
+func (s *Server) handleUpdateKanban(w http.ResponseWriter, r *http.Request) {
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "missing task id")
+		return
+	}
+	before, err := s.store.GetKanbanTask(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "task not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	cur := before
+	var req struct {
+		Title       *string `json:"title"`
+		Description *string `json:"description"`
+		ColumnID    *string `json:"column_id"`
+		Priority    *string `json:"priority"`
+		AssigneeID  *string `json:"assignee_id"`
+		Position    *int    `json:"position"`
+	}
+	if err := decodeJSONBody(w, r, &req, 64*1024); err != nil {
+		writeJSONDecodeError(w, err)
+		return
+	}
+	if req.Title != nil {
+		title := strings.TrimSpace(*req.Title)
+		if title == "" || len([]rune(title)) > 200 {
+			writeErr(w, http.StatusBadRequest, "invalid title")
+			return
+		}
+		cur.Title = title
+	}
+	if req.Description != nil {
+		desc := strings.TrimSpace(*req.Description)
+		if len([]rune(desc)) > 8000 {
+			writeErr(w, http.StatusBadRequest, "description too long")
+			return
+		}
+		cur.Description = desc
+	}
+	if req.ColumnID != nil {
+		col := *req.ColumnID
+		if col != "todo" && col != "in_progress" && col != "review" && col != "done" {
+			col = "todo"
+		}
+		cur.ColumnID = col
+	}
+	if req.Priority != nil {
+		prio := *req.Priority
+		if prio != "low" && prio != "medium" && prio != "high" {
+			prio = "medium"
+		}
+		cur.Priority = prio
+	}
+	if req.AssigneeID != nil {
+		assigneeID := strings.TrimSpace(*req.AssigneeID)
+		if ok, err := s.store.ValidateActiveAssignee(assigneeID); err != nil {
+			writeErr(w, http.StatusInternalServerError, "db error")
+			return
+		} else if !ok {
+			writeErr(w, http.StatusBadRequest, "invalid assignee_id")
+			return
+		}
+		cur.AssigneeID = assigneeID
+	}
+	if req.Position != nil {
+		cur.Position = *req.Position
+	}
+	cur.UpdatedBy = userID
+	cur.UpdatedAt = time.Now().Unix()
+	if err := s.store.UpdateKanbanTask(cur); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "task not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	if before != cur {
+		action := "update"
+		if before.ColumnID != cur.ColumnID && before.Title == cur.Title && before.Description == cur.Description && before.Priority == cur.Priority && before.AssigneeID == cur.AssigneeID {
+			action = "move"
+		} else if before.AssigneeID != cur.AssigneeID && before.Title == cur.Title && before.Description == cur.Description && before.Priority == cur.Priority && before.ColumnID == cur.ColumnID {
+			action = "assign"
+		}
+		beforeBytes, errBefore := json.Marshal(before)
+		afterBytes, errAfter := json.Marshal(cur)
+		if errBefore == nil && errAfter == nil {
+			_, _ = s.store.RecordKanbanEvent(store.KanbanEvent{
+				TaskID:      cur.TaskID,
+				Action:      action,
+				ActorUserID: userID,
+				BeforeJSON:  string(beforeBytes),
+				AfterJSON:   string(afterBytes),
+				CreatedAt:   cur.UpdatedAt,
+			})
+		}
+	}
+	s.hub.BroadcastEvent("kanban.updated", map[string]any{"action": "update", "task": cur}, "")
+	writeJSON(w, http.StatusOK, cur)
+}
+
+func (s *Server) handleDeleteKanban(w http.ResponseWriter, r *http.Request) {
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "missing task id")
+		return
+	}
+	before, err := s.store.GetKanbanTask(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "task not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	if err := s.store.DeleteKanbanTask(id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "task not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	if beforeBytes, err := json.Marshal(before); err == nil {
+		_, _ = s.store.RecordKanbanEvent(store.KanbanEvent{
+			TaskID:      id,
+			Action:      "delete",
+			ActorUserID: userID,
+			BeforeJSON:  string(beforeBytes),
+			CreatedAt:   time.Now().Unix(),
+		})
+	}
+	s.hub.BroadcastEvent("kanban.updated", map[string]any{"action": "delete", "task_id": id}, "")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}

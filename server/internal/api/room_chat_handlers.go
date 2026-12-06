@@ -1,0 +1,374 @@
+package api
+
+import (
+	"encoding/base64"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"hypercord/server/internal/store"
+)
+
+func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
+	users, err := s.store.ListActiveUsers()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	onlineSet := make(map[string]bool)
+	for _, did := range s.hub.OnlineDeviceIDs() {
+		onlineSet[did] = true
+	}
+	type memberDTO struct {
+		UserID          string         `json:"user_id"`
+		Username        string         `json:"username"`
+		DisplayName     string         `json:"display_name"`
+		Bio             string         `json:"bio"`
+		AvatarColor     string         `json:"avatar_color"`
+		AvatarURL       string         `json:"avatar_url"`
+		Role            string         `json:"role"`
+		IsBot           bool           `json:"is_bot"`
+		IdentityPubkey  string         `json:"identity_pubkey"`
+		StatusText      string         `json:"status_text"`
+		StatusColor     string         `json:"status_color"`
+		Devices         []store.Device `json:"devices"`
+		OnlineDeviceIDs []string       `json:"online_device_ids"`
+		Online          bool           `json:"online"`
+		Platforms       []string       `json:"platforms"`
+		PresenceStatus  string         `json:"presence_status"`
+	}
+	out := make([]memberDTO, 0, len(users))
+	for _, u := range users {
+		devs, _ := s.store.ListUserDevices(u.UserID)
+		var onlineDevs []string
+		for _, d := range devs {
+			if onlineSet[d.DeviceID] {
+				onlineDevs = append(onlineDevs, d.DeviceID)
+			}
+		}
+		out = append(out, memberDTO{
+			UserID:          u.UserID,
+			Username:        u.Username,
+			DisplayName:     u.DisplayName,
+			Bio:             u.Bio,
+			AvatarColor:     u.AvatarColor,
+			AvatarURL:       u.AvatarURL,
+			Role:            u.Role,
+			IsBot:           u.IsBot,
+			IdentityPubkey:  base64.RawURLEncoding.EncodeToString(u.IdentityPubkey),
+			StatusText:      u.StatusText,
+			StatusColor:     u.StatusColor,
+			Devices:         devs,
+			OnlineDeviceIDs: onlineDevs,
+			Online:          len(onlineDevs) > 0,
+			Platforms:       s.hub.UserPlatforms(u.UserID),
+			PresenceStatus:  s.store.GetUserPresenceStatus(u.UserID),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"members": out})
+}
+
+func (s *Server) handleGetRoomKeys(w http.ResponseWriter, r *http.Request) {
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	keys, err := s.store.GetRoomKeysForUser(userID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
+}
+
+func (s *Server) handleSaveRoomKeys(w http.ResponseWriter, r *http.Request) {
+	granterID, _ := r.Context().Value(ctxUserID).(string)
+	var req struct {
+		Keys []struct {
+			Epoch            int    `json:"epoch"`
+			UserID           string `json:"user_id"`
+			EncryptedRoomKey string `json:"encrypted_room_key"`
+		} `json:"keys"`
+	}
+	if err := decodeJSONBody(w, r, &req, 256*1024); err != nil || len(req.Keys) == 0 {
+		if err != nil {
+			writeJSONDecodeError(w, err)
+		} else {
+			writeErr(w, http.StatusBadRequest, "invalid keys")
+		}
+		return
+	}
+	now := time.Now().Unix()
+	toSave := make([]store.RoomKey, 0, len(req.Keys))
+	for _, k := range req.Keys {
+		if k.Epoch <= 0 || k.UserID == "" || k.EncryptedRoomKey == "" {
+			continue
+		}
+		toSave = append(toSave, store.RoomKey{
+			Epoch:            k.Epoch,
+			UserID:           k.UserID,
+			EncryptedRoomKey: k.EncryptedRoomKey,
+			GrantedBy:        granterID,
+			CreatedAt:        now,
+		})
+	}
+	if err := s.store.SaveRoomKeys(toSave); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.hub.BroadcastEvent("room.key_updated", map[string]any{"granted_by": granterID}, "")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	var req struct {
+		StatusText  string `json:"status_text"`
+		StatusColor string `json:"status_color"`
+	}
+	if err := decodeJSONBody(w, r, &req, 64*1024); err != nil {
+		writeJSONDecodeError(w, err)
+		return
+	}
+	txt := strings.TrimSpace(req.StatusText)
+	if len([]rune(txt)) > 40 {
+		txt = string([]rune(txt)[:40])
+	}
+	col := strings.TrimSpace(req.StatusColor)
+	if col == "" {
+		col = "#5865F2"
+	}
+	if err := s.store.UpdateUserStatus(userID, txt, col); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.hub.BroadcastEvent("user.status", map[string]any{
+		"user_id":      userID,
+		"status_text":  txt,
+		"status_color": col,
+	}, "")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status_text": txt, "status_color": col})
+}
+
+func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	var req struct {
+		DisplayName string `json:"display_name"`
+		Bio         string `json:"bio"`
+		AvatarColor string `json:"avatar_color"`
+		AvatarURL   string `json:"avatar_url"`
+		StatusText  string `json:"status_text"`
+		StatusColor string `json:"status_color"`
+	}
+	if err := decodeJSONBody(w, r, &req, 64*1024); err != nil {
+		writeJSONDecodeError(w, err)
+		return
+	}
+	disp := strings.TrimSpace(req.DisplayName)
+	if len([]rune(disp)) > 32 {
+		disp = string([]rune(disp)[:32])
+	}
+	bio := strings.TrimSpace(req.Bio)
+	if len([]rune(bio)) > 200 {
+		bio = string([]rune(bio)[:200])
+	}
+	avCol := strings.TrimSpace(req.AvatarColor)
+	if avCol == "" {
+		avCol = "#5865F2"
+	}
+	avURL := strings.TrimSpace(req.AvatarURL)
+	if len(avURL) > 200*1024 {
+		writeErr(w, http.StatusBadRequest, "avatar too large")
+		return
+	}
+	if avURL != "" && !strings.HasPrefix(avURL, "data:image/") && !strings.HasPrefix(avURL, "https://") {
+		avURL = ""
+	}
+	stTxt := strings.TrimSpace(req.StatusText)
+	if len([]rune(stTxt)) > 40 {
+		stTxt = string([]rune(stTxt)[:40])
+	}
+	stCol := strings.TrimSpace(req.StatusColor)
+	if stCol == "" {
+		stCol = "#5865F2"
+	}
+	if err := s.store.UpdateUserProfile(userID, disp, bio, avCol, avURL, stTxt, stCol); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.hub.BroadcastEvent("user.profile", map[string]any{
+		"user_id":      userID,
+		"display_name": disp,
+		"bio":          bio,
+		"avatar_color": avCol,
+		"avatar_url":   avURL,
+		"status_text":  stTxt,
+		"status_color": stCol,
+	}, "")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"display_name": disp,
+		"bio":          bio,
+		"avatar_color": avCol,
+		"avatar_url":   avURL,
+		"status_text":  stTxt,
+		"status_color": stCol,
+	})
+}
+
+func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
+	channelID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
+	if channelID == "" {
+		writeErr(w, http.StatusBadRequest, "channel_id is required")
+		return
+	}
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	role, _ := r.Context().Value(ctxRole).(string)
+	beforeSeq, _ := strconv.ParseInt(r.URL.Query().Get("before_seq"), 10, 64)
+	afterSeqRaw := r.URL.Query().Get("after_seq")
+	afterSeq, afterSeqErr := strconv.ParseInt(afterSeqRaw, 10, 64)
+	if afterSeqRaw != "" && (afterSeqErr != nil || afterSeq <= 0) {
+		writeErr(w, http.StatusBadRequest, "after_seq must be a positive sequence")
+		return
+	}
+	if beforeSeq > 0 && afterSeq > 0 {
+		writeErr(w, http.StatusBadRequest, "before_seq and after_seq cannot be combined")
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var msgs []store.Message
+	var hasMore bool
+	var err error
+	if afterSeq > 0 {
+		msgs, hasMore, err = s.store.ListMessagesAfterChannelForUser(channelID, userID, role, afterSeq, limit)
+	} else {
+		msgs, hasMore, err = s.store.ListMessagesBeforeForUser(channelID, userID, role, beforeSeq, limit)
+	}
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrChannelAccessDenied) {
+		writeErr(w, http.StatusNotFound, "channel not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	if msgs == nil {
+		msgs = []store.Message{}
+	}
+	readStates, _ := s.store.ListChannelReads(channelID)
+	if readStates == nil {
+		readStates = map[string]int64{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages":    msgs,
+		"has_more":    hasMore,
+		"read_states": readStates,
+	})
+}
+
+func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request) {
+	role, _ := r.Context().Value(ctxRole).(string)
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	chs, err := s.store.ListAccessibleChannels(userID, role)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "channel access check failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"channels": chs})
+}
+
+func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
+	role, _ := r.Context().Value(ctxRole).(string)
+	if role != "admin" {
+		writeErr(w, http.StatusForbidden, "admin only")
+		return
+	}
+	id := r.PathValue("id")
+	var req struct {
+		Name         string    `json:"name"`
+		AllowedUsers *[]string `json:"allowed_users"`
+	}
+	if err := decodeJSONBody(w, r, &req, 64*1024); err != nil {
+		writeJSONDecodeError(w, err)
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if len(name) < 1 || len(name) > 32 {
+		writeErr(w, http.StatusBadRequest, "invalid channel name")
+		return
+	}
+	var updateErr error
+	if req.AllowedUsers == nil {
+		// Name-only updates must not read and rewrite ACL state: doing so can
+		// overwrite a concurrent membership change with a stale snapshot.
+		updateErr = s.store.UpdateChannelName(id, name)
+	} else {
+		updateErr = s.store.UpdateChannel(id, name, *req.AllowedUsers)
+	}
+	if updateErr != nil {
+		err := updateErr
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeErr(w, http.StatusNotFound, "channel or member not found")
+		case errors.Is(err, store.ErrInvalidChannelAccessList):
+			writeErr(w, http.StatusBadRequest, "invalid channel member list")
+		default:
+			writeErr(w, http.StatusInternalServerError, "db error")
+		}
+		return
+	}
+	s.hub.BroadcastEvent("channel.updated", map[string]any{}, "")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
+	role, _ := r.Context().Value(ctxRole).(string)
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	if role != "admin" {
+		writeErr(w, http.StatusForbidden, "admin only")
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSONBody(w, r, &req, 64*1024); err != nil {
+		writeJSONDecodeError(w, err)
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if len(name) < 1 || len(name) > 32 {
+		writeErr(w, http.StatusBadRequest, "invalid channel name")
+		return
+	}
+	ch := store.Channel{
+		ChannelID: uuid.NewString()[:8],
+		Name:      name,
+		CreatedBy: userID,
+		CreatedAt: time.Now().Unix(),
+	}
+	if err := s.store.CreateChannel(ch); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	s.hub.BroadcastEvent("channel.updated", map[string]any{}, "")
+	writeJSON(w, http.StatusCreated, ch)
+}
+
+func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
+	role, _ := r.Context().Value(ctxRole).(string)
+	if role != "admin" {
+		writeErr(w, http.StatusForbidden, "admin only")
+		return
+	}
+	cid := r.PathValue("id")
+	if err := s.store.DeleteChannel(cid); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.hub.BroadcastEvent("channel.updated", map[string]any{}, "")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
