@@ -89,16 +89,20 @@ func (m *Manager) ConsumeWebAuthnChallenge(challenge, expectedPurpose string) (W
 }
 
 type webAuthnClientData struct {
-	Type      string `json:"type"`
-	Challenge string `json:"challenge"`
-	Origin    string `json:"origin"`
+	Type        string `json:"type"`
+	Challenge   string `json:"challenge"`
+	Origin      string `json:"origin"`
+	CrossOrigin bool   `json:"crossOrigin"`
 }
 
-// VerifyWebAuthnClientData validates W3C WebAuthn clientDataJSON type, challenge, and origin.
+// VerifyWebAuthnClientData validates W3C WebAuthn clientDataJSON type, challenge, origin, and rejects crossOrigin ceremonies.
 func VerifyWebAuthnClientData(clientDataBytes []byte, expectedType, expectedChallenge, expectedOrigin string) error {
 	var cd webAuthnClientData
 	if err := json.Unmarshal(clientDataBytes, &cd); err != nil {
 		return errors.New("invalid clientDataJSON")
+	}
+	if cd.CrossOrigin {
+		return errors.New("cross-origin webauthn ceremony not allowed")
 	}
 	if cd.Type != expectedType {
 		return errors.New("unexpected webauthn ceremony type")
@@ -114,6 +118,35 @@ func VerifyWebAuthnClientData(clientDataBytes []byte, expectedType, expectedChal
 	u, err := url.Parse(gotOrigin)
 	if err != nil || (u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1"))) {
 		return errors.New("webauthn origin scheme not allowed")
+	}
+	return nil
+}
+
+// ValidateWebAuthnPublicKey verifies that pubKeySPKI parses cleanly as an ES256 (P-256) or EdDSA (Ed25519) key.
+func ValidateWebAuthnPublicKey(pubKeySPKI []byte, alg int) error {
+	switch alg {
+	case -7:
+		_, err := parseP256PublicKey(pubKeySPKI)
+		return err
+	case -8:
+		_, err := parseEd25519PublicKey(pubKeySPKI)
+		return err
+	default:
+		return errors.New("unsupported COSE algorithm (expected ES256=-7 or EdDSA=-8)")
+	}
+}
+
+// VerifyWebAuthnRegistrationAuthData validates optional authenticatorData supplied during registration.
+func VerifyWebAuthnRegistrationAuthData(authData []byte, expectedRPID string) error {
+	if len(authData) < 37 {
+		return errors.New("authenticatorData too short")
+	}
+	rpHash := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(expectedRPID))))
+	if subtle.ConstantTimeCompare(authData[:32], rpHash[:]) != 1 {
+		return errors.New("rpIdHash mismatch")
+	}
+	if authData[32]&webAuthnFlagUserPresent == 0 {
+		return errors.New("user presence flag not set")
 	}
 	return nil
 }
@@ -140,8 +173,12 @@ func VerifyWebAuthnAssertion(
 	if flags&webAuthnFlagUserPresent == 0 {
 		return 0, errors.New("user presence flag not set")
 	}
+	if flags&webAuthnFlagUserVerified == 0 {
+		return 0, errors.New("user verification flag not set")
+	}
 	signCount := binary.BigEndian.Uint32(authData[33:37])
-	if prevSignCount > 0 && signCount > 0 && signCount <= prevSignCount {
+	// W3C WebAuthn §7.2 step 21: if either counter is non-zero, signCount must strictly increase.
+	if (prevSignCount > 0 || signCount > 0) && signCount <= prevSignCount {
 		return 0, errors.New("authenticator signCount regression detected")
 	}
 

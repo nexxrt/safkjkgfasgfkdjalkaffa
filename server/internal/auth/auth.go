@@ -209,6 +209,11 @@ func (m *Manager) pruneLocked(now time.Time) {
 			delete(m.wsTicketIssuedAt, deviceID)
 		}
 	}
+	for challenge, value := range m.webAuthnChallenges {
+		if !value.ExpiresAt.After(now) {
+			delete(m.webAuthnChallenges, challenge)
+		}
+	}
 }
 
 func (m *Manager) CheckRateLimit(ip string) bool {

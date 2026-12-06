@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"hypercord/server/internal/auth"
@@ -22,7 +23,7 @@ import (
 )
 
 // BuildVersion is overridden at build time via -ldflags "-X hypercord/server/internal/api.BuildVersion=..."
-var BuildVersion = "1.5.0"
+var BuildVersion = "1.6.0"
 
 type Server struct {
 	cfg                  config.Config
@@ -36,6 +37,7 @@ type Server struct {
 	captchaVerifyURL     string
 	sharedMediaUploadSem chan struct{}
 	sshCache             sshMetricsCache
+	versionOnce          sync.Once
 	resolvedVersion      string
 }
 
@@ -207,7 +209,7 @@ func (s *Server) cors(next http.Handler) http.Handler {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Pragma", "no-cache")
 		} else if r.URL.Path != "/ws" {
-			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' wss: https: http:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; connect-src 'self' wss: https:; frame-src 'self' https://challenges.cloudflare.com https://www.youtube-nocookie.com https://www.youtube.com; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		}
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if origin != "" {
@@ -345,22 +347,21 @@ func (s *Server) authenticateToken(token string) (string, string, string, bool) 
 }
 
 func (s *Server) serverVersion() string {
-	if s.resolvedVersion != "" {
-		return s.resolvedVersion
-	}
-	if v := strings.TrimSpace(s.cfg.AppVersion); v != "" {
-		s.resolvedVersion = strings.TrimPrefix(v, "v")
-		return s.resolvedVersion
-	}
-	for _, cand := range []string{"./VERSION", "../VERSION"} {
-		if b, err := os.ReadFile(cand); err == nil {
-			if v := strings.TrimSpace(string(b)); v != "" {
-				s.resolvedVersion = strings.TrimPrefix(v, "v")
-				return s.resolvedVersion
+	s.versionOnce.Do(func() {
+		if v := strings.TrimSpace(s.cfg.AppVersion); v != "" {
+			s.resolvedVersion = strings.TrimPrefix(v, "v")
+			return
+		}
+		for _, cand := range []string{"/app/VERSION", "./VERSION", "../VERSION"} {
+			if b, err := os.ReadFile(cand); err == nil {
+				if v := strings.TrimSpace(string(b)); v != "" {
+					s.resolvedVersion = strings.TrimPrefix(v, "v")
+					return
+				}
 			}
 		}
-	}
-	s.resolvedVersion = strings.TrimPrefix(strings.TrimSpace(BuildVersion), "v")
+		s.resolvedVersion = strings.TrimPrefix(strings.TrimSpace(BuildVersion), "v")
+	})
 	return s.resolvedVersion
 }
 

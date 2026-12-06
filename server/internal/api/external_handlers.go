@@ -209,7 +209,7 @@ func (s *Server) handleGiphy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.releaseExternalFetch()
-	client := &http.Client{Timeout: 6 * time.Second}
+	client := newSafeHTTPClient(6 * time.Second)
 	if apiKey == "" {
 		// Fetch live GIFs from Tenor web search/trending (works in Russian & English, no API key required)
 		tenorURL := "https://tenor.com/ru/"
@@ -224,32 +224,34 @@ func (s *Server) handleGiphy(w http.ResponseWriter, r *http.Request) {
 			if resp, err := client.Do(req); err == nil {
 				defer resp.Body.Close()
 				if resp.StatusCode == http.StatusOK {
-					bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-					matches := tenorGifRe.FindAllString(string(bodyBytes), 120)
-					seen := make(map[string]bool, 32)
-					items := make([]map[string]string, 0, 24)
-					for _, rawURL := range matches {
-						if seen[rawURL] {
-							continue
+					bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+					if readErr == nil {
+						matches := tenorGifRe.FindAllString(string(bodyBytes), 120)
+						seen := make(map[string]bool, 32)
+						items := make([]map[string]string, 0, 24)
+						for _, rawURL := range matches {
+							if seen[rawURL] {
+								continue
+							}
+							seen[rawURL] = true
+							parts := strings.Split(rawURL, "/")
+							slugName := parts[len(parts)-1]
+							title := strings.TrimSuffix(slugName, ".gif")
+							title = strings.ReplaceAll(title, "-", " ")
+							items = append(items, map[string]string{
+								"id":      fmt.Sprintf("tenor_%d", len(items)+1),
+								"title":   title,
+								"preview": rawURL,
+								"url":     rawURL,
+							})
+							if len(items) >= 24 {
+								break
+							}
 						}
-						seen[rawURL] = true
-						parts := strings.Split(rawURL, "/")
-						slugName := parts[len(parts)-1]
-						title := strings.TrimSuffix(slugName, ".gif")
-						title = strings.ReplaceAll(title, "-", " ")
-						items = append(items, map[string]string{
-							"id":      fmt.Sprintf("tenor_%d", len(items)+1),
-							"title":   title,
-							"preview": rawURL,
-							"url":     rawURL,
-						})
-						if len(items) >= 24 {
-							break
+						if len(items) > 0 {
+							writeJSON(w, http.StatusOK, map[string]any{"items": items})
+							return
 						}
-					}
-					if len(items) > 0 {
-						writeJSON(w, http.StatusOK, map[string]any{"items": items})
-						return
 					}
 				}
 			}

@@ -2429,11 +2429,22 @@ func (s *Store) UpsertPushTokenWithInstallation(deviceID, userID, fcmToken, plat
 	if platform == "" {
 		platform = "android"
 	}
-	if installationID != "" {
-		// Remove stale push registrations for the same Firebase installation ID on re-login/re-install
-		_, _ = s.DB.Exec(`DELETE FROM push_tokens WHERE installation_id = ? AND device_id != ?`, installationID, deviceID)
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
 	}
-	_, err := s.DB.Exec(
+	defer func() { _ = tx.Rollback() }()
+	if installationID != "" {
+		// Remove stale push registrations for the SAME user's Firebase installation ID on re-login/re-install.
+		// Scoped strictly to user_id so another user cannot hijack/evict a victim's push token.
+		if _, err := tx.Exec(
+			`DELETE FROM push_tokens WHERE user_id = ? AND installation_id = ? AND device_id != ?`,
+			userID, installationID, deviceID,
+		); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(
 		`INSERT INTO push_tokens (device_id, user_id, fcm_token, platform, installation_id, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(device_id) DO UPDATE SET
@@ -2443,8 +2454,10 @@ func (s *Store) UpsertPushTokenWithInstallation(deviceID, userID, fcmToken, plat
 		   installation_id = excluded.installation_id,
 		   updated_at = excluded.updated_at`,
 		deviceID, userID, fcmToken, platform, installationID, time.Now().Unix(),
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) DeletePushToken(deviceID string) error {

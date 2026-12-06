@@ -173,12 +173,42 @@ func (s *Store) GetWebAuthnCredentialByID(credID string) (WebAuthnCredential, er
 	return c, nil
 }
 
+func (s *Store) PruneAuditLogs(maxAgeDays int, maxRows int) error {
+	if maxAgeDays > 0 {
+		cutoff := time.Now().Add(-time.Duration(maxAgeDays) * 24 * time.Hour).Unix()
+		if _, err := s.DB.Exec(`DELETE FROM audit_logs WHERE created_at < ?`, cutoff); err != nil {
+			return err
+		}
+	}
+	if maxRows > 0 {
+		if _, err := s.DB.Exec(
+			`DELETE FROM audit_logs WHERE audit_id NOT IN (SELECT audit_id FROM audit_logs ORDER BY audit_id DESC LIMIT ?)`,
+			maxRows,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) UpdateWebAuthnSignCount(credID string, signCount uint32, now int64) error {
-	_, err := s.DB.Exec(
-		`UPDATE webauthn_credentials SET sign_count = ?, last_used = ? WHERE cred_id = ?`,
-		signCount, now, credID,
+	res, err := s.DB.Exec(
+		`UPDATE webauthn_credentials
+		 SET sign_count = ?, last_used = ?
+		 WHERE cred_id = ? AND ((sign_count = 0 AND ? = 0) OR ? > sign_count)`,
+		signCount, now, credID, signCount, signCount,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrConflict
+	}
+	return nil
 }
 
 func (s *Store) DeleteWebAuthnCredential(userID, credID string) error {
@@ -212,21 +242,76 @@ func (s *Store) GetUserPQCKEMPubkey(userID string) ([]byte, error) {
 	return pub, err
 }
 
-// UpdateCounterMax stores max(existing, candidate) for persistent monotonic server counters.
+// UpdateCounterMax stores max(existing, candidate) atomically for persistent monotonic server counters.
 func (s *Store) UpdateCounterMax(name string, candidate int64) (int64, error) {
 	now := time.Now().Unix()
-	var existing int64
-	err := s.DB.QueryRow(`SELECT val FROM server_counters WHERE name = ?`, name).Scan(&existing)
-	if errors.Is(err, sql.ErrNoRows) {
-		_, insErr := s.DB.Exec(`INSERT INTO server_counters (name, val, updated_at) VALUES (?, ?, ?)`, name, candidate, now)
-		return candidate, insErr
-	}
-	if err != nil {
+	if _, err := s.DB.Exec(
+		`INSERT INTO server_counters (name, val, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(name) DO UPDATE SET val = MAX(server_counters.val, excluded.val), updated_at = excluded.updated_at`,
+		name, candidate, now,
+	); err != nil {
 		return candidate, err
 	}
-	if candidate > existing {
-		_, updErr := s.DB.Exec(`UPDATE server_counters SET val = ?, updated_at = ? WHERE name = ?`, candidate, now, name)
-		return candidate, updErr
+	var current int64
+	if err := s.DB.QueryRow(`SELECT val FROM server_counters WHERE name = ?`, name).Scan(&current); err != nil {
+		return candidate, err
 	}
-	return existing, nil
+	return current, nil
+}
+
+// AccumulateLogCounter atomically updates a cumulative counter across log rotations.
+// If currentFileCount >= lastSeenFileCount, it adds (current - lastSeen);
+// if currentFileCount < lastSeenFileCount (log rotated), it adds currentFileCount.
+func (s *Store) AccumulateLogCounter(totalKey, lastKey string, currentFileCount int64) (int64, error) {
+	if currentFileCount < 0 {
+		currentFileCount = 0
+	}
+	now := time.Now().Unix()
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return currentFileCount, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var prevTotal, prevFile int64
+	errTotal := tx.QueryRow(`SELECT val FROM server_counters WHERE name = ?`, totalKey).Scan(&prevTotal)
+	if errTotal != nil && !errors.Is(errTotal, sql.ErrNoRows) {
+		return currentFileCount, errTotal
+	}
+	errLast := tx.QueryRow(`SELECT val FROM server_counters WHERE name = ?`, lastKey).Scan(&prevFile)
+	if errLast != nil && !errors.Is(errLast, sql.ErrNoRows) {
+		return currentFileCount, errLast
+	}
+
+	var nextTotal int64
+	if errors.Is(errTotal, sql.ErrNoRows) {
+		nextTotal = currentFileCount
+	} else if currentFileCount >= prevFile {
+		nextTotal = prevTotal + (currentFileCount - prevFile)
+	} else {
+		// Log rotated or truncated: count every new event observed in the rotated file.
+		nextTotal = prevTotal + currentFileCount
+	}
+	if nextTotal < currentFileCount {
+		nextTotal = currentFileCount
+	}
+
+	if _, err := tx.Exec(
+		`INSERT INTO server_counters (name, val, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(name) DO UPDATE SET val = excluded.val, updated_at = excluded.updated_at`,
+		totalKey, nextTotal, now,
+	); err != nil {
+		return nextTotal, err
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO server_counters (name, val, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(name) DO UPDATE SET val = excluded.val, updated_at = excluded.updated_at`,
+		lastKey, currentFileCount, now,
+	); err != nil {
+		return nextTotal, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nextTotal, err
+	}
+	return nextTotal, nil
 }

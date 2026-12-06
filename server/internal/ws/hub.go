@@ -92,8 +92,10 @@ func (c *Client) allowsOutboundEvent(eventType string) bool {
 		return c.hasScope("kanban:read")
 	case strings.HasPrefix(eventType, "wb."):
 		return c.hasScope("whiteboard:read")
-	case eventType == "room.key_updated", eventType == "room.key_needed":
+	case eventType == "room.key_updated":
 		return c.hasScope("chat:read") || c.hasScope("platform:read")
+	case eventType == "room.key_needed":
+		return c.hasScope("platform:read")
 	case strings.HasPrefix(eventType, "channel."):
 		return c.hasScope("channels:read") || c.hasScope("chat:read")
 	case strings.HasPrefix(eventType, "presence"), strings.HasPrefix(eventType, "user."), strings.HasPrefix(eventType, "room.member"):
@@ -416,7 +418,7 @@ func (h *Hub) IsUserOnline(userID string) bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for _, c := range h.clients {
-		if c.UserID == userID {
+		if c.UserID == userID && !c.isMCPClient() {
 			return true
 		}
 	}
@@ -428,7 +430,7 @@ func (h *Hub) UserPlatforms(userID string) []string {
 	defer h.mu.RUnlock()
 	var hasDesktop, hasMobile bool
 	for _, c := range h.clients {
-		if c.UserID != userID {
+		if c.UserID != userID || c.isMCPClient() {
 			continue
 		}
 		if c.IsMobile {
@@ -692,7 +694,7 @@ func (h *Hub) isUserLiveOnline(userID string) bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for _, c := range h.clients {
-		if c.UserID == userID && c.lastPong.Load() >= cutoff {
+		if c.UserID == userID && !c.isMCPClient() && c.lastPong.Load() >= cutoff {
 			return true
 		}
 	}
@@ -837,8 +839,10 @@ func (h *Hub) register(c *Client) {
 	h.clients[c.DeviceID] = c
 	h.mu.Unlock()
 
-	h.markUserActive(c.UserID)
-	h.broadcastPresence(c.UserID, c.DeviceID, true)
+	if !c.isMCPClient() {
+		h.markUserActive(c.UserID)
+		h.broadcastPresence(c.UserID, c.DeviceID, true)
+	}
 }
 
 func (h *Hub) unregister(c *Client) {
@@ -852,7 +856,9 @@ func (h *Hub) unregister(c *Client) {
 	if h.sfu != nil {
 		h.sfu.RemoveDevice(c.DeviceID)
 	}
-	h.broadcastPresence(c.UserID, c.DeviceID, false)
+	if !c.isMCPClient() {
+		h.broadcastPresence(c.UserID, c.DeviceID, false)
+	}
 }
 
 func (h *Hub) OnlineDeviceIDs() []string {
@@ -927,7 +933,7 @@ func (h *Hub) BroadcastAdminEvent(eventType string, payload any, excludeDeviceID
 		return
 	}
 	for _, client := range h.snapshotClients() {
-		if client.DeviceID == excludeDeviceID || client.Role != "admin" {
+		if client.DeviceID == excludeDeviceID || client.Role != "admin" || !client.allowsOutboundEvent(eventType) {
 			continue
 		}
 		sent, open := client.trySend(b)
@@ -1126,14 +1132,14 @@ func (h *Hub) SendToUser(userID string, eventType string, payload any, excludeDe
 	desktopOnly := false
 	if eventType == "signal" {
 		for _, c := range clients {
-			if c.UserID == userID && c.DeviceID != excludeDeviceID && !c.IsMobile {
+			if c.UserID == userID && c.DeviceID != excludeDeviceID && !c.isMCPClient() && !c.IsMobile {
 				desktopOnly = true
 				break
 			}
 		}
 	}
 	for _, c := range clients {
-		if c.UserID == userID && c.DeviceID != excludeDeviceID {
+		if c.UserID == userID && c.DeviceID != excludeDeviceID && !c.isMCPClient() {
 			if desktopOnly && c.IsMobile {
 				continue
 			}
@@ -1354,7 +1360,7 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			return
 		}
 		channelID, err := h.store.GetMessageChannelID(p.MessageID)
-		if err != nil {
+		if err != nil || !c.allowsChannel(channelID) {
 			return
 		}
 		if err := h.store.PinMessageForUser(p.MessageID, c.UserID, c.Role, p.Pinned); err != nil {
@@ -1374,7 +1380,7 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			return
 		}
 		channelID, err := h.store.GetMessageChannelID(p.MessageID)
-		if err != nil {
+		if err != nil || !c.allowsChannel(channelID) {
 			return
 		}
 		active, err := h.store.ToggleReactionForUser(p.MessageID, c.UserID, c.Role, p.Emoji)
@@ -1398,7 +1404,7 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			return
 		}
 		channelID, err := h.store.GetMessageChannelID(p.MessageID)
-		if err != nil {
+		if err != nil || !c.allowsChannel(channelID) {
 			return
 		}
 		if err := h.store.SetTodoCheckForUser(p.MessageID, p.ItemIdx, p.Done, c.UserID, c.Role); err != nil {
@@ -1421,7 +1427,7 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			return
 		}
 		channelID, err := h.store.GetMessageChannelID(p.MessageID)
-		if err != nil {
+		if err != nil || !c.allowsChannel(channelID) {
 			return
 		}
 		now := time.Now().Unix()
@@ -1443,7 +1449,7 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			return
 		}
 		channelID, err := h.store.GetMessageChannelID(p.MessageID)
-		if err != nil {
+		if err != nil || !c.allowsChannel(channelID) {
 			return
 		}
 		if err := h.store.DeleteMessageForUser(p.MessageID, c.UserID, c.Role); err != nil {
@@ -1865,6 +1871,13 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		if err := json.Unmarshal(env.Payload, &p); err != nil || p.RoomID == "" || p.SDP == "" {
 			return
 		}
+		if !h.canAccessSFURoom(c, p.RoomID) {
+			h.SendToDevice(c.DeviceID, "sfu.error", map[string]any{
+				"room_id": p.RoomID,
+				"error":   "channel access denied",
+			})
+			return
+		}
 		answerSDP, peerCount, err := h.sfu.Join(p.RoomID, c.UserID, c.DeviceID, p.SDP)
 		if err != nil {
 			h.SendToDevice(c.DeviceID, "sfu.error", map[string]any{
@@ -1879,6 +1892,8 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			"type":       "answer",
 			"peer_count": peerCount,
 		})
+		// Flush buffered ICE candidates and send follow-up renegotiation offer strictly AFTER sfu.answer.
+		h.sfu.OnJoinAnswerSent(p.RoomID, c.DeviceID)
 
 	case "sfu.answer":
 		if c.isMCPClient() || h.sfu == nil {
@@ -1889,6 +1904,9 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			SDP    string `json:"sdp"`
 		}
 		if err := json.Unmarshal(env.Payload, &p); err != nil || p.RoomID == "" || p.SDP == "" {
+			return
+		}
+		if !h.canAccessSFURoom(c, p.RoomID) {
 			return
 		}
 		_ = h.sfu.HandleAnswer(p.RoomID, c.DeviceID, p.SDP)
@@ -1902,6 +1920,9 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			Candidate webrtc.ICECandidateInit `json:"candidate"`
 		}
 		if err := json.Unmarshal(env.Payload, &p); err != nil || p.RoomID == "" || p.Candidate.Candidate == "" {
+			return
+		}
+		if !h.canAccessSFURoom(c, p.RoomID) {
 			return
 		}
 		_ = h.sfu.AddICECandidate(p.RoomID, c.DeviceID, p.Candidate)
@@ -1921,6 +1942,18 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 	}
 }
 
+func (h *Hub) canAccessSFURoom(c *Client, roomID string) bool {
+	if h.store == nil || c == nil || c.isMCPClient() {
+		return false
+	}
+	channelID := strings.TrimPrefix(roomID, "room_")
+	if channelID == "" {
+		return false
+	}
+	allowed, err := h.store.CanUserAccessChannel(channelID, c.UserID, c.Role)
+	return err == nil && allowed
+}
+
 func (h *Hub) sendPresenceSnapshot(c *Client) {
 	h.mu.RLock()
 	type item struct {
@@ -1931,6 +1964,9 @@ func (h *Hub) sendPresenceSnapshot(c *Client) {
 	}
 	var online []item
 	for _, cl := range h.clients {
+		if cl.isMCPClient() {
+			continue
+		}
 		plat := "desktop"
 		if cl.IsMobile {
 			plat = "mobile"

@@ -79,6 +79,15 @@ func (s *Server) handleGetTOTPRecoveryCodesStatus(w http.ResponseWriter, r *http
 func (s *Server) handleGenerateTOTPRecoveryCodes(w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(ctxUserID).(string)
 	role, _ := r.Context().Value(ctxRole).(string)
+	u, err := s.store.GetUserByID(userID)
+	if err != nil || u.Disabled || u.IsBot {
+		writeErr(w, http.StatusForbidden, "recovery codes unavailable for this account")
+		return
+	}
+	if !u.TotpVerified {
+		writeErr(w, http.StatusBadRequest, "verify TOTP authenticator before generating recovery codes")
+		return
+	}
 
 	codes := make([]string, 0, recoveryCodeCount)
 	ids := make([]string, 0, recoveryCodeCount)
@@ -133,9 +142,21 @@ func (s *Server) handlePrometheusMetrics(w http.ResponseWriter, r *http.Request)
 	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	msgCount, _ := s.store.MessageCount()
-	usedBytes, _ := s.store.TotalStoredBytesAt(time.Now().Unix())
-	botCount, _ := s.store.BotCount()
+	msgCount, err := s.store.MessageCount()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	usedBytes, err := s.store.TotalStoredBytesAt(time.Now().Unix())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	botCount, err := s.store.BotCount()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
 	wsClients := len(s.hub.OnlineDeviceIDs())
 	sshStats := s.getSSHFailureMetrics()
 	fipsFlag := 0
@@ -147,11 +168,11 @@ func (s *Server) handlePrometheusMetrics(w http.ResponseWriter, r *http.Request)
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprintf(w, "# HELP hypercord_uptime_seconds Server uptime in seconds\n# TYPE hypercord_uptime_seconds gauge\nhypercord_uptime_seconds %d\n", int64(time.Since(serverStartedAt).Seconds()))
 	fmt.Fprintf(w, "# HELP hypercord_ws_clients Active WebSocket device connections\n# TYPE hypercord_ws_clients gauge\nhypercord_ws_clients %d\n", wsClients)
-	fmt.Fprintf(w, "# HELP hypercord_messages_total Stored encrypted messages\n# TYPE hypercord_messages_total gauge\nhypercord_messages_total %d\n", msgCount)
+	fmt.Fprintf(w, "# HELP hypercord_messages_stored Stored encrypted messages\n# TYPE hypercord_messages_stored gauge\nhypercord_messages_stored %d\n", msgCount)
 	fmt.Fprintf(w, "# HELP hypercord_goroutines Active Go goroutines\n# TYPE hypercord_goroutines gauge\nhypercord_goroutines %d\n", runtime.NumGoroutine())
 	fmt.Fprintf(w, "# HELP hypercord_alloc_bytes Go heap allocated bytes\n# TYPE hypercord_alloc_bytes gauge\nhypercord_alloc_bytes %d\n", ms.Alloc)
 	fmt.Fprintf(w, "# HELP hypercord_storage_used_bytes Encrypted blob storage used bytes\n# TYPE hypercord_storage_used_bytes gauge\nhypercord_storage_used_bytes %d\n", usedBytes)
-	fmt.Fprintf(w, "# HELP hypercord_bots_total Registered chatbots\n# TYPE hypercord_bots_total gauge\nhypercord_bots_total %d\n", botCount)
+	fmt.Fprintf(w, "# HELP hypercord_bots_registered Registered chatbots\n# TYPE hypercord_bots_registered gauge\nhypercord_bots_registered %d\n", botCount)
 	fmt.Fprintf(w, "# HELP hypercord_ssh_failed_since_boot Failed SSH authentication attempts since server boot\n# TYPE hypercord_ssh_failed_since_boot gauge\nhypercord_ssh_failed_since_boot %d\n", sshStats.SinceBoot)
 	fmt.Fprintf(w, "# HELP hypercord_ssh_failed_total Total failed SSH authentication attempts\n# TYPE hypercord_ssh_failed_total counter\nhypercord_ssh_failed_total %d\n", sshStats.Total)
 	fmt.Fprintf(w, "# HELP hypercord_fips140_enabled Whether Go FIPS 140-3 crypto mode is active\n# TYPE hypercord_fips140_enabled gauge\nhypercord_fips140_enabled %d\n", fipsFlag)
@@ -168,8 +189,8 @@ func (s *Server) handleSetMyPQCKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pub, err := decodeB64(strings.TrimSpace(req.PQCKEMPubkey))
-	if err != nil || len(pub) != 1568 {
-		writeErr(w, http.StatusBadRequest, "pqc_kem_pubkey must decode to 1568 bytes (FIPS 203 ML-KEM-1024)")
+	if err != nil || len(pub) != 1568 || e2ee.ValidateMLKEM1024PublicKey(pub) != nil {
+		writeErr(w, http.StatusBadRequest, "pqc_kem_pubkey must be a valid 1568-byte FIPS 203 ML-KEM-1024 encapsulation key")
 		return
 	}
 	if err := s.store.SetUserPQCKEMPubkey(userID, pub); err != nil {
@@ -231,12 +252,13 @@ func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Requ
 	userID, _ := r.Context().Value(ctxUserID).(string)
 	role, _ := r.Context().Value(ctxRole).(string)
 	var req struct {
-		Challenge      string `json:"challenge"`
-		CredID         string `json:"cred_id"`
-		Name           string `json:"name"`
-		PubKeySPKIB64  string `json:"pubkey_spki"`
-		Alg            int    `json:"alg"`
-		ClientDataJSON string `json:"client_data_json"`
+		Challenge         string `json:"challenge"`
+		CredID            string `json:"cred_id"`
+		Name              string `json:"name"`
+		PubKeySPKIB64     string `json:"pubkey_spki"`
+		Alg               int    `json:"alg"`
+		ClientDataJSON    string `json:"client_data_json"`
+		AuthenticatorData string `json:"authenticator_data"`
 	}
 	if err := decodeJSONBody(w, r, &req, 64*1024); err != nil {
 		writeJSONDecodeError(w, err)
@@ -256,22 +278,29 @@ func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Requ
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if strings.TrimSpace(req.AuthenticatorData) != "" {
+		authDataBytes, decErr := decodeB64(strings.TrimSpace(req.AuthenticatorData))
+		if decErr != nil {
+			writeErr(w, http.StatusBadRequest, "invalid authenticator_data")
+			return
+		}
+		if err := auth.VerifyWebAuthnRegistrationAuthData(authDataBytes, ch.RPID); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	credID := strings.TrimSpace(req.CredID)
 	if credID == "" || len(credID) > 256 {
 		writeErr(w, http.StatusBadRequest, "invalid cred_id")
-		return
-	}
-	pubSPKI, err := decodeB64(strings.TrimSpace(req.PubKeySPKIB64))
-	if err != nil || len(pubSPKI) < 32 || len(pubSPKI) > 512 {
-		writeErr(w, http.StatusBadRequest, "invalid pubkey_spki")
 		return
 	}
 	alg := req.Alg
 	if alg == 0 {
 		alg = -7
 	}
-	if alg != -7 && alg != -8 {
-		writeErr(w, http.StatusBadRequest, "unsupported passkey algorithm")
+	pubSPKI, err := decodeB64(strings.TrimSpace(req.PubKeySPKIB64))
+	if err != nil || len(pubSPKI) < 32 || len(pubSPKI) > 512 || auth.ValidateWebAuthnPublicKey(pubSPKI, alg) != nil {
+		writeErr(w, http.StatusBadRequest, "invalid pubkey_spki for algorithm")
 		return
 	}
 	name := strings.TrimSpace(req.Name)
@@ -341,15 +370,21 @@ func (s *Server) handlePasskeyLoginBegin(w http.ResponseWriter, r *http.Request)
 		writeJSONDecodeError(w, err)
 		return
 	}
-	u, err := s.store.GetUserByUsername(strings.TrimSpace(req.Username))
+	username := strings.TrimSpace(req.Username)
+	if !s.allowAuthAttempt(w, ip, username) {
+		return
+	}
+	u, err := s.store.GetUserByUsername(username)
 	if err != nil || u.Disabled || u.IsBot {
-		s.auth.RecordFailure(ip, req.Username)
+		s.auth.RecordFailure(ip, username)
 		writeErr(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
 	creds, err := s.store.ListWebAuthnCredentials(u.UserID)
 	if err != nil || len(creds) == 0 {
-		writeErr(w, http.StatusNotFound, "no passkeys registered for this account")
+		// Avoid username/passkey enumeration oracle: same status & message as unknown user.
+		s.auth.RecordFailure(ip, u.Username)
+		writeErr(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
 	origin, rpID := requestOriginAndRPID(r)
@@ -395,15 +430,19 @@ func (s *Server) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusUnauthorized, "invalid or expired passkey challenge")
 		return
 	}
-	cred, err := s.store.GetWebAuthnCredentialByID(strings.TrimSpace(req.CredID))
-	if err != nil || cred.UserID != ch.UserID {
-		s.auth.RecordFailure(ip, ch.UserID)
-		writeErr(w, http.StatusUnauthorized, "unknown passkey")
+	u, err := s.store.GetUserByID(ch.UserID)
+	if err != nil || u.Disabled || u.IsBot {
+		s.auth.RecordFailure(ip, "")
+		writeErr(w, http.StatusUnauthorized, "account unavailable")
 		return
 	}
-	u, err := s.store.GetUserByID(cred.UserID)
-	if err != nil || u.Disabled || u.IsBot {
-		writeErr(w, http.StatusUnauthorized, "account unavailable")
+	if !s.allowAuthAttempt(w, ip, u.Username) {
+		return
+	}
+	cred, err := s.store.GetWebAuthnCredentialByID(strings.TrimSpace(req.CredID))
+	if err != nil || cred.UserID != ch.UserID {
+		s.auth.RecordFailure(ip, u.Username)
+		writeErr(w, http.StatusUnauthorized, "unknown passkey")
 		return
 	}
 	authData, err := decodeB64(req.AuthenticatorData)
@@ -434,15 +473,26 @@ func (s *Server) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request
 		return
 	}
 	now := time.Now().Unix()
-	_ = s.store.UpdateWebAuthnSignCount(cred.CredID, newSignCount, now)
+	if err := s.store.UpdateWebAuthnSignCount(cred.CredID, newSignCount, now); err != nil {
+		s.auth.RecordFailure(ip, u.Username)
+		s.auditLog(r, u.UserID, u.Role, "passkey.login", cred.CredID, "failed", "sign_count_conflict")
+		writeErr(w, http.StatusUnauthorized, "passkey verification failed")
+		return
+	}
+	s.auth.ClearAccountFailures(u.Username)
 
 	devID := strings.TrimSpace(req.DeviceID)
 	if devID == "" {
 		devID = uuid.NewString()
+	} else if len(devID) > 64 {
+		writeErr(w, http.StatusBadRequest, "invalid device_id")
+		return
 	}
 	devName := strings.TrimSpace(req.DeviceName)
 	if devName == "" {
 		devName = "Passkey Browser"
+	} else if len([]rune(devName)) > 64 {
+		devName = string([]rune(devName)[:64])
 	}
 	if err := s.store.UpsertDevice(store.Device{
 		DeviceID:     devID,

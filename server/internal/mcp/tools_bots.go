@@ -205,6 +205,13 @@ func (s *Server) RotateBotKey(botID, issuedBy string) (store.MCPAPIKey, string, 
 	if err := s.store.RotateBotAPIKey(botID, k, now); err != nil {
 		return store.MCPAPIKey{}, "", err
 	}
+	if s.auth != nil {
+		s.auth.RevokeWebSocketTicketsForUser(bot.UserID)
+	}
+	if s.hub != nil {
+		s.hub.DisconnectUser(bot.UserID)
+		s.hub.DisconnectDevice("bot-" + bot.BotID)
+	}
 	return k, rawKey, nil
 }
 
@@ -398,12 +405,13 @@ func (s *Server) registerBotTools() {
 			if err != nil {
 				return nil, err
 			}
-			if !updated.Enabled {
+			if !updated.Enabled || patch.AllowedChannels != nil || patch.Scopes != nil {
 				if s.auth != nil {
 					s.auth.RevokeWebSocketTicketsForUser(updated.UserID)
 				}
 				if s.hub != nil {
 					s.hub.DisconnectUser(updated.UserID)
+					s.hub.DisconnectDevice("bot-" + updated.BotID)
 				}
 			}
 			s.broadcastEvent("user.profile", map[string]any{
@@ -487,6 +495,7 @@ func (s *Server) registerBotTools() {
 				"bot_id":     map[string]any{"type": "string"},
 				"message_id": map[string]any{"type": "string"},
 				"channel_id": map[string]any{"type": "string"},
+				"channel":    map[string]any{"type": "string"},
 				"key_epoch":  map[string]any{"type": "integer", "minimum": 1},
 				"ciphertext": map[string]any{"type": "string"},
 				"nonce":      map[string]any{"type": "string"},
@@ -508,13 +517,6 @@ func (s *Server) registerBotTools() {
 			}
 			if !bot.Enabled {
 				return nil, fmt.Errorf("%w: bot %q is disabled", errForbidden, botID)
-			}
-			channelID, hasCh, err := optString(args, "channel_id")
-			if err != nil {
-				return nil, err
-			}
-			if !hasCh || channelID == "" {
-				channelID = "general"
 			}
 			botActor := &Actor{
 				KeyID:           actor.KeyID,

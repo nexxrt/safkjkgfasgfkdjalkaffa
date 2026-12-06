@@ -287,6 +287,7 @@ func (b *bridge) refreshRoomKeys() error {
 	if b.actorDeviceID == "" && devID != "" {
 		b.actorDeviceID = devID
 	}
+	unsealed := 0
 	for _, item := range rawKeys {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -301,16 +302,19 @@ func (b *bridge) refreshRoomKeys() error {
 		if encKey == "" {
 			continue
 		}
-		rk, unsealErr := e2ee.UnsealRoomKey(encKey, b.cfg.IdentityPriv)
+		rk, unsealErr := e2ee.UnsealRoomKeyAny(encKey, b.cfg.IdentityPriv, nil)
 		if unsealErr != nil {
 			continue
 		}
 		b.roomKeys[ep] = rk
+		unsealed++
 		if ep > b.latestEpoch {
 			b.latestEpoch = ep
 		}
 	}
-	b.keysLoaded = true
+	if unsealed > 0 {
+		b.keysLoaded = true
+	}
 	return nil
 }
 
@@ -538,17 +542,23 @@ func (b *bridge) encryptToolArguments(toolName string, args map[string]any) erro
 	}
 
 	// For chat_edit_message, look up original (key_epoch, sender_device_id) so the AAD matches!
+	// Fail closed on lookup errors instead of overwriting ciphertext with mismatched AAD/epoch.
 	if toolName == "chat_edit_message" {
-		if orig, err := b.callToolInternal("chat_get_message", map[string]any{"message_id": messageID}); err == nil {
-			if msgObj, ok := orig["message"].(map[string]any); ok {
-				if origEp, ok := msgObj["key_epoch"].(float64); ok && int(origEp) >= 1 {
-					epoch = int(origEp)
-				}
-				if origDev, ok := msgObj["sender_device_id"].(string); ok && origDev != "" {
-					deviceID = origDev
-				}
-			}
+		orig, err := b.callToolInternal("chat_get_message", map[string]any{"message_id": messageID})
+		if err != nil {
+			return fmt.Errorf("chat_edit_message requires chat:read to preserve original key_epoch/AAD: %w", err)
 		}
+		msgObj, ok := orig["message"].(map[string]any)
+		if !ok {
+			return errors.New("chat_edit_message: original message metadata missing")
+		}
+		origEp, okEp := msgObj["key_epoch"].(float64)
+		origDev, _ := msgObj["sender_device_id"].(string)
+		if !okEp || int(origEp) < 1 || origDev == "" {
+			return errors.New("chat_edit_message: original message missing key_epoch or sender_device_id")
+		}
+		epoch = int(origEp)
+		deviceID = origDev
 	}
 
 	if deviceID == "" {
@@ -610,7 +620,7 @@ func (b *bridge) decryptMessageMap(m map[string]any) {
 	if msgID == "" || ct == "" || nonce == "" {
 		return
 	}
-	if plain, err := e2ee.DecryptMessage(rk, msgID, devID, ep, ct, nonce); err == nil {
+	if plain, err := e2ee.DecryptMessageAny(rk, msgID, devID, ep, ct, nonce); err == nil {
 		m["decrypted"] = plain
 	}
 }

@@ -17,8 +17,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -297,13 +300,18 @@ type kanbanBot struct {
 	pubB64     string
 	statePath  string
 	state      botState
+	pollMu     sync.Mutex
+	mu         sync.Mutex
 	users      map[string]userSummary
 	deviceID   string
 	roomEpoch  int
 	roomKey    []byte
+	roomKeys   map[int][]byte
 	lastKeyReq time.Time
-	seqID      int64
+	seqID      atomic.Int64
 }
+
+var taskPrioTagRe = regexp.MustCompile(`(?i)\[(high|medium|low)\]`)
 
 func newKanbanBot(cfg botConfig, privSeed []byte, pubB64 string, log *slog.Logger) (*kanbanBot, error) {
 	if log == nil {
@@ -329,11 +337,13 @@ func newKanbanBot(cfg botConfig, privSeed []byte, pubB64 string, log *slog.Logge
 		statePath: statePath,
 		state:     st,
 		users:     map[string]userSummary{},
+		roomKeys:  map[int][]byte{},
 		deviceID:  "kanban-history-bot",
 	}
 	if len(cfg.ManualRoomKey) == e2ee.KeySize {
 		bot.roomEpoch = cfg.ManualRoomEpoch
 		bot.roomKey = append([]byte(nil), cfg.ManualRoomKey...)
+		bot.roomKeys[cfg.ManualRoomEpoch] = append([]byte(nil), cfg.ManualRoomKey...)
 	}
 	return bot, nil
 }
@@ -347,13 +357,13 @@ func (b *kanbanBot) saveState() error {
 }
 
 func (b *kanbanBot) callTool(ctx context.Context, toolName string, args map[string]any, out any) error {
-	b.seqID++
+	reqID := b.seqID.Add(1)
 	if args == nil {
 		args = map[string]any{}
 	}
 	reqObj := map[string]any{
 		"jsonrpc": "2.0",
-		"id":      b.seqID,
+		"id":      reqID,
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name":      toolName,
@@ -428,7 +438,9 @@ func (b *kanbanBot) refreshUsers(ctx context.Context) error {
 	for _, u := range res.Users {
 		next[u.UserID] = u
 	}
+	b.mu.Lock()
 	b.users = next
+	b.mu.Unlock()
 	return nil
 }
 
@@ -449,10 +461,31 @@ func (b *kanbanBot) resolveChannelID(ctx context.Context) (string, error) {
 }
 
 func (b *kanbanBot) ensureRoomKey(ctx context.Context, force bool) error {
-	if len(b.cfg.ManualRoomKey) == e2ee.KeySize {
+	b.mu.Lock()
+	hasManual := len(b.cfg.ManualRoomKey) == e2ee.KeySize
+	fresh := !force && len(b.roomKey) == e2ee.KeySize && time.Since(b.lastKeyReq) < 60*time.Second
+	b.mu.Unlock()
+
+	if hasManual {
+		if !force {
+			b.mu.Lock()
+			gotDev := b.deviceID != "kanban-history-bot"
+			b.mu.Unlock()
+			if gotDev {
+				return nil
+			}
+		}
+		var who struct {
+			DeviceID string `json:"device_id"`
+		}
+		if err := b.callTool(ctx, "room_keys_list", nil, &who); err == nil && strings.TrimSpace(who.DeviceID) != "" {
+			b.mu.Lock()
+			b.deviceID = strings.TrimSpace(who.DeviceID)
+			b.mu.Unlock()
+		}
 		return nil
 	}
-	if !force && len(b.roomKey) == e2ee.KeySize && time.Since(b.lastKeyReq) < 60*time.Second {
+	if fresh {
 		return nil
 	}
 	var res struct {
@@ -462,28 +495,49 @@ func (b *kanbanBot) ensureRoomKey(ctx context.Context, force bool) error {
 	if err := b.callTool(ctx, "room_keys_list", nil, &res); err != nil {
 		return err
 	}
-	b.lastKeyReq = time.Now()
-	if strings.TrimSpace(res.DeviceID) != "" {
-		b.deviceID = strings.TrimSpace(res.DeviceID)
-	}
 	var bestEpoch int
 	var bestKey []byte
+	unsealedMap := make(map[int][]byte, len(res.Keys))
 	for _, rk := range res.Keys {
-		plain, err := e2ee.UnsealRoomKey(rk.EncryptedRoomKey, b.privSeed)
+		plain, err := e2ee.UnsealRoomKeyAny(rk.EncryptedRoomKey, b.privSeed, nil)
 		if err != nil || len(plain) != e2ee.KeySize {
 			continue
 		}
+		unsealedMap[rk.Epoch] = plain
 		if rk.Epoch >= bestEpoch {
 			bestEpoch = rk.Epoch
 			bestKey = plain
 		}
 	}
+	b.mu.Lock()
+	b.lastKeyReq = time.Now()
+	if strings.TrimSpace(res.DeviceID) != "" {
+		b.deviceID = strings.TrimSpace(res.DeviceID)
+	}
+	for ep, k := range unsealedMap {
+		b.roomKeys[ep] = k
+	}
+	if len(bestKey) == e2ee.KeySize {
+		b.roomEpoch = bestEpoch
+		b.roomKey = bestKey
+	}
+	b.mu.Unlock()
 	if len(bestKey) != e2ee.KeySize {
 		return fmt.Errorf("no unsealable E2EE room key granted yet; grant room key to bot identity_pubkey=%s", b.pubB64)
 	}
-	b.roomEpoch = bestEpoch
-	b.roomKey = bestKey
 	return nil
+}
+
+func (b *kanbanBot) snapshotRoomKeyForEpoch(epoch int) ([]byte, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if rk, ok := b.roomKeys[epoch]; ok && len(rk) == e2ee.KeySize {
+		return append([]byte(nil), rk...), b.deviceID
+	}
+	if epoch == b.roomEpoch && len(b.roomKey) == e2ee.KeySize {
+		return append([]byte(nil), b.roomKey...), b.deviceID
+	}
+	return nil, b.deviceID
 }
 
 func (b *kanbanBot) userLabel(ctx context.Context, userID string) string {
@@ -491,11 +545,17 @@ func (b *kanbanBot) userLabel(ctx context.Context, userID string) string {
 	if id == "" {
 		return "—"
 	}
-	if u, ok := b.users[id]; ok {
+	b.mu.Lock()
+	u, ok := b.users[id]
+	b.mu.Unlock()
+	if ok {
 		return "@" + u.Username
 	}
 	_ = b.refreshUsers(ctx)
-	if u, ok := b.users[id]; ok {
+	b.mu.Lock()
+	u, ok = b.users[id]
+	b.mu.Unlock()
+	if ok {
 		return "@" + u.Username
 	}
 	if len(id) > 8 {
@@ -618,7 +678,12 @@ func (b *kanbanBot) postEncryptedLog(ctx context.Context, channelID, msgID, mark
 	if err := b.ensureRoomKey(ctx, false); err != nil {
 		return err
 	}
-	ct, nonce, err := e2ee.EncryptMessage(b.roomKey, msgID, b.deviceID, b.roomEpoch, map[string]any{
+	b.mu.Lock()
+	rk := append([]byte(nil), b.roomKey...)
+	devID := b.deviceID
+	epoch := b.roomEpoch
+	b.mu.Unlock()
+	ct, nonce, err := e2ee.EncryptMessage(rk, msgID, devID, epoch, map[string]any{
 		"text": markdownText,
 	})
 	if err != nil {
@@ -628,8 +693,8 @@ func (b *kanbanBot) postEncryptedLog(ctx context.Context, channelID, msgID, mark
 	return b.callTool(ctx, "chat_send_message", map[string]any{
 		"message_id":       msgID,
 		"channel_id":       channelID,
-		"sender_device_id": b.deviceID,
-		"key_epoch":        b.roomEpoch,
+		"sender_device_id": devID,
+		"key_epoch":        epoch,
 		"ciphertext":       ct,
 		"nonce":            nonce,
 		"silent":           b.cfg.Silent,
@@ -637,6 +702,8 @@ func (b *kanbanBot) postEncryptedLog(ctx context.Context, channelID, msgID, mark
 }
 
 func (b *kanbanBot) pollOnce(ctx context.Context) error {
+	b.pollMu.Lock()
+	defer b.pollMu.Unlock()
 	var evResp struct {
 		Events        []kanbanEvent `json:"events"`
 		NextAfterID   int64         `json:"next_after_id"`
@@ -847,15 +914,20 @@ func (b *kanbanBot) handleIncomingSlashCommand(ctx context.Context, payload json
 	if err := json.Unmarshal(payload, &msg); err != nil {
 		return
 	}
-	if msg.SenderDeviceID == b.deviceID || msg.Ciphertext == "" || msg.Nonce == "" {
+	rk, myDevID := b.snapshotRoomKeyForEpoch(msg.KeyEpoch)
+	if msg.SenderDeviceID == myDevID || msg.Ciphertext == "" || msg.Nonce == "" {
 		return
 	}
-	if len(b.roomKey) != e2ee.KeySize || b.roomEpoch != msg.KeyEpoch {
-		if err := b.ensureRoomKey(ctx, true); err != nil || len(b.roomKey) != e2ee.KeySize || b.roomEpoch != msg.KeyEpoch {
+	if len(rk) != e2ee.KeySize {
+		if err := b.ensureRoomKey(ctx, true); err != nil {
+			return
+		}
+		rk, myDevID = b.snapshotRoomKeyForEpoch(msg.KeyEpoch)
+		if msg.SenderDeviceID == myDevID || len(rk) != e2ee.KeySize {
 			return
 		}
 	}
-	body, err := e2ee.DecryptMessage(b.roomKey, msg.MessageID, msg.SenderDeviceID, msg.KeyEpoch, msg.Ciphertext, msg.Nonce)
+	body, err := e2ee.DecryptMessageAny(rk, msg.MessageID, msg.SenderDeviceID, msg.KeyEpoch, msg.Ciphertext, msg.Nonce)
 	if err != nil {
 		return
 	}
@@ -878,14 +950,10 @@ func (b *kanbanBot) handleIncomingSlashCommand(ctx context.Context, payload json
 			return
 		}
 		prio := "medium"
-		lower := strings.ToLower(argText)
-		for _, p := range []string{"[high]", "[medium]", "[low]"} {
-			if strings.Contains(lower, p) {
-				prio = strings.Trim(p, "[]")
-				idx := strings.Index(lower, p)
-				argText = strings.TrimSpace(argText[:idx] + " " + argText[idx+len(p):])
-				break
-			}
+		if loc := taskPrioTagRe.FindStringSubmatchIndex(argText); len(loc) >= 4 {
+			prio = strings.ToLower(argText[loc[2]:loc[3]])
+			argText = strings.TrimSpace(argText[:loc[0]] + " " + argText[loc[1]:])
+			argText = strings.Join(strings.Fields(argText), " ")
 		}
 		if argText == "" {
 			return
@@ -928,7 +996,7 @@ func (b *kanbanBot) handleIncomingSlashCommand(ctx context.Context, payload json
 	}
 }
 
-func (b *kanbanBot) subscribeWSOnce(ctx context.Context, trigger chan<- struct{}) error {
+func (b *kanbanBot) subscribeWSOnce(ctx context.Context, trigger chan<- struct{}, onConnected func()) error {
 	ticket, err := b.fetchWSTicket(ctx)
 	if err != nil {
 		return err
@@ -942,10 +1010,15 @@ func (b *kanbanBot) subscribeWSOnce(ctx context.Context, trigger chan<- struct{}
 		return err
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "shutdown")
+	if onConnected != nil {
+		onConnected()
+	}
 	b.log.Info("connected to HyperCord event-driven WebSocket")
 
 	for {
-		_, data, err := conn.Read(ctx)
+		readCtx, cancelRead := context.WithTimeout(ctx, 90*time.Second)
+		_, data, err := conn.Read(readCtx)
+		cancelRead()
 		if err != nil {
 			return err
 		}
@@ -978,7 +1051,9 @@ func (b *kanbanBot) runWSLoop(ctx context.Context, trigger chan<- struct{}) {
 		if ctx.Err() != nil {
 			return
 		}
-		err := b.subscribeWSOnce(ctx, trigger)
+		err := b.subscribeWSOnce(ctx, trigger, func() {
+			backoff = 2 * time.Second
+		})
 		if ctx.Err() != nil {
 			return
 		}

@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -98,6 +97,15 @@ func (s *Server) registerKanbanTools() {
 			assigneeID, _, err := optString(args, "assignee_id")
 			if err != nil {
 				return nil, err
+			}
+			if assigneeID == "" {
+				assigneeID, _, err = optString(args, "assignee")
+				if err != nil {
+					return nil, err
+				}
+			}
+			if assigneeID != "" {
+				assigneeID, _ = s.resolveAssigneeRef(assigneeID)
 			}
 			search, _, err := optString(args, "search")
 			if err != nil {
@@ -196,6 +204,7 @@ func (s *Server) registerKanbanTools() {
 				"column_id":   map[string]any{"type": "string", "enum": []string{"todo", "in_progress", "review", "done"}},
 				"priority":    map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}},
 				"assignee_id": map[string]any{"type": "string"},
+				"assignee":    map[string]any{"type": "string", "description": "Optional alias for assignee_id; accepts user_id or @username"},
 				"position":    map[string]any{"type": "integer"},
 			},
 		},
@@ -242,7 +251,9 @@ func (s *Server) registerKanbanTools() {
 					return nil, err
 				}
 			}
-			assigneeID, _ = s.resolveAssigneeRef(assigneeID)
+			if assigneeID != "" {
+				assigneeID, _ = s.resolveAssigneeRef(assigneeID)
+			}
 			if ok, err := s.store.ValidateActiveAssignee(assigneeID); err != nil {
 				return nil, err
 			} else if !ok {
@@ -293,6 +304,7 @@ func (s *Server) registerKanbanTools() {
 				"column_id":   map[string]any{"type": "string", "enum": []string{"todo", "in_progress", "review", "done"}},
 				"priority":    map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}},
 				"assignee_id": map[string]any{"type": "string"},
+				"assignee":    map[string]any{"type": "string", "description": "Optional alias for assignee_id; accepts user_id or @username"},
 				"position":    map[string]any{"type": "integer"},
 			},
 		},
@@ -338,9 +350,20 @@ func (s *Server) registerKanbanTools() {
 				}
 				cur.Priority = prio
 			}
-			if assigneeID, has, err := optString(args, "assignee_id"); err != nil {
+			assigneeID, hasAssignee, err := optString(args, "assignee_id")
+			if err != nil {
 				return nil, err
-			} else if has {
+			}
+			if !hasAssignee {
+				assigneeID, hasAssignee, err = optString(args, "assignee")
+				if err != nil {
+					return nil, err
+				}
+			}
+			if hasAssignee {
+				if assigneeID != "" {
+					assigneeID, _ = s.resolveAssigneeRef(assigneeID)
+				}
 				if ok, err := s.store.ValidateActiveAssignee(assigneeID); err != nil {
 					return nil, err
 				} else if !ok {
@@ -443,18 +466,17 @@ func (s *Server) registerKanbanTools() {
 				return nil, err
 			}
 			if !hasID && hasUser && username != "" {
-				u, err := s.store.GetUserByUsername(username)
-				if err != nil {
-					if errors.Is(err, store.ErrNotFound) {
-						return nil, fmt.Errorf("%w: user %q not found", errInvalidParams, username)
-					}
+				resolvedID, _ := s.resolveAssigneeRef(username)
+				if ok, err := s.store.ValidateActiveAssignee(resolvedID); err != nil {
 					return nil, err
+				} else if !ok || resolvedID == "" {
+					return nil, fmt.Errorf("%w: user %q not found", errInvalidParams, username)
 				}
-				if u.Disabled {
-					return nil, fmt.Errorf("%w: user %q is disabled", errInvalidParams, username)
-				}
-				assigneeID = u.UserID
-			} else if ok, err := s.store.ValidateActiveAssignee(assigneeID); err != nil {
+				assigneeID = resolvedID
+			} else if assigneeID != "" {
+				assigneeID, _ = s.resolveAssigneeRef(assigneeID)
+			}
+			if ok, err := s.store.ValidateActiveAssignee(assigneeID); err != nil {
 				return nil, err
 			} else if !ok {
 				return nil, fmt.Errorf("%w: assignee_id %q does not match an active user", errInvalidParams, assigneeID)

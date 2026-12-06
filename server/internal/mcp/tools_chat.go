@@ -543,22 +543,24 @@ func (s *Server) registerChatTools() {
 			"required": []string{"channel_id", "up_to_seq"},
 			"properties": map[string]any{
 				"channel_id": map[string]any{"type": "string"},
+				"channel":    map[string]any{"type": "string"},
 				"up_to_seq":  map[string]any{"type": "integer", "minimum": 1},
 			},
 		},
 		Handler: func(ctx context.Context, actor *Actor, args map[string]any) (any, error) {
-			channelID, err := reqString(args, "channel_id")
+			channelID, err := s.resolveChannelArg(args, "")
 			if err != nil {
 				return nil, err
+			}
+			if channelID == "" {
+				return nil, fmt.Errorf("%w: channel_id is required", errInvalidParams)
 			}
 			upToSeq, hasSeq, err := optInt64(args, "up_to_seq")
 			if err != nil || !hasSeq || upToSeq <= 0 {
 				return nil, fmt.Errorf("%w: up_to_seq must be positive", errInvalidParams)
 			}
-			if ok, err := actor.CanAccessChannel(s.store, channelID); err != nil {
-				return nil, err
-			} else if !ok {
-				return nil, fmt.Errorf("%w: channel not accessible", errForbidden)
+			if ok, err := actor.CanAccessChannel(s.store, channelID); err != nil || !ok {
+				return nil, fmt.Errorf("%w: channel not found or not accessible", errForbidden)
 			}
 			if err := s.store.UpsertChannelRead(channelID, actor.UserID, upToSeq); err != nil {
 				return nil, err
@@ -582,6 +584,7 @@ func (s *Server) registerChatTools() {
 			"properties": map[string]any{
 				"effect":     map[string]any{"type": "string", "enum": []string{"pee", "doodoo", "megadoodoo", "goyda"}},
 				"channel_id": map[string]any{"type": "string"},
+				"channel":    map[string]any{"type": "string"},
 			},
 		},
 		Handler: func(ctx context.Context, actor *Actor, args map[string]any) (any, error) {
@@ -595,17 +598,12 @@ func (s *Server) registerChatTools() {
 			default:
 				return nil, fmt.Errorf("%w: unsupported effect %q", errInvalidParams, effect)
 			}
-			channelID, hasCh, err := optString(args, "channel_id")
+			channelID, err := s.resolveChannelArg(args, "general")
 			if err != nil {
 				return nil, err
 			}
-			if !hasCh || channelID == "" {
-				channelID = "general"
-			}
-			if ok, err := actor.CanAccessChannel(s.store, channelID); err != nil {
-				return nil, err
-			} else if !ok {
-				return nil, fmt.Errorf("%w: channel not accessible", errForbidden)
+			if ok, err := actor.CanAccessChannel(s.store, channelID); err != nil || !ok {
+				return nil, fmt.Errorf("%w: channel not found or not accessible", errForbidden)
 			}
 			s.broadcastChannelEvent(channelID, "fx.trigger", map[string]any{
 				"from_user_id": actor.UserID,
@@ -645,10 +643,8 @@ func (s *Server) sendMessageAs(actor *Actor, senderUserID, defaultDeviceID, send
 	if err != nil {
 		return nil, err
 	}
-	if ok, err := actor.CanAccessChannel(s.store, channelID); err != nil {
-		return nil, err
-	} else if !ok {
-		return nil, fmt.Errorf("%w: channel not accessible", errForbidden)
+	if ok, err := actor.CanAccessChannel(s.store, channelID); err != nil || !ok {
+		return nil, fmt.Errorf("%w: channel not found or not accessible", errForbidden)
 	}
 
 	messageID, hasMID, err := optString(args, "message_id")

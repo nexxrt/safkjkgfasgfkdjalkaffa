@@ -206,6 +206,12 @@ func (s *Server) loadActorRoomKeys(actor *Actor) ([]store.RoomKey, string) {
 		return nil, "none"
 	}
 	if actor.BotID == "" && actor.KeyID != "" && actor.KeyID != "bootstrap" {
+		if k, err := s.store.GetMCPAPIKeyByID(actor.KeyID); err == nil && len(k.E2EEPubkey) > 0 {
+			// Key has its own dedicated E2EE X25519 keypair: NEVER fall back to owner's user keys,
+			// which are sealed to the owner's personal identity_pubkey and unsealable by this MCP key.
+			keyRooms, _ := s.store.GetMCPKeyRoomKeys(actor.KeyID)
+			return keyRooms, "mcp_key"
+		}
 		if keyRooms, err := s.store.GetMCPKeyRoomKeys(actor.KeyID); err == nil && len(keyRooms) > 0 {
 			return keyRooms, "mcp_key"
 		}
@@ -384,6 +390,10 @@ func (s *Server) HandleRPC(ctx context.Context, actor *Actor, req Request, clien
 		}
 
 	default:
+		// JSON-RPC 2.0 §4.1: notifications (requests without "id") MUST NOT receive an error response.
+		if len(req.ID) == 0 {
+			return nil
+		}
 		return &Response{
 			JSONRPC: "2.0",
 			ID:      normalizeRPCID(req.ID),

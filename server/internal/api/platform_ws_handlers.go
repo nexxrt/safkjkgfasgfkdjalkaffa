@@ -338,12 +338,27 @@ func (s *Server) handleRegisterPushToken(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
+	fcmToken := strings.TrimSpace(req.FCMToken)
+	if len(fcmToken) > 4096 {
+		writeErr(w, http.StatusBadRequest, "fcm_token too long")
+		return
+	}
+	platform := strings.ToLower(strings.TrimSpace(req.Platform))
+	if platform == "" {
+		platform = "android"
+	}
+	switch platform {
+	case "android", "web", "ios":
+	default:
+		writeErr(w, http.StatusBadRequest, "unsupported push platform")
+		return
+	}
 	instID := strings.TrimSpace(req.InstallationID)
 	if len(instID) > 128 {
 		writeErr(w, http.StatusBadRequest, "invalid installation_id")
 		return
 	}
-	if err := s.store.UpsertPushTokenWithInstallation(deviceID, userID, strings.TrimSpace(req.FCMToken), strings.TrimSpace(req.Platform), instID); err != nil {
+	if err := s.store.UpsertPushTokenWithInstallation(deviceID, userID, fcmToken, platform, instID); err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to save push token")
 		return
 	}

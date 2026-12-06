@@ -194,7 +194,16 @@ func UnsealRoomKeyHybridV2(sealedJSON string, identityPriv32, mlkemSeed64 []byte
 	return roomKey, nil
 }
 
+// ValidateMLKEM1024PublicKey verifies that pub is a structurally valid FIPS 203 ML-KEM-1024 encapsulation key.
+func ValidateMLKEM1024PublicKey(pub []byte) error {
+	if _, err := mlkem.NewEncapsulationKey1024(pub); err != nil {
+		return fmt.Errorf("%w: invalid ML-KEM-1024 public key", ErrInvalidKey)
+	}
+	return nil
+}
+
 // UnsealRoomKeyAny unseals either a v1 X25519 envelope or a v2 hybrid X25519+ML-KEM-1024 envelope.
+// Unknown envelope versions fail closed instead of downgrading to v1.
 func UnsealRoomKeyAny(sealedJSON string, identityPriv32, mlkemSeed64 []byte) ([]byte, error) {
 	var probe struct {
 		V int `json:"v"`
@@ -202,10 +211,14 @@ func UnsealRoomKeyAny(sealedJSON string, identityPriv32, mlkemSeed64 []byte) ([]
 	if err := json.Unmarshal([]byte(sealedJSON), &probe); err != nil {
 		return nil, ErrInvalidSealed
 	}
-	if probe.V == 2 {
+	switch probe.V {
+	case 0, 1:
+		return UnsealRoomKey(sealedJSON, identityPriv32)
+	case 2:
 		return UnsealRoomKeyHybridV2(sealedJSON, identityPriv32, mlkemSeed64)
+	default:
+		return nil, ErrInvalidSealed
 	}
-	return UnsealRoomKey(sealedJSON, identityPriv32)
 }
 
 // DeriveSubkeySHA384 derives a 32-byte CNSA 2.0-aligned subkey using HKDF-SHA-384.

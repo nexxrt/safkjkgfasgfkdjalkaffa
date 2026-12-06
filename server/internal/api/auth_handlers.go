@@ -3,7 +3,6 @@ package api
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -306,7 +305,7 @@ func (s *Server) handleVerifyTotp(w http.ResponseWriter, r *http.Request) {
 		s.auditLog(r, u.UserID, u.Role, "auth.login_totp", u.Username, "ok", "device="+req.DeviceID)
 	}
 	wasVerified := u.TotpVerified
-	if !wasVerified {
+	if !wasVerified && !usedRecovery {
 		if err := s.store.MarkTotpVerified(u.UserID); err != nil {
 			writeErr(w, http.StatusInternalServerError, "db error")
 			return
@@ -828,7 +827,11 @@ func (s *Server) handleConfirmMyTotp(w http.ResponseWriter, r *http.Request) {
 		Secret string `json:"totp_secret"`
 		Code   string `json:"code"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Secret == "" || req.Code == "" {
+	if err := decodeJSONBody(w, r, &req, 16*1024); err != nil {
+		writeJSONDecodeError(w, err)
+		return
+	}
+	if req.Secret == "" || req.Code == "" {
 		writeErr(w, http.StatusBadRequest, "totp_secret and code required")
 		return
 	}

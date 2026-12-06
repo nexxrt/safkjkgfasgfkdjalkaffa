@@ -146,6 +146,11 @@ func (s *Server) handleCreateKanban(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
+	atts, attErr := sanitizeKanbanAttachments(req.Attachments)
+	if attErr != nil {
+		writeErr(w, http.StatusBadRequest, attErr.Error())
+		return
+	}
 	if err := s.store.CreateKanbanTask(t); err != nil {
 		writeErr(w, http.StatusInternalServerError, "db error")
 		return
@@ -154,9 +159,12 @@ func (s *Server) handleCreateKanban(w http.ResponseWriter, r *http.Request) {
 		DueAt:       req.DueAt,
 		Tags:        sanitizeKanbanTags(req.Tags),
 		Checklist:   sanitizeKanbanChecklist(req.Checklist),
-		Attachments: req.Attachments,
+		Attachments: atts,
 	}
-	_ = s.store.UpdateKanbanTaskMeta(t.TaskID, meta)
+	if err := s.store.UpdateKanbanTaskMeta(t.TaskID, meta); err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
 	enriched := mergeKanbanTask(t, meta)
 	if afterBytes, err := json.Marshal(t); err == nil {
 		_, _ = s.store.RecordKanbanEvent(store.KanbanEvent{
@@ -213,6 +221,44 @@ func sanitizeKanbanChecklist(items []store.KanbanChecklistItem) []store.KanbanCh
 	return out
 }
 
+func sanitizeKanbanAttachments(raw []store.KanbanAttachmentRef) ([]store.KanbanAttachmentRef, error) {
+	if len(raw) > 10 {
+		return nil, errors.New("at most 10 attachments allowed per task")
+	}
+	out := make([]store.KanbanAttachmentRef, 0, len(raw))
+	for _, a := range raw {
+		blobID := strings.TrimSpace(a.BlobID)
+		if _, err := uuid.Parse(blobID); err != nil {
+			return nil, errors.New("invalid attachment blob_id")
+		}
+		name := strings.TrimSpace(a.FileName)
+		if name == "" {
+			return nil, errors.New("attachment file_name required")
+		}
+		if len([]rune(name)) > 255 {
+			name = string([]rune(name)[:255])
+		}
+		if a.FileSize < 0 || a.FileChunkSize < 0 || a.FileChunkCount < 0 {
+			return nil, errors.New("invalid attachment size metadata")
+		}
+		if len(a.SealedFileKey) > 2048 || len(a.FileID) > 128 {
+			return nil, errors.New("attachment key metadata too large")
+		}
+		out = append(out, store.KanbanAttachmentRef{
+			BlobID:                blobID,
+			FileName:              name,
+			FileSize:              a.FileSize,
+			SealedFileKey:         strings.TrimSpace(a.SealedFileKey),
+			KeyEpoch:              a.KeyEpoch,
+			FileID:                strings.TrimSpace(a.FileID),
+			FileChunkSize:         a.FileChunkSize,
+			FileChunkCount:        a.FileChunkCount,
+			FileEncryptionVersion: a.FileEncryptionVersion,
+		})
+	}
+	return out, nil
+}
+
 func (s *Server) handleUpdateKanban(w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(ctxUserID).(string)
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -266,14 +312,16 @@ func (s *Server) handleUpdateKanban(w http.ResponseWriter, r *http.Request) {
 	if req.ColumnID != nil {
 		col := *req.ColumnID
 		if col != "todo" && col != "in_progress" && col != "review" && col != "done" {
-			col = "todo"
+			writeErr(w, http.StatusBadRequest, "invalid column_id")
+			return
 		}
 		cur.ColumnID = col
 	}
 	if req.Priority != nil {
 		prio := *req.Priority
 		if prio != "low" && prio != "medium" && prio != "high" {
-			prio = "medium"
+			writeErr(w, http.StatusBadRequest, "invalid priority")
+			return
 		}
 		cur.Priority = prio
 	}
@@ -340,11 +388,19 @@ func (s *Server) handleUpdateKanban(w http.ResponseWriter, r *http.Request) {
 		metaChanged = true
 	}
 	if req.Attachments != nil {
-		meta.Attachments = *req.Attachments
+		atts, attErr := sanitizeKanbanAttachments(*req.Attachments)
+		if attErr != nil {
+			writeErr(w, http.StatusBadRequest, attErr.Error())
+			return
+		}
+		meta.Attachments = atts
 		metaChanged = true
 	}
 	if metaChanged {
-		_ = s.store.UpdateKanbanTaskMeta(cur.TaskID, meta)
+		if err := s.store.UpdateKanbanTaskMeta(cur.TaskID, meta); err != nil {
+			writeErr(w, http.StatusInternalServerError, "db error")
+			return
+		}
 	}
 	enriched := mergeKanbanTask(cur, meta)
 	s.hub.BroadcastEvent("kanban.updated", map[string]any{"action": "update", "task": enriched}, "")
@@ -472,7 +528,12 @@ func (s *Server) handleListPollVotes(w http.ResponseWriter, r *http.Request) {
 	}
 	allowed, err := s.store.CanUserAccessChannel(chID, userID, role)
 	if err != nil || !allowed {
-		writeErr(w, http.StatusForbidden, "channel access denied")
+		writeErr(w, http.StatusNotFound, "message not found")
+		return
+	}
+	msg, err := s.store.GetMessageByID(msgID)
+	if err != nil || msg.Deleted {
+		writeErr(w, http.StatusNotFound, "message not found")
 		return
 	}
 	votes, err := s.store.ListPollVotes(msgID)
@@ -501,12 +562,8 @@ func (s *Server) handleTogglePollVote(w http.ResponseWriter, r *http.Request) {
 	}
 	active, err := s.store.TogglePollVoteForUser(msgID, req.OptionIdx, userID, role, req.Multi, time.Now().Unix())
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrChannelAccessDenied) {
 			writeErr(w, http.StatusNotFound, "message not found")
-			return
-		}
-		if errors.Is(err, store.ErrChannelAccessDenied) {
-			writeErr(w, http.StatusForbidden, "channel access denied")
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, "db error")

@@ -133,9 +133,13 @@ func (s *Server) handleCreateMCPWebSocketTicket(w http.ResponseWriter, r *http.R
 		writeErr(w, http.StatusTooManyRequests, "too many failed mcp authentication attempts")
 		return
 	}
+	if r.URL.Query().Get("api_key") != "" || r.URL.Query().Get("token") != "" || r.URL.Query().Get("key") != "" {
+		writeErr(w, http.StatusBadRequest, "credentials must not be passed in URL query parameters")
+		return
+	}
 	rawKey := ""
-	if h := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(h, "Bearer ") {
-		rawKey = strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	if h := strings.TrimSpace(r.Header.Get("Authorization")); len(h) >= 7 && strings.EqualFold(h[:7], "bearer ") {
+		rawKey = strings.TrimSpace(h[7:])
 	} else {
 		rawKey = strings.TrimSpace(r.Header.Get("X-MCP-API-Key"))
 	}
@@ -148,6 +152,10 @@ func (s *Server) handleCreateMCPWebSocketTicket(w http.ResponseWriter, r *http.R
 	if err != nil {
 		s.auth.RecordMCPAuthFailure(ip)
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if actor.UserID == "mcp-bootstrap-admin" {
+		writeErr(w, http.StatusPreconditionRequired, "server must be initialized with an admin user before creating WebSocket tickets")
 		return
 	}
 	if !s.auth.AllowMCPRequest(ip, actor.KeyPrefix) {
@@ -193,6 +201,8 @@ func (s *Server) handleRevokeMCPKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "missing key id")
 		return
 	}
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	existingKey, _ := s.store.GetMCPAPIKeyByID(id)
 	if err := s.store.RevokeMCPAPIKey(id, time.Now().Unix()); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "key not found")
@@ -203,6 +213,11 @@ func (s *Server) handleRevokeMCPKey(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auth.RevokeWebSocketTicketsForMCPKey(id)
 	s.hub.DisconnectDevice("mcp-" + id)
+	if existingKey.BotID != "" {
+		s.auth.RevokeWebSocketTicketsForUser(existingKey.OwnerUserID)
+		s.hub.DisconnectDevice("bot-" + existingKey.BotID)
+	}
+	s.auditLog(r, userID, role, "mcp.key_revoked", id, "ok", "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -368,9 +383,10 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !updated.Enabled {
+	if !updated.Enabled || patch.AllowedChannels != nil || patch.Scopes != nil {
 		s.auth.RevokeWebSocketTicketsForUser(updated.UserID)
 		s.hub.DisconnectUser(updated.UserID)
+		s.hub.DisconnectDevice("bot-" + updated.BotID)
 	}
 	s.hub.BroadcastEvent("user.profile", map[string]any{
 		"user_id":      updated.UserID,

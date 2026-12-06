@@ -532,9 +532,19 @@ func (s *Server) registerPlatformTools() {
 			if err != nil {
 				return nil, err
 			}
+			existingKey, err := s.store.GetMCPAPIKeyByID(keyID)
+			if err != nil {
+				return nil, err
+			}
+			if existingKey.RevokedAt != nil || (existingKey.ExpiresAt != nil && *existingKey.ExpiresAt <= time.Now().Unix()) {
+				return nil, fmt.Errorf("%w: cannot grant room keys to revoked or expired mcp key", errInvalidParams)
+			}
+			if existingKey.BotID != "" {
+				return nil, fmt.Errorf("%w: use bots_grant_room_keys for bot accounts", errInvalidParams)
+			}
 			rawKeys, ok := args["keys"].([]any)
-			if !ok || len(rawKeys) == 0 {
-				return nil, fmt.Errorf("%w: keys array is required", errInvalidParams)
+			if !ok || len(rawKeys) == 0 || len(rawKeys) > 1000 {
+				return nil, fmt.Errorf("%w: keys array must contain 1..1000 items", errInvalidParams)
 			}
 			now := time.Now().Unix()
 			toSave := make([]store.RoomKey, 0, len(rawKeys))
@@ -548,8 +558,8 @@ func (s *Server) registerPlatformTools() {
 					return nil, fmt.Errorf("%w: key epoch must be >= 1", errInvalidParams)
 				}
 				encKey, err := reqString(m, "encrypted_room_key")
-				if err != nil {
-					return nil, err
+				if err != nil || len(encKey) > 4096 {
+					return nil, fmt.Errorf("%w: invalid encrypted_room_key", errInvalidParams)
 				}
 				toSave = append(toSave, store.RoomKey{
 					Epoch:            ep,
@@ -584,14 +594,21 @@ func (s *Server) registerPlatformTools() {
 			if err != nil {
 				return nil, err
 			}
+			existingKey, _ := s.store.GetMCPAPIKeyByID(keyID)
 			if err := s.store.RevokeMCPAPIKey(keyID, time.Now().Unix()); err != nil {
 				return nil, err
 			}
 			if s.auth != nil {
 				s.auth.RevokeWebSocketTicketsForMCPKey(keyID)
+				if existingKey.BotID != "" {
+					s.auth.RevokeWebSocketTicketsForUser(existingKey.OwnerUserID)
+				}
 			}
 			if s.hub != nil {
 				s.hub.DisconnectDevice("mcp-" + keyID)
+				if existingKey.BotID != "" {
+					s.hub.DisconnectDevice("bot-" + existingKey.BotID)
+				}
 			}
 			return map[string]any{"ok": true, "key_id": keyID}, nil
 		},

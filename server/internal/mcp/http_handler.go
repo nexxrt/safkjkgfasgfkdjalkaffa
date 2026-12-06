@@ -163,8 +163,8 @@ func ParseRPCRequest(rawBody []byte) (Request, *RPCError) {
 }
 
 func extractHeaderKey(r *http.Request) string {
-	if h := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(h, "Bearer ") {
-		return strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	if h := strings.TrimSpace(r.Header.Get("Authorization")); len(h) >= 7 && strings.EqualFold(h[:7], "bearer ") {
+		return strings.TrimSpace(h[7:])
 	}
 	return strings.TrimSpace(r.Header.Get("X-MCP-API-Key"))
 }
