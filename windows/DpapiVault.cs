@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace HyperCord;
@@ -46,19 +47,22 @@ internal static class DpapiVault
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr LocalFree(IntPtr hMem);
 
-    private static string VaultFilePath(string originKey)
+    internal static string VaultFilePath(string originKey, string? vaultDirOverride = null)
     {
-        var safeHost = new string(Array.FindAll(originKey.ToCharArray(), c => char.IsLetterOrDigit(c) || c == '-' || c == '_'));
-        if (string.IsNullOrEmpty(safeHost)) safeHost = "default";
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "HyperCord",
-            "Vault");
+        var normalized = (originKey ?? "").Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(normalized)) normalized = "default";
+        var hashHex = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))).ToLowerInvariant();
+        var dir = string.IsNullOrWhiteSpace(vaultDirOverride)
+            ? Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "HyperCord",
+                "Vault")
+            : vaultDirOverride;
         Directory.CreateDirectory(dir);
-        return Path.Combine(dir, $"kek_{safeHost}.dpapi");
+        return Path.Combine(dir, $"kek_{hashHex[..32]}.dpapi");
     }
 
-    internal static bool SaveSecret(string originKey, string plainText)
+    internal static bool SaveSecret(string originKey, string plainText, string? vaultDirOverride = null)
     {
         if (string.IsNullOrEmpty(plainText) || plainText.Length > 256) return false;
         var plainBytes = Encoding.UTF8.GetBytes(plainText);
@@ -66,7 +70,7 @@ internal static class DpapiVault
         {
             var protectedBytes = Protect(plainBytes);
             if (protectedBytes is null) return false;
-            File.WriteAllBytes(VaultFilePath(originKey), protectedBytes);
+            File.WriteAllBytes(VaultFilePath(originKey, vaultDirOverride), protectedBytes);
             return true;
         }
         catch
@@ -79,11 +83,11 @@ internal static class DpapiVault
         }
     }
 
-    internal static string? LoadSecret(string originKey)
+    internal static string? LoadSecret(string originKey, string? vaultDirOverride = null)
     {
         try
         {
-            var path = VaultFilePath(originKey);
+            var path = VaultFilePath(originKey, vaultDirOverride);
             if (!File.Exists(path)) return null;
             var protectedBytes = File.ReadAllBytes(path);
             var plainBytes = Unprotect(protectedBytes);
@@ -103,11 +107,11 @@ internal static class DpapiVault
         }
     }
 
-    internal static void ClearSecret(string originKey)
+    internal static void ClearSecret(string originKey, string? vaultDirOverride = null)
     {
         try
         {
-            var path = VaultFilePath(originKey);
+            var path = VaultFilePath(originKey, vaultDirOverride);
             if (File.Exists(path)) File.Delete(path);
         }
         catch
@@ -158,7 +162,11 @@ internal static class DpapiVault
         {
             FreeBlob(inBlob);
             FreeBlob(entBlob);
-            if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
+            if (outBlob.pbData != IntPtr.Zero)
+            {
+                ZeroUnmanaged(outBlob.pbData, outBlob.cbData);
+                LocalFree(outBlob.pbData);
+            }
         }
     }
 
@@ -169,10 +177,19 @@ internal static class DpapiVault
         return new DataBlob { cbData = bytes.Length, pbData = ptr };
     }
 
+    private static void ZeroUnmanaged(IntPtr ptr, int length)
+    {
+        if (ptr != IntPtr.Zero && length > 0)
+        {
+            Marshal.Copy(new byte[length], 0, ptr, length);
+        }
+    }
+
     private static void FreeBlob(DataBlob blob)
     {
         if (blob.pbData != IntPtr.Zero)
         {
+            ZeroUnmanaged(blob.pbData, blob.cbData);
             Marshal.FreeHGlobal(blob.pbData);
         }
     }

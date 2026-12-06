@@ -10,7 +10,7 @@
     "withGlobalTauri": false,
     "windows": [],
     "security": {
-      "csp": "default-src 'self' https://hc.nexxrt.com https://gazenwagen.nexxrt.com; connect-src 'self' https: wss:; img-src 'self' data: blob: https:; media-src 'self' blob: https:;"
+      "csp": "default-src 'self' https:; connect-src 'self' https: wss:; img-src 'self' data: blob: https:; media-src 'self' blob: https:;"
     }
   },
   "bundle": {

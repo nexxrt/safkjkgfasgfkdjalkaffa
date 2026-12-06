@@ -75,5 +75,9 @@ class AndroidUrlPolicyTest {
         assertTrue(AndroidUrlPolicy.normalizeServerUrl("http://insecure.example") == null)
         assertTrue(AndroidUrlPolicy.normalizeServerUrl("https://user:pass@custom.example") == null)
         assertTrue(AndroidUrlPolicy.normalizeServerUrl("https://custom.example.") == null)
+        // WebRTC PermissionRequest origin verification for custom servers
+        assertTrue(AndroidUrlPolicy.isTrustedAppPage("https://custom.example:8443", "https://custom.example:8443"))
+        assertFalse(AndroidUrlPolicy.isTrustedAppPage("https://custom.example:8444", "https://custom.example:8443"))
+        assertFalse(AndroidUrlPolicy.isTrustedAppPage("https://evil.example", "https://custom.example:8443"))
     }
 }

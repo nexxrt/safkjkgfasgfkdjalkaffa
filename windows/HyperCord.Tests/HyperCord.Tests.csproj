@@ -19,5 +19,7 @@
 
   <ItemGroup>
     <Compile Include="../UrlPolicy.cs" Link="UrlPolicy.cs" />
+    <Compile Include="../DesktopConfig.cs" Link="DesktopConfig.cs" />
+    <Compile Include="../DpapiVault.cs" Link="DpapiVault.cs" />
   </ItemGroup>
 </Project>

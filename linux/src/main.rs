@@ -29,23 +29,29 @@ fn run_desktop_app() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler({
                     let ptt_state = Arc::clone(&ptt_pressed);
+                    let mute_sc = cfg.mute_shortcut.clone();
+                    let ptt_sc = cfg.ptt_shortcut.clone();
                     move |app, shortcut, event| {
                         let shortcut_str = shortcut.to_string();
                         if let Some(win) = app.get_webview_window("main") {
-                            if shortcut_str.to_ascii_lowercase().contains('m')
-                                && event.state() == ShortcutState::Pressed
-                            {
-                                let _ = win.eval("window.__hcNativeToggleMic && window.__hcNativeToggleMic();");
-                            } else if shortcut_str.to_ascii_lowercase().contains('v') {
-                                let pressed = event.state() == ShortcutState::Pressed;
-                                if let Ok(mut guard) = ptt_state.lock() {
-                                    *guard = pressed;
+                            match hypercord_linux::config::classify_shortcut(&shortcut_str, &mute_sc, &ptt_sc) {
+                                Some(hypercord_linux::config::ShortcutAction::ToggleMic)
+                                    if event.state() == ShortcutState::Pressed =>
+                                {
+                                    let _ = win.eval("window.__hcNativeToggleMic && window.__hcNativeToggleMic();");
                                 }
-                                let js = format!(
-                                    "window.__hcNativePttState && window.__hcNativePttState({});",
-                                    if pressed { "true" } else { "false" }
-                                );
-                                let _ = win.eval(&js);
+                                Some(hypercord_linux::config::ShortcutAction::PushToTalk) => {
+                                    let pressed = event.state() == ShortcutState::Pressed;
+                                    if let Ok(mut guard) = ptt_state.lock() {
+                                        *guard = pressed;
+                                    }
+                                    let js = format!(
+                                        "window.__hcNativePttState && window.__hcNativePttState({});",
+                                        if pressed { "true" } else { "false" }
+                                    );
+                                    let _ = win.eval(&js);
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -68,7 +74,7 @@ fn run_desktop_app() {
                     .title("HyperCord")
                     .inner_size(cfg.window_width as f64, cfg.window_height as f64)
                     .min_inner_size(420.0, 600.0)
-                    .user_agent("HyperCordLinux/2.0 (Tauri; WebKitGTK)")
+                    .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) HyperCordLinux/2.0")
                     .on_navigation(move |target| {
                         let target_str = target.as_str();
                         let current_origin = nav_server.lock().ok().map(|g| g.clone());
@@ -100,7 +106,7 @@ fn run_desktop_app() {
                 )?;
 
                 let tray_server = Arc::clone(&active_server);
-                TrayIconBuilder::new()
+                let mut tray_builder = TrayIconBuilder::new()
                     .menu(&tray_menu)
                     .tooltip("HyperCord")
                     .on_menu_event(move |app, event| match event.id.as_ref() {
@@ -119,18 +125,30 @@ fn run_desktop_app() {
                         }
                         "quit" => app.exit(0),
                         _ => {}
-                    })
-                    .build(app)?;
+                    });
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    tray_builder = tray_builder.icon(icon);
+                }
+                tray_builder.build(app)?;
 
                 let _ = main_win.show();
                 Ok(())
             }
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 let _ = window.hide();
                 api.prevent_close();
             }
+            tauri::WindowEvent::Resized(size) => {
+                if size.width >= 420 && size.height >= 600 {
+                    let mut c = DesktopConfig::load();
+                    c.window_width = size.width;
+                    c.window_height = size.height;
+                    let _ = c.save();
+                }
+            }
+            _ => {}
         })
         .run(tauri::generate_context!())
         .expect("error while running HyperCord Linux desktop application");
@@ -163,34 +181,38 @@ fn run_cli_helper() {
         return;
     }
     if let Some(pos) = args.iter().position(|a| a == "--set-server") {
-        if let Some(url) = args.get(pos + 1) {
-            if cfg.set_server_url(url) {
-                let _ = cfg.save();
-                println!("Updated HyperCord Linux server URL to {}", cfg.server_url);
-                return;
-            }
-            eprintln!("Invalid HTTPS server URL: {url}");
+        let Some(url) = args.get(pos + 1) else {
+            eprintln!("Usage: hypercord-linux --set-server <https://host>");
             std::process::exit(2);
+        };
+        if cfg.set_server_url(url) {
+            let _ = cfg.save();
+            println!("Updated HyperCord Linux server URL to {}", cfg.server_url);
+            return;
         }
+        eprintln!("Invalid HTTPS server URL: {url}");
+        std::process::exit(2);
     }
     if let Some(pos) = args.iter().position(|a| a == "--verify-sha256") {
-        if let (Some(sums_path), Some(bin_path)) = (args.get(pos + 1), args.get(pos + 2)) {
-            let sums = std::fs::read_to_string(sums_path).unwrap_or_default();
-            let path = std::path::Path::new(bin_path);
-            let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-            match url_policy::sha256_file_hex(path) {
-                Ok(actual) if url_policy::verify_sha256_sums(&sums, file_name, &actual) => {
-                    println!("OK: {file_name} matches SHA-256 {actual}");
-                    return;
-                }
-                Ok(actual) => {
-                    eprintln!("SHA-256 mismatch for {file_name}: got {actual}");
-                    std::process::exit(1);
-                }
-                Err(err) => {
-                    eprintln!("Failed to hash {bin_path}: {err}");
-                    std::process::exit(1);
-                }
+        let (Some(sums_path), Some(bin_path)) = (args.get(pos + 1), args.get(pos + 2)) else {
+            eprintln!("Usage: hypercord-linux --verify-sha256 <SHA256SUMS> <file>");
+            std::process::exit(2);
+        };
+        let sums = std::fs::read_to_string(sums_path).unwrap_or_default();
+        let path = std::path::Path::new(bin_path);
+        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        match url_policy::sha256_file_hex(path) {
+            Ok(actual) if url_policy::verify_sha256_sums(&sums, file_name, &actual) => {
+                println!("OK: {file_name} matches SHA-256 {actual}");
+                return;
+            }
+            Ok(actual) => {
+                eprintln!("SHA-256 mismatch for {file_name}: got {actual}");
+                std::process::exit(1);
+            }
+            Err(err) => {
+                eprintln!("Failed to hash {bin_path}: {err}");
+                std::process::exit(1);
             }
         }
     }

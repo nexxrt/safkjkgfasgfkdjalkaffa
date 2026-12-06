@@ -147,4 +147,36 @@ internal static class UrlPolicy
 
         return false;
     }
+
+    /// <summary>
+    /// Returns true strictly when <paramref name="latestVersion"/> is a higher SemVer release than <paramref name="currentVersion"/>.
+    /// </summary>
+    internal static bool IsNewerSemver(string? latestVersion, string? currentVersion)
+    {
+        if (!TryParseSemver(latestVersion, out var lMajor, out var lMinor, out var lPatch)
+            || !TryParseSemver(currentVersion, out var cMajor, out var cMinor, out var cPatch))
+        {
+            return false;
+        }
+        if (lMajor != cMajor) return lMajor > cMajor;
+        if (lMinor != cMinor) return lMinor > cMinor;
+        return lPatch > cPatch;
+    }
+
+    private static bool TryParseSemver(string? raw, out int major, out int minor, out int patch)
+    {
+        major = minor = patch = 0;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        var clean = raw.Trim().TrimStart('v', 'V');
+        var plusIdx = clean.IndexOf('+');
+        if (plusIdx >= 0) clean = clean[..plusIdx];
+        var dashIdx = clean.IndexOf('-');
+        if (dashIdx >= 0) clean = clean[..dashIdx];
+        var parts = clean.Split('.');
+        if (parts.Length < 2 || parts.Length > 4) return false;
+        if (!int.TryParse(parts[0], out major) || major < 0) return false;
+        if (!int.TryParse(parts[1], out minor) || minor < 0) return false;
+        if (parts.Length >= 3 && (!int.TryParse(parts[2], out patch) || patch < 0)) return false;
+        return true;
+    }
 }

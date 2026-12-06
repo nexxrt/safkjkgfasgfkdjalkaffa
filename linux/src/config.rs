@@ -101,6 +101,45 @@ impl DesktopConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutAction {
+    ToggleMic,
+    PushToTalk,
+}
+
+fn normalize_shortcut_key(s: &str) -> String {
+    let mut parts: Vec<String> = s
+        .split('+')
+        .map(|p| {
+            let t = p.trim().to_ascii_lowercase();
+            match t.as_str() {
+                "cmdorctrl" | "commandorcontrol" | "ctrl" | "control" | "super" | "cmd" | "command" => {
+                    "ctrl".to_string()
+                }
+                other => other.strip_prefix("key").unwrap_or(other).to_string(),
+            }
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    parts.sort();
+    parts.join("+")
+}
+
+/// Classifies an incoming OS global shortcut event against the user's configured mute and PTT bindings.
+pub fn classify_shortcut(shortcut: &str, mute_cfg: &str, ptt_cfg: &str) -> Option<ShortcutAction> {
+    let norm = normalize_shortcut_key(shortcut);
+    if norm.is_empty() {
+        return None;
+    }
+    if norm == normalize_shortcut_key(mute_cfg) {
+        return Some(ShortcutAction::ToggleMic);
+    }
+    if norm == normalize_shortcut_key(ptt_cfg) {
+        return Some(ShortcutAction::PushToTalk);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +161,49 @@ mod tests {
         let loaded = DesktopConfig::load_from(&tmp);
         assert_eq!(loaded, cfg);
 
+        // Corrupt JSON recovers safely to defaults.
+        fs::write(&tmp, "{broken json").expect("write corrupt");
+        assert_eq!(DesktopConfig::load_from(&tmp), DesktopConfig::default());
+
+        // Insecure HTTP + undersized bounds are sanitized.
+        fs::write(
+            &tmp,
+            r#"{"server_url":"http://evil.example","window_width":100,"window_height":100,"window_maximized":false,"mute_shortcut":"","ptt_shortcut":""}"#,
+        )
+        .expect("write unsafe");
+        let sanitized = DesktopConfig::load_from(&tmp);
+        assert_eq!(sanitized.server_url, DEFAULT_SERVER_URL);
+        assert_eq!(sanitized.window_width, 1280);
+        assert_eq!(sanitized.window_height, 820);
+        assert_eq!(sanitized.mute_shortcut, "CmdOrCtrl+Shift+M");
+        assert_eq!(sanitized.ptt_shortcut, "CmdOrCtrl+Shift+V");
+
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn classifies_global_shortcuts_without_cmd_m_substring_collision() {
+        let cfg = DesktopConfig::default();
+        // Regression: "CmdOrCtrl+Shift+V" contains 'm' in "Cmd", MUST classify as PushToTalk, NEVER ToggleMic!
+        assert_eq!(
+            classify_shortcut("CmdOrCtrl+Shift+V", &cfg.mute_shortcut, &cfg.ptt_shortcut),
+            Some(ShortcutAction::PushToTalk)
+        );
+        assert_eq!(
+            classify_shortcut("control+shift+KeyV", &cfg.mute_shortcut, &cfg.ptt_shortcut),
+            Some(ShortcutAction::PushToTalk)
+        );
+        assert_eq!(
+            classify_shortcut("CmdOrCtrl+Shift+M", &cfg.mute_shortcut, &cfg.ptt_shortcut),
+            Some(ShortcutAction::ToggleMic)
+        );
+        assert_eq!(
+            classify_shortcut("control+shift+KeyM", &cfg.mute_shortcut, &cfg.ptt_shortcut),
+            Some(ShortcutAction::ToggleMic)
+        );
+        assert_eq!(
+            classify_shortcut("Alt+Shift+X", &cfg.mute_shortcut, &cfg.ptt_shortcut),
+            None
+        );
     }
 }
