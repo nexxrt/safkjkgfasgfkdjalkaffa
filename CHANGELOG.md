@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.1](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.6.0...v1.6.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **qa:** comprehensive v1.6.0 test suite and security/stability fixes ([#50](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/50)) ([663eb76](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/663eb76ab61c14fbf1725e3b22ce0c026c424ad2))
+
 ## [1.6.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.5.0...v1.6.0) (2026-12-06)
 
 
