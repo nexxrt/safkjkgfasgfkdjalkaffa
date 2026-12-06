@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { Check, Copy, Edit2, Hash, Phone, Pin, Reply, Settings, Sliders, Trash2, Video } from "lucide-react";
+import { Check, Copy, Edit2, Hash, KanbanSquare, MessageSquare, Phone, Pin, Reply, Settings, Sliders, Trash2, Video } from "lucide-react";
 import type { ChatMessage, Member } from "@/lib/chat-types";
 import type { Channel } from "@/lib/app-types";
 import { copyToClipboard } from "@/lib/sound";
@@ -18,6 +18,8 @@ export interface MessageContextMenuProps {
   callIdle: boolean;
   onReact: (messageId: string, emoji: string) => void;
   onReply: (msg: ChatMessage) => void;
+  onOpenThread?: (msg: ChatMessage) => void;
+  onCreateKanbanFromMessage?: (msg: ChatMessage) => void;
   onPin: (messageId: string, pinned: boolean) => void;
   onEdit: (msg: ChatMessage) => void;
   onDelete: (messageId: string) => void;
@@ -38,6 +40,8 @@ export function MessageContextMenu({
   callIdle,
   onReact,
   onReply,
+  onOpenThread,
+  onCreateKanbanFromMessage,
   onPin,
   onEdit,
   onDelete,
@@ -88,6 +92,30 @@ export function MessageContextMenu({
             >
               <Reply className="h-3.5 w-3.5" /> Ответить
             </button>
+            {onOpenThread && (
+              <button
+                data-testid="ctx-open-thread"
+                onClick={() => {
+                  onOpenThread(cm);
+                  onClose();
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-indigo-600 hover:text-white"
+              >
+                <MessageSquare className="h-3.5 w-3.5" /> Ответить в тред
+              </button>
+            )}
+            {onCreateKanbanFromMessage && (
+              <button
+                data-testid="ctx-create-kanban"
+                onClick={() => {
+                  onCreateKanbanFromMessage(cm);
+                  onClose();
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 hover:bg-indigo-600 hover:text-white"
+              >
+                <KanbanSquare className="h-3.5 w-3.5" /> Создать задачу в Kanban
+              </button>
+            )}
             <button
               onClick={() => {
                 copyToClipboard(cm.text || "");

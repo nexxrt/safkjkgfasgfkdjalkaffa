@@ -4,6 +4,8 @@ import React, { forwardRef, memo, useEffect, useImperativeHandle, useRef, useSta
 import dynamic from "next/dynamic";
 import { Bell, BellOff, Music, Paperclip, Plus, Send, Smile, X } from "lucide-react";
 import type { ChatMessage, Member } from "../../lib/chat-types";
+import type { FileTransferProgress } from "../../lib/file-transfer-v3";
+import { FileTransferBar } from "./MediaAttachments";
 import { SLASH_COMMANDS } from "../../lib/app-types";
 import { resolveComposerSubmitPlan } from "../../lib/composer-send";
 import {
@@ -32,6 +34,7 @@ export interface ChatComposerProps {
   replyingTo: ChatMessage | null;
   editingMsg: ChatMessage | null;
   uploadingFile: boolean;
+  uploadProgress?: FileTransferProgress | null;
   silentSend: boolean;
   onToggleSilentSend: () => void;
   onCancelReplyEdit: () => void;
@@ -57,6 +60,7 @@ export const ChatComposer = memo(
       replyingTo,
       editingMsg,
       uploadingFile,
+      uploadProgress,
       silentSend,
       onToggleSilentSend,
       onCancelReplyEdit,
@@ -308,13 +312,19 @@ export const ChatComposer = memo(
           </div>
         )}
 
-        {uploadingFile && (
+        {(uploadingFile || uploadProgress) && (
           <div
             data-testid="uploading-indicator"
-            className="flex items-center gap-2 border-t border-zinc-800 bg-[#2b2d31] px-4 py-1 text-xs text-indigo-300"
+            className="border-t border-zinc-800 bg-[#2b2d31] px-4 py-1.5 text-xs text-indigo-300"
           >
-            <span className="h-3 w-3 animate-spin rounded-full border-2 border-indigo-400 border-t-transparent" />
-            Шифрование и загрузка файла...
+            {uploadProgress ? (
+              <FileTransferBar transfer={uploadProgress} />
+            ) : (
+              <div className="flex items-center gap-2">
+                <span className="h-3 w-3 animate-spin rounded-full border-2 border-indigo-400 border-t-transparent" />
+                Шифрование и загрузка файла...
+              </div>
+            )}
           </div>
         )}
 

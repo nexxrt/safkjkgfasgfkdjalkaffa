@@ -10,18 +10,21 @@ import {
   Clock,
   Download,
   Edit2,
+  MessageSquare,
   Pin,
   Reply,
   SmilePlus,
   Trash2,
 } from "lucide-react";
 import type { ChatMessage, Member } from "@/lib/chat-types";
+import type { FileTransferProgress } from "@/lib/file-transfer-v3";
+import { textMentionsUser } from "@/lib/channel-notifications";
 import { dayKeyFromUnix, formatBytes, formatDayLabel, isImageName } from "@/lib/app-types";
 import { FILE_V2_MAX_PREVIEW_BYTES } from "@/lib/file-transfer-v2";
 import { computeGroupReceiptSeq } from "@/lib/message-receipts";
 import { ChatMessageBody } from "@/components/ChatMessageBody";
 import { ChatMessageReactions } from "@/components/ChatMessageReactions";
-import { ImageAttachment, MediaAttachment } from "@/components/chat/MediaAttachments";
+import { FileTransferBar, ImageAttachment, MediaAttachment } from "@/components/chat/MediaAttachments";
 import type { ContextMenuState } from "@/components/chat/MessageContextMenu";
 
 export interface MessageRowProps {
@@ -39,6 +42,8 @@ export interface MessageRowProps {
   channelReads: Record<string, number>;
   allFilesDeleted: boolean;
   deletedBlobIds: Set<string>;
+  fileTransfer?: FileTransferProgress;
+  threadReplyCount?: number;
   recentEmojis: string[];
   msgRefs: React.MutableRefObject<Record<string, HTMLDivElement | null>>;
   longPressTimerRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>;
@@ -56,6 +61,9 @@ export interface MessageRowProps {
   onRetryOutbox: (messageId: string) => void;
   onDeleteOutbox: (messageId: string) => void;
   onTodoToggle: (messageId: string, itemIdx: number, done: boolean) => void;
+  onVotePoll?: (messageId: string, optionIdx: number) => void;
+  onOpenThread?: (msg: ChatMessage) => void;
+  onOpenKanbanTask?: (taskId: string) => void;
   onToggleReaction: (messageId: string, emoji: string) => void;
   onQuickReact: (messageId: string, emoji: string) => void;
   onToggleEmojiPicker: (messageId: string) => void;
@@ -79,6 +87,8 @@ export const MessageRow = memo(function MessageRow({
   channelReads,
   allFilesDeleted,
   deletedBlobIds,
+  fileTransfer,
+  threadReplyCount = 0,
   recentEmojis,
   msgRefs,
   longPressTimerRef,
@@ -96,6 +106,9 @@ export const MessageRow = memo(function MessageRow({
   onRetryOutbox,
   onDeleteOutbox,
   onTodoToggle,
+  onVotePoll,
+  onOpenThread,
+  onOpenKanbanTask,
   onToggleReaction,
   onQuickReact,
   onToggleEmojiPicker,
@@ -144,6 +157,7 @@ export const MessageRow = memo(function MessageRow({
           }
         }}
         data-message-id={m.message_id}
+        data-message-seq={m.seq > 0 ? m.seq : undefined}
         data-grouped={isGrouped ? "true" : "false"}
         onTouchStart={(e) => {
           const t = e.touches[0];
@@ -200,7 +214,7 @@ export const MessageRow = memo(function MessageRow({
         className={`animate-msg-in group relative flex gap-3 rounded-lg px-2 transition hover:bg-[#2e3035] ${
           isGrouped ? "py-0.5" : "mt-1 py-1.5"
         } ${
-          m.text.includes(`@${selfUsername}`) || m.text.includes("@all")
+          textMentionsUser(m.text, selfUsername)
             ? "border-l-2 border-amber-400 bg-amber-500/10"
             : ""
         } ${highlighted ? "bg-indigo-500/20 ring-1 ring-indigo-500" : ""}`}
@@ -361,8 +375,11 @@ export const MessageRow = memo(function MessageRow({
           <ChatMessageBody
             message={m}
             sessionToken={sessionToken}
+            selfUserId={selfUserId}
             callPeerName={callPeerName}
             onTodoToggle={onTodoToggle}
+            onVotePoll={onVotePoll}
+            onOpenKanbanTask={onOpenKanbanTask}
           />
 
           {m.file_blob_id && (allFilesDeleted || deletedBlobIds.has(m.file_blob_id)) ? (
@@ -378,6 +395,7 @@ export const MessageRow = memo(function MessageRow({
                 <ImageAttachment
                   msg={m}
                   loader={() => onFetchDecryptedFile(m, FILE_V2_MAX_PREVIEW_BYTES)}
+                  transfer={fileTransfer}
                   onZoom={onZoomImage}
                   onSaveAs={() => onSaveFileAs(m)}
                 />
@@ -386,25 +404,46 @@ export const MessageRow = memo(function MessageRow({
               {m.file_blob_id &&
                 !isImageName(m.file_name) &&
                 /\.(mp4|webm|mov|mkv|mp3|wav|ogg|m4a|flac)$/i.test(m.file_name || "") && (
-                  <MediaAttachment
-                    msg={m}
-                    loader={() => onFetchDecryptedFile(m)}
-                    onSaveAs={() => onSaveFileAs(m)}
-                  />
+                  <>
+                    <MediaAttachment
+                      msg={m}
+                      loader={() => onFetchDecryptedFile(m)}
+                      onSaveAs={() => onSaveFileAs(m)}
+                    />
+                    <FileTransferBar transfer={fileTransfer} />
+                  </>
                 )}
 
               {m.file_blob_id &&
                 !isImageName(m.file_name) &&
                 !/\.(mp4|webm|mov|mkv|mp3|wav|ogg|m4a|flac)$/i.test(m.file_name || "") && (
-                  <button
-                    data-testid="save-file-btn"
-                    onClick={() => onSaveFileAs(m)}
-                    className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-[#2b2d31] px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
-                  >
-                    <Download className="h-3.5 w-3.5" /> Сохранить как... ({m.file_name} • {formatBytes(m.file_size)})
-                  </button>
+                  <div>
+                    <button
+                      data-testid="save-file-btn"
+                      onClick={() => onSaveFileAs(m)}
+                      className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-[#2b2d31] px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-700"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {fileTransfer && fileTransfer.phase !== "done" && fileTransfer.phase !== "error"
+                        ? `Скачивание ${fileTransfer.percent}% (${m.file_name})`
+                        : `Сохранить как... (${m.file_name} • ${formatBytes(m.file_size)})`}
+                    </button>
+                    <FileTransferBar transfer={fileTransfer} />
+                  </div>
                 )}
             </>
+          )}
+
+          {threadReplyCount > 0 && onOpenThread && (
+            <button
+              type="button"
+              data-testid={`thread-badge-${m.message_id}`}
+              onClick={() => onOpenThread(m)}
+              className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/20"
+            >
+              <MessageSquare className="h-3 w-3" />
+              Тред: {threadReplyCount}
+            </button>
           )}
 
           <ChatMessageReactions
@@ -442,6 +481,11 @@ export const MessageRow = memo(function MessageRow({
           <button onClick={() => onReply(m)} title="Ответить" className="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-white">
             <Reply className="h-3.5 w-3.5" />
           </button>
+          {onOpenThread && (
+            <button onClick={() => onOpenThread(m)} title="Открыть тред" className="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-white">
+              <MessageSquare className="h-3.5 w-3.5" />
+            </button>
+          )}
           <button
             onClick={() => onPin(m.message_id, !m.pinned)}
             title={m.pinned ? "Открепить" : "Закрепить"}

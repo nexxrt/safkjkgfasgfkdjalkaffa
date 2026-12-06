@@ -1,19 +1,24 @@
 "use client";
 
 import React, { memo } from "react";
-import { ChevronDown, ChevronUp, FolderOpen, Hash, Menu, Music, Pin, Search, X } from "lucide-react";
+import { AtSign, Bell, BellOff, ChevronDown, ChevronUp, FolderOpen, Hash, Menu, Music, Pin, Search, ShieldCheck, X } from "lucide-react";
+import type { ChannelNotifyMode } from "@/lib/channel-notifications";
 
 export interface ChatHeaderProps {
   channelName: string;
+  channelNotifyMode?: ChannelNotifyMode;
   showMediaPlayer: boolean;
   showFilesDrawer: boolean;
+  showEncryptedSearch?: boolean;
   pinnedCount: number;
   searchQuery: string;
   searchMatchCount: number;
   searchMatchIdx: number;
   onOpenMobileMenu: () => void;
+  onCycleChannelNotify?: () => void;
   onToggleMediaPlayer: () => void;
   onToggleFilesDrawer: () => void;
+  onToggleEncryptedSearch?: () => void;
   onOpenPinnedModal: () => void;
   onSearchChange: (val: string) => void;
   onSearchPrev: () => void;
@@ -23,21 +28,31 @@ export interface ChatHeaderProps {
 
 export const ChatHeader = memo(function ChatHeader({
   channelName,
+  channelNotifyMode = "all",
   showMediaPlayer,
   showFilesDrawer,
+  showEncryptedSearch = false,
   pinnedCount,
   searchQuery,
   searchMatchCount,
   searchMatchIdx,
   onOpenMobileMenu,
+  onCycleChannelNotify,
   onToggleMediaPlayer,
   onToggleFilesDrawer,
+  onToggleEncryptedSearch,
   onOpenPinnedModal,
   onSearchChange,
   onSearchPrev,
   onSearchNext,
   onSearchClear,
 }: ChatHeaderProps) {
+  const notifyTitle =
+    channelNotifyMode === "muted"
+      ? "Уведомления канала: выключены (нажмите, чтобы сменить)"
+      : channelNotifyMode === "mentions"
+        ? "Уведомления канала: только @упоминания"
+        : "Уведомления канала: все сообщения";
   return (
     <header className="sticky top-0 z-30 flex h-12 shrink-0 items-center justify-between gap-2 border-b border-zinc-800 bg-[#313338]/95 px-3 backdrop-blur-sm md:px-4">
       <div className="flex min-w-0 items-center gap-2 font-semibold">
@@ -51,8 +66,45 @@ export const ChatHeader = memo(function ChatHeader({
         </button>
         <Hash className="h-4 w-4 shrink-0 text-zinc-400" />
         <span className="truncate">{channelName}</span>
+        {onCycleChannelNotify && (
+          <button
+            type="button"
+            data-testid="channel-notify-btn"
+            onClick={onCycleChannelNotify}
+            title={notifyTitle}
+            className={`rounded p-1 text-xs transition ${
+              channelNotifyMode === "muted"
+                ? "text-rose-400 hover:bg-zinc-700"
+                : channelNotifyMode === "mentions"
+                  ? "text-amber-400 hover:bg-zinc-700"
+                  : "text-zinc-400 hover:bg-zinc-700 hover:text-white"
+            }`}
+          >
+            {channelNotifyMode === "muted" ? (
+              <BellOff className="h-3.5 w-3.5" />
+            ) : channelNotifyMode === "mentions" ? (
+              <AtSign className="h-3.5 w-3.5" />
+            ) : (
+              <Bell className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
       </div>
       <div className="relative flex shrink-0 items-center gap-2">
+        {onToggleEncryptedSearch && (
+          <button
+            type="button"
+            data-testid="encrypted-search-btn"
+            onClick={onToggleEncryptedSearch}
+            title="Зашифрованный поиск по всей истории (IndexedDB)"
+            className={`flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition ${
+              showEncryptedSearch ? "bg-emerald-600 text-white" : "text-zinc-300 hover:bg-zinc-700 hover:text-white"
+            }`}
+          >
+            <ShieldCheck className="h-3.5 w-3.5" />
+            <span className="hidden lg:inline">История</span>
+          </button>
+        )}
         <button
           data-testid="media-player-btn"
           onClick={onToggleMediaPlayer}

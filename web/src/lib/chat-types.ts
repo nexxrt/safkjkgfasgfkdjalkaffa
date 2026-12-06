@@ -8,6 +8,7 @@ export interface Member {
   role: string;
   is_bot?: boolean;
   identity_pubkey: string;
+  pqc_kem_pubkey?: string;
   status_text: string;
   status_color: string;
   online: boolean;
@@ -26,6 +27,17 @@ export interface TodoCheck {
   done: boolean;
 }
 
+export interface PollData {
+  question: string;
+  options: string[];
+  multi?: boolean;
+}
+
+export interface PollVote {
+  option_idx: number;
+  user_id: string;
+}
+
 export interface ChatMessage {
   seq: number;
   message_id: string;
@@ -35,9 +47,14 @@ export interface ChatMessage {
   key_epoch: number;
   text: string;
   reply_to?: string;
+  thread_root_id?: string;
+  poll?: PollData;
+  poll_votes?: PollVote[];
   file_blob_id?: string;
   file_name?: string;
   file_size?: number;
+  file_width?: number;
+  file_height?: number;
   file_key?: string;
   file_encryption_version?: number;
   file_id?: string;

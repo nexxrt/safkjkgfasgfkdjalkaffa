@@ -12,7 +12,7 @@ import {
   type UserKeyBundle,
 } from "@/lib/crypto";
 import { getAndroidBridge } from "@/lib/sound";
-import type { ChatMessage, Member, Reaction, TodoCheck } from "@/lib/chat-types";
+import type { ChatMessage, Member, PollData, PollVote, Reaction, TodoCheck } from "@/lib/chat-types";
 import { useBoundedChatMessages } from "@/lib/use-bounded-chat-messages";
 import { mergeChatHistoryWindow, MAX_CHAT_MESSAGES_PER_CHANNEL } from "@/lib/chat-message-window";
 import { captureChatScrollAnchor, restoreChatScrollAnchor } from "@/lib/chat-scroll-anchor";
@@ -24,9 +24,18 @@ import {
   fileV2EncryptedSize,
   isValidFileTransferBlobId,
   readReadableStreamBounded,
-  uploadFileV2Chunks,
   type FileTransferV2Metadata,
 } from "@/lib/file-transfer-v2";
+import {
+  computeTransferPercent,
+  prepareImageAttachment,
+  uploadFileV3Resumable,
+  wrapStreamWithDownloadProgress,
+  type FileTransferProgress,
+  type ResumableUploadStatus,
+} from "@/lib/file-transfer-v3";
+import { computeFeedVisibleReadSeq } from "@/lib/viewport-read-receipts";
+import { clearEncryptedSearchIndex, upsertEncryptedSearchEntries } from "@/lib/encrypted-search-index";
 import { sendWebSocketMessageWithAck, WebSocketDeliveryUncertainError } from "@/lib/ws-message-ack";
 import { formatFileMessageText, normalizeAttachmentFileName } from "@/lib/composer-send";
 import { hasP2PRoomKeyChanged, sanitizeP2PFilename } from "@/lib/p2p-file-transfer";
@@ -156,6 +165,8 @@ export function useChatMessages({
   const [loadingNewer, setLoadingNewer] = useState(false);
   const [initialLoading, setInitialLoading] = useState(true);
   const [uploadingFile, setUploadingFile] = useState(false);
+  const [activeUploadProgress, setActiveUploadProgress] = useState<FileTransferProgress | null>(null);
+  const [fileTransfers, setFileTransfers] = useState<Record<string, FileTransferProgress>>({});
   const [unreadBelow, setUnreadBelow] = useState(0);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [unreadByChannel, setUnreadByChannel] = useState<Record<string, number>>({});
@@ -284,15 +295,23 @@ export function useChatMessages({
     [wsRef],
   );
 
-  useEffect(() => {
-    if (!wsConnected || document.hidden) return;
-    const chId = activeChannelId;
-    let maxSeq = 0;
-    for (const m of messages) {
-      if (m.channel_id === chId && m.seq > maxSeq) maxSeq = m.seq;
+  const syncVisibleReadReceipts = useCallback(() => {
+    if (!wsConnected || typeof document === "undefined" || document.hidden) return;
+    const chId = activeChannelRef.current;
+    if (!chId) return;
+    const visibleSeq = computeFeedVisibleReadSeq(feedRef.current);
+    if (visibleSeq > 0) {
+      sendChannelRead(chId, visibleSeq);
     }
-    if (maxSeq > 0) sendChannelRead(chId, maxSeq);
-  }, [messages, activeChannelId, wsConnected, sendChannelRead]);
+  }, [activeChannelRef, sendChannelRead, wsConnected]);
+
+  useEffect(() => {
+    if (!wsConnected || typeof document === "undefined" || document.hidden) return;
+    const raf = requestAnimationFrame(() => {
+      syncVisibleReadReceipts();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [messages, activeChannelId, wsConnected, syncVisibleReadReceipts]);
 
   const refreshMembers = useCallback(
     async (tok?: string) => {
@@ -317,9 +336,13 @@ export function useChatMessages({
     const rkB64 = bundle.room_keys[String(epoch)];
     let text = `[Зашифровано: эпоха ${epoch}]`;
     let reply_to: string | undefined;
+    let thread_root_id: string | undefined;
+    let poll: PollData | undefined;
     let file_blob_id: string | undefined;
     let file_name: string | undefined;
     let file_size: number | undefined;
+    let file_width: number | undefined;
+    let file_height: number | undefined;
     let file_key: string | undefined;
     let file_encryption_version: number | undefined;
     let file_id: string | undefined;
@@ -338,12 +361,29 @@ export function useChatMessages({
         );
         text = String(body.text || "");
         if (body.reply_to) reply_to = String(body.reply_to);
+        if (body.thread_root_id) thread_root_id = String(body.thread_root_id);
+        if (body.poll && typeof body.poll === "object") {
+          const pObj = body.poll as Record<string, unknown>;
+          if (typeof pObj.question === "string" && Array.isArray(pObj.options)) {
+            poll = {
+              question: pObj.question,
+              options: pObj.options.map((o) => String(o)),
+              multi: Boolean(pObj.multi),
+            };
+          }
+        }
         if (body.file_blob_id) file_blob_id = String(body.file_blob_id);
         if (body.file_name) file_name = String(body.file_name);
         if (body.file_size !== undefined && body.file_size !== null) {
           const parsedSize = body.file_size;
           file_size =
             typeof parsedSize === "number" && Number.isSafeInteger(parsedSize) && parsedSize >= 0 ? parsedSize : -1;
+        }
+        if (typeof body.file_width === "number" && Number.isFinite(body.file_width) && body.file_width > 0) {
+          file_width = Math.round(body.file_width);
+        }
+        if (typeof body.file_height === "number" && Number.isFinite(body.file_height) && body.file_height > 0) {
+          file_height = Math.round(body.file_height);
         }
         if (body.file_key) file_key = String(body.file_key);
         if (body.file_encryption_version !== undefined && body.file_encryption_version !== null) {
@@ -378,9 +418,14 @@ export function useChatMessages({
       key_epoch: epoch,
       text,
       reply_to,
+      thread_root_id,
+      poll,
+      poll_votes: Array.isArray(raw.poll_votes) ? (raw.poll_votes as PollVote[]) : undefined,
       file_blob_id,
       file_name,
       file_size,
+      file_width,
+      file_height,
       file_key,
       file_encryption_version,
       file_id,
@@ -436,6 +481,36 @@ export function useChatMessages({
         );
         const arr = (res.messages || []) as Record<string, unknown>[];
         const decoded = arr.map((r) => decodeWireMessage(r, sess.bundle)).filter(Boolean) as ChatMessage[];
+        if (decoded.length > 0 && sess.kekB64) {
+          void upsertEncryptedSearchEntries(
+            b64uDecode(sess.kekB64),
+            decoded.map((m) => ({
+              message_id: m.message_id,
+              channel_id: m.channel_id,
+              sender_user_id: m.sender_user_id,
+              created_at: m.created_at,
+              text: m.text,
+              file_name: m.file_name,
+            })),
+          ).catch(() => {});
+        }
+        const pollMsgs = decoded.filter((m) => Boolean(m.poll) || m.text.startsWith("📊POLL:::"));
+        if (pollMsgs.length > 0) {
+          void Promise.all(
+            pollMsgs.map(async (pm) => {
+              try {
+                const vRes = await apiFetch(`/api/messages/${encodeURIComponent(pm.message_id)}/poll-votes`, {}, tok);
+                if (Array.isArray(vRes.votes)) {
+                  setRawMessages((prev) =>
+                    prev.map((x) =>
+                      x.message_id === pm.message_id ? { ...x, poll_votes: vRes.votes as PollVote[] } : x,
+                    ),
+                  );
+                }
+              } catch {}
+            }),
+          );
+        }
         const mode = isPagination ? requestDirection : "latest";
         const existingChannelMessages = messagesRef.current.filter((message) => message.channel_id === channelId);
         const initialCacheDisjoint =
@@ -579,6 +654,7 @@ export function useChatMessages({
       }
       let isSilentMsg = silentSend;
       let finalText = trimmed === "/shrug" ? "¯\\_(ツ)_/¯" : trimmed;
+      let pollPayload: PollData | undefined;
       if (trimmed.startsWith("/silent ")) {
         isSilentMsg = true;
         finalText = trimmed.slice(8).trim();
@@ -591,6 +667,19 @@ export function useChatMessages({
           const title = parts.length > 1 ? parts[0] : "Список задач";
           const items = parts.length > 1 ? parts.slice(1) : parts;
           finalText = `📋TODO:::${title}:::${items.join("|||")}`;
+        }
+      }
+      if (trimmed.startsWith("/poll ")) {
+        const rawBody = trimmed.slice(6).trim();
+        const parts = rawBody.split(/\s*\|\s*|\n/).map((s) => s.trim()).filter(Boolean);
+        if (parts.length >= 3) {
+          const question = parts[0];
+          const options = parts.slice(1, 11);
+          pollPayload = { question, options, multi: false };
+          finalText = `📊POLL:::${question}:::${options.join("|||")}`;
+        } else {
+          setCallError("Формат опроса: /poll Вопрос | Вариант 1 | Вариант 2");
+          return;
         }
       }
 
@@ -632,6 +721,7 @@ export function useChatMessages({
       const { ciphertext, nonce } = encryptMessage(currentRoomKey.key, msgId, session.deviceId, currentRoomKey.epoch, {
         text: finalText,
         ...(replyingTo ? { reply_to: replyingTo.message_id } : {}),
+        ...(pollPayload ? { poll: pollPayload } : {}),
       });
       const outboxItem: OutboxItem = {
         message_id: msgId,
@@ -664,6 +754,8 @@ export function useChatMessages({
           key_epoch: currentRoomKey.epoch,
           text: finalText,
           reply_to: replyingTo?.message_id,
+          poll: pollPayload,
+          poll_votes: pollPayload ? [] : undefined,
           created_at: nowSec,
           silent: isSilentMsg,
           delivery_status: "sending",
@@ -698,8 +790,93 @@ export function useChatMessages({
     ],
   );
 
+  const votePoll = useCallback(
+    async (messageId: string, optionIdx: number) => {
+      if (!session) return;
+      const target = messagesRef.current.find((m) => m.message_id === messageId);
+      const multi = Boolean(target?.poll?.multi);
+      try {
+        const res = await apiFetch(
+          `/api/messages/${encodeURIComponent(messageId)}/poll-votes`,
+          {
+            method: "POST",
+            body: JSON.stringify({ option_idx: optionIdx, multi }),
+          },
+          session.token,
+        );
+        if (Array.isArray(res.votes)) {
+          setMessages((prev) =>
+            prev.map((m) => (m.message_id === messageId ? { ...m, poll_votes: res.votes as PollVote[] } : m)),
+          );
+        }
+      } catch {}
+    },
+    [apiFetch, messagesRef, session, setMessages],
+  );
+
+  const sendThreadReply = useCallback(
+    async (
+      rootMessageId: string,
+      textToSend: string,
+      outboxDeps: {
+        outboxRef: React.MutableRefObject<OutboxItem[]>;
+        persistOutbox: (items: OutboxItem[]) => void;
+        sendOutboxItemOverWs: (ws: WebSocket | null, item: OutboxItem) => void;
+      },
+    ) => {
+      const trimmed = textToSend.trim();
+      if (!trimmed || !session || !currentRoomKey) return;
+      const rootMsg = messagesRef.current.find((m) => m.message_id === rootMessageId);
+      const targetCh = rootMsg?.channel_id || activeChannelId;
+      const msgId = safeUUID();
+      const nowSec = Math.floor(Date.now() / 1000);
+      const { ciphertext, nonce } = encryptMessage(currentRoomKey.key, msgId, session.deviceId, currentRoomKey.epoch, {
+        text: trimmed,
+        reply_to: rootMessageId,
+        thread_root_id: rootMessageId,
+      });
+      const outboxItem: OutboxItem = {
+        message_id: msgId,
+        channel_id: targetCh,
+        key_epoch: currentRoomKey.epoch,
+        ciphertext,
+        nonce,
+        silent: silentSend,
+        text: trimmed,
+        reply_to: rootMessageId,
+        created_at: nowSec,
+        sender_user_id: session.userId,
+        sender_device_id: session.deviceId,
+      };
+      outboxDeps.persistOutbox([...outboxDeps.outboxRef.current, outboxItem]);
+      setMessages((prev) => [
+        ...prev,
+        {
+          seq: 0,
+          message_id: msgId,
+          channel_id: targetCh,
+          sender_user_id: session.userId,
+          sender_device_id: session.deviceId,
+          key_epoch: currentRoomKey.epoch,
+          text: trimmed,
+          reply_to: rootMessageId,
+          thread_root_id: rootMessageId,
+          created_at: nowSec,
+          silent: silentSend,
+          delivery_status: "sending",
+        },
+      ]);
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        forceReconnectRef.current?.();
+      }
+      outboxDeps.sendOutboxItemOverWs(ws, outboxItem);
+    },
+    [activeChannelId, currentRoomKey, forceReconnectRef, messagesRef, session, setMessages, silentSend, wsRef],
+  );
+
   const uploadEncryptedFile = useCallback(
-    async (file: File, caption = ""): Promise<boolean> => {
+    async (rawFile: File, caption = ""): Promise<boolean> => {
       if (!session || !currentRoomKey) {
         setCallError("Нет активного ключа комнаты для отправки файла.");
         return false;
@@ -707,14 +884,36 @@ export function useChatMessages({
       const uploadSession = session;
       const roomKey = currentRoomKey;
       const channelId = activeChannelId;
-      const normalizedName = normalizeAttachmentFileName(file.name, file.type);
-      const messageText = formatFileMessageText(normalizedName, caption);
       const replyTargetId = replyingTo?.message_id;
       const isSilentMsg = silentSend;
+      const transferId = safeUUID();
       setUploadingFile(true);
+      setActiveUploadProgress({
+        id: transferId,
+        direction: "upload",
+        fileName: rawFile.name,
+        phase: "compressing",
+        loadedBytes: 0,
+        totalBytes: rawFile.size,
+        percent: 0,
+      });
       let fileKey: Uint8Array | undefined;
       let cleanupBlobId: string | undefined;
       try {
+        const prepared = await prepareImageAttachment(rawFile);
+        const file = prepared.file;
+        const normalizedName = normalizeAttachmentFileName(file.name, file.type);
+        const messageText = formatFileMessageText(normalizedName, caption);
+        setActiveUploadProgress({
+          id: transferId,
+          direction: "upload",
+          fileName: normalizedName,
+          phase: "encrypting",
+          loadedBytes: 0,
+          totalBytes: file.size,
+          percent: 0,
+        });
+
         fileKey = randomBytes(32);
         const fileId = safeUUID();
         const chunkCount = fileV2ChunkCount(file.size);
@@ -733,7 +932,7 @@ export function useChatMessages({
         }
         cleanupBlobId = uploadId;
 
-        await uploadFileV2Chunks(file, fileKey, fileId, async (chunkIndex, packet) => {
+        const sendOneChunk = async (chunkIndex: number, packet: Uint8Array) => {
           const response = await fetch(`/api/files/${uploadId}/chunks/${chunkIndex}`, {
             method: "PUT",
             headers: {
@@ -746,7 +945,36 @@ export function useChatMessages({
             const detail = await readResponseTextBounded(response, 512);
             throw new Error(`File chunk upload failed (${response.status}): ${detail}`);
           }
-        });
+        };
+
+        const onChunkProgress = (loadedBytes: number, totalBytes: number) => {
+          setActiveUploadProgress({
+            id: transferId,
+            direction: "upload",
+            fileName: normalizedName,
+            phase: "uploading",
+            loadedBytes,
+            totalBytes,
+            percent: computeTransferPercent(loadedBytes, totalBytes),
+          });
+        };
+
+        try {
+          await uploadFileV3Resumable(file, fileKey, fileId, new Set(), sendOneChunk, onChunkProgress);
+        } catch (firstErr) {
+          // Resumable v3 retry: query received_chunks from server and resume only remaining chunks
+          try {
+            const statusRes = (await apiFetch(
+              `/api/files/${uploadId}/status`,
+              { method: "GET" },
+              uploadSession.token,
+            )) as unknown as ResumableUploadStatus;
+            const received = new Set<number>(Array.isArray(statusRes?.received_chunks) ? statusRes.received_chunks : []);
+            await uploadFileV3Resumable(file, fileKey, fileId, received, sendOneChunk, onChunkProgress);
+          } catch {
+            throw firstErr;
+          }
+        }
 
         const completed = (await apiFetch(
           `/api/files/${uploadId}/complete`,
@@ -770,6 +998,7 @@ export function useChatMessages({
           file_blob_id: blobId,
           file_name: normalizedName,
           file_size: file.size,
+          ...(prepared.width && prepared.height ? { file_width: prepared.width, file_height: prepared.height } : {}),
           file_key: b64uEncode(fileKey),
           file_encryption_version: 2,
           file_id: fileId,
@@ -813,6 +1042,18 @@ export function useChatMessages({
           throw error;
         }
         cleanupBlobId = undefined;
+        setActiveUploadProgress({
+          id: transferId,
+          direction: "upload",
+          fileName: normalizedName,
+          phase: "done",
+          loadedBytes: file.size,
+          totalBytes: file.size,
+          percent: 100,
+        });
+        setTimeout(() => {
+          setActiveUploadProgress((cur) => (cur?.id === transferId ? null : cur));
+        }, 1800);
         if (replyTargetId) setReplyingTo(null);
         return true;
       } catch (error) {
@@ -821,7 +1062,18 @@ export function useChatMessages({
             await apiFetch(`/api/files/${cleanupBlobId}`, { method: "DELETE" }, uploadSession.token);
           } catch {}
         }
-        setCallError(error instanceof Error ? error.message : "Не удалось отправить файл.");
+        const msg = error instanceof Error ? error.message : "Не удалось отправить файл.";
+        setActiveUploadProgress({
+          id: transferId,
+          direction: "upload",
+          fileName: rawFile.name,
+          phase: "error",
+          loadedBytes: 0,
+          totalBytes: rawFile.size,
+          percent: 0,
+          error: msg,
+        });
+        setCallError(msg);
         return false;
       } finally {
         fileKey?.fill(0);
@@ -842,13 +1094,38 @@ export function useChatMessages({
     ],
   );
 
+  const updateFileTransfer = useCallback((msgId: string, progress: FileTransferProgress | null) => {
+    setFileTransfers((prev) => {
+      if (!progress) {
+        if (!(msgId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[msgId];
+        return copy;
+      }
+      return { ...prev, [msgId]: progress };
+    });
+  }, []);
+
   const fetchDecryptedFile = useCallback(
-    async (m: ChatMessage, maxBytes = 256 * 1024 * 1024): Promise<Uint8Array | null> => {
+    async (m: ChatMessage, maxBytes = 256 * 1024 * 1024, trackProgress = false): Promise<Uint8Array | null> => {
       if (!session || !m.file_blob_id || !m.file_key) return null;
       if (!isValidFileTransferBlobId(m.file_blob_id)) {
         throw new Error("Invalid file blob identifier.");
       }
       const fileKey = b64uDecode(m.file_key);
+      const fname = m.file_name || "file.bin";
+      const totalExpected = m.file_size && m.file_size > 0 ? m.file_size : 0;
+      if (trackProgress) {
+        updateFileTransfer(m.message_id, {
+          id: m.message_id,
+          direction: "download",
+          fileName: fname,
+          phase: "downloading",
+          loadedBytes: 0,
+          totalBytes: totalExpected,
+          percent: 0,
+        });
+      }
       try {
         const res = await fetch(`/api/files/${m.file_blob_id}`, {
           headers: { Authorization: `Bearer ${session.token}` },
@@ -856,12 +1133,41 @@ export function useChatMessages({
         if (res.status === 404) {
           await cancelResponseBody(res.body);
           setDeletedBlobIds((prev) => new Set(prev).add(m.file_blob_id!));
+          if (trackProgress) updateFileTransfer(m.message_id, null);
           return null;
         }
         if (!res.ok || !res.body) {
           await cancelResponseBody(res.body);
+          if (trackProgress) {
+            updateFileTransfer(m.message_id, {
+              id: m.message_id,
+              direction: "download",
+              fileName: fname,
+              phase: "error",
+              loadedBytes: 0,
+              totalBytes: totalExpected,
+              percent: 0,
+              error: `HTTP ${res.status}`,
+            });
+          }
           return null;
         }
+
+        const contentLen = Number(res.headers.get("Content-Length") || 0);
+        const progressTotal = contentLen > 0 ? contentLen : totalExpected;
+        const bodyStream = trackProgress
+          ? wrapStreamWithDownloadProgress(res.body, progressTotal, (loaded, total, pct) => {
+              updateFileTransfer(m.message_id, {
+                id: m.message_id,
+                direction: "download",
+                fileName: fname,
+                phase: pct >= 100 ? "decrypting" : "downloading",
+                loadedBytes: loaded,
+                totalBytes: total,
+                percent: pct,
+              });
+            })
+          : res.body;
 
         if (m.file_encryption_version === 2) {
           const metadata: FileTransferV2Metadata = {
@@ -871,36 +1177,77 @@ export function useChatMessages({
             chunkSize: m.file_chunk_size ?? -1,
           };
           if (metadata.fileSize > maxBytes) {
-            await cancelResponseBody(res.body);
+            await cancelResponseBody(bodyStream);
+            if (trackProgress) updateFileTransfer(m.message_id, null);
             return null;
           }
-          return await decryptFileV2ToBytes(res.body, fileKey, metadata, maxBytes);
+          const plain = await decryptFileV2ToBytes(bodyStream, fileKey, metadata, maxBytes);
+          if (trackProgress) {
+            updateFileTransfer(m.message_id, {
+              id: m.message_id,
+              direction: "download",
+              fileName: fname,
+              phase: "done",
+              loadedBytes: plain.byteLength,
+              totalBytes: plain.byteLength,
+              percent: 100,
+            });
+            setTimeout(() => updateFileTransfer(m.message_id, null), 2500);
+          }
+          return plain;
         }
         if (m.file_encryption_version !== undefined && m.file_encryption_version !== 1) {
-          await cancelResponseBody(res.body);
+          await cancelResponseBody(bodyStream);
           throw new Error("Unsupported file encryption version.");
         }
         if (m.file_size !== undefined && m.file_size > maxBytes) {
-          await cancelResponseBody(res.body);
+          await cancelResponseBody(bodyStream);
+          if (trackProgress) updateFileTransfer(m.message_id, null);
           return null;
         }
         const expectedEncryptedSize = m.file_size === undefined ? undefined : m.file_size + 40;
-        const encrypted = await readReadableStreamBounded(res.body, maxBytes + 40, expectedEncryptedSize);
+        const encrypted = await readReadableStreamBounded(bodyStream, maxBytes + 40, expectedEncryptedSize);
         try {
           const plain = decryptFileBytes(fileKey, encrypted);
           if (m.file_size !== undefined && plain.length !== m.file_size) {
             plain.fill(0);
             throw new Error("Decrypted file size does not match metadata.");
           }
+          if (trackProgress) {
+            updateFileTransfer(m.message_id, {
+              id: m.message_id,
+              direction: "download",
+              fileName: fname,
+              phase: "done",
+              loadedBytes: plain.byteLength,
+              totalBytes: plain.byteLength,
+              percent: 100,
+            });
+            setTimeout(() => updateFileTransfer(m.message_id, null), 2500);
+          }
           return plain;
         } finally {
           encrypted.fill(0);
         }
+      } catch (err) {
+        if (trackProgress) {
+          updateFileTransfer(m.message_id, {
+            id: m.message_id,
+            direction: "download",
+            fileName: fname,
+            phase: "error",
+            loadedBytes: 0,
+            totalBytes: totalExpected,
+            percent: 0,
+            error: err instanceof Error ? err.message : "Ошибка скачивания",
+          });
+        }
+        throw err;
       } finally {
         fileKey.fill(0);
       }
     },
-    [session],
+    [session, updateFileTransfer],
   );
 
   const saveFileAs = useCallback(
@@ -951,7 +1298,19 @@ export function useChatMessages({
             chunkCount: m.file_chunk_count ?? -1,
             chunkSize: m.file_chunk_size ?? -1,
           };
-          for await (const plain of decryptFileV2Stream(response.body, fileKey, metadata)) {
+          const totalBytes = Number(response.headers.get("Content-Length") || 0) || (m.file_size ?? 0);
+          const trackedStream = wrapStreamWithDownloadProgress(response.body, totalBytes, (loaded, total, pct) => {
+            updateFileTransfer(m.message_id, {
+              id: m.message_id,
+              direction: "download",
+              fileName: filename,
+              phase: pct >= 100 ? "decrypting" : "downloading",
+              loadedBytes: loaded,
+              totalBytes: total,
+              percent: pct,
+            });
+          });
+          for await (const plain of decryptFileV2Stream(trackedStream, fileKey, metadata)) {
             try {
               await writable.write(plain as unknown as BufferSource);
             } finally {
@@ -960,6 +1319,16 @@ export function useChatMessages({
           }
           await writable.close();
           writable = undefined;
+          updateFileTransfer(m.message_id, {
+            id: m.message_id,
+            direction: "download",
+            fileName: filename,
+            phase: "done",
+            loadedBytes: m.file_size ?? totalBytes,
+            totalBytes: m.file_size ?? totalBytes,
+            percent: 100,
+          });
+          setTimeout(() => updateFileTransfer(m.message_id, null), 2500);
           return;
         } catch (error) {
           try {
@@ -997,7 +1366,7 @@ export function useChatMessages({
           ? 64 * 1024 * 1024
           : ANDROID_NATIVE_SAVE_MAX_BYTES
         : 256 * 1024 * 1024;
-      const bytes = await fetchDecryptedFile(m, maxBytes);
+      const bytes = await fetchDecryptedFile(m, maxBytes, true);
       if (!bytes) {
         if (m.file_size !== undefined && m.file_size > maxBytes) {
           alert(
@@ -1069,7 +1438,7 @@ export function useChatMessages({
         bytes.fill(0);
       }
     },
-    [fetchDecryptedFile, session],
+    [fetchDecryptedFile, session, updateFileTransfer],
   );
 
   const jumpToMessage = useCallback(
@@ -1132,6 +1501,8 @@ export function useChatMessages({
     initialLoading,
     setInitialLoading,
     uploadingFile,
+    activeUploadProgress,
+    fileTransfers,
     unreadBelow,
     setUnreadBelow,
     isAtBottom,
@@ -1162,7 +1533,11 @@ export function useChatMessages({
     toggleReaction,
     loadChannelMessages,
     sendChannelRead,
+    syncVisibleReadReceipts,
     sendTextMessage,
+    sendThreadReply,
+    votePoll,
+    clearLocalSearchIndex: clearEncryptedSearchIndex,
     uploadEncryptedFile,
     fetchDecryptedFile,
     saveFileAs,

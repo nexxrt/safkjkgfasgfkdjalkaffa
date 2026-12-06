@@ -165,6 +165,46 @@ func (s *Server) handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// handleUploadStatus returns received chunk indices for Resumable File Transfer v3.
+func (s *Server) handleUploadStatus(w http.ResponseWriter, r *http.Request) {
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	uploadID := r.PathValue("upload_id")
+	if !validBlobID(uploadID) {
+		writeErr(w, http.StatusBadRequest, "invalid upload_id")
+		return
+	}
+	b, err := s.store.GetBlob(uploadID)
+	if err != nil || b.UploaderUserID != userID {
+		writeErr(w, http.StatusNotFound, "upload not found")
+		return
+	}
+	if b.ExpiresAt != nil && *b.ExpiresAt < time.Now().Unix() {
+		writeErr(w, http.StatusNotFound, "upload expired")
+		return
+	}
+	received := make([]int, 0, b.ChunkCount)
+	if b.Status == "complete" {
+		for i := 0; i < b.ChunkCount; i++ {
+			received = append(received, i)
+		}
+	} else {
+		uploadDir := filepath.Join(s.store.DataDir, "uploads", uploadID)
+		for i := 0; i < b.ChunkCount; i++ {
+			chunkPath := filepath.Join(uploadDir, fmt.Sprintf("%d.part", i))
+			if st, err := os.Stat(chunkPath); err == nil && st.Size() == expectedChunkSize(b.Size, i) {
+				received = append(received, i)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"upload_id":       b.BlobID,
+		"status":          b.Status,
+		"size":            b.Size,
+		"chunk_count":     b.ChunkCount,
+		"received_chunks": received,
+	})
+}
+
 func (s *Server) handleCompleteUpload(w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(ctxUserID).(string)
 	uploadID := r.PathValue("upload_id")

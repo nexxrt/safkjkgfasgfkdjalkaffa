@@ -5,7 +5,9 @@ import { b64uDecode, b64uEncode, decryptMessage, randomBytes, sealRoomKey, type 
 import { getAndroidBridge, requestNotifyPermission, showBrowserNotification, soundManager } from "@/lib/sound";
 import { upsertOrderedChatMessage } from "@/lib/chat-message-order";
 import { MAX_CHAT_MESSAGES_PER_CHANNEL } from "@/lib/chat-message-window";
-import type { ChatMessage, Member } from "@/lib/chat-types";
+import type { ChatMessage, Member, PollVote } from "@/lib/chat-types";
+import { loadChannelNotifyModes, shouldNotifyForChannelMessage, textMentionsUser } from "@/lib/channel-notifications";
+import { upsertEncryptedSearchEntries } from "@/lib/encrypted-search-index";
 import { getWebSocketReconnectDelay } from "@/lib/reconnect-backoff";
 import {
   WS_DISCONNECT_BANNER_GRACE_MS,
@@ -80,6 +82,7 @@ export interface UseWebSocketConnectionParams {
     direction?: "older" | "newer",
   ) => Promise<void>;
   sendChannelRead: (channelId: string, upToSeq: number) => void;
+  syncVisibleReadReceipts: () => void;
   restoreOutboxForUser: (userId: string) => void;
   flushOutbox: (ws: WebSocket | null) => void;
   markMessageDelivered: (msgId: string, seq?: number) => void;
@@ -134,6 +137,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     decodeWireMessage,
     loadChannelMessages,
     sendChannelRead,
+    syncVisibleReadReceipts,
     restoreOutboxForUser,
     flushOutbox,
     markMessageDelivered,
@@ -222,15 +226,11 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     if (!wsConnected) return;
     const sendFocus = () => {
       const visible = !document.hidden;
-      const active = visible && document.hasFocus();
       sendWsEvent(wsRef.current, "client.focus", { active: visible });
-      if ((visible || active) && activeChannelRef.current) {
-        const chId = activeChannelRef.current;
-        let maxSeq = 0;
-        for (const m of messagesRef.current) {
-          if (m.channel_id === chId && m.seq > maxSeq) maxSeq = m.seq;
-        }
-        if (maxSeq > 0) sendChannelRead(chId, maxSeq);
+      if (visible && activeChannelRef.current) {
+        requestAnimationFrame(() => {
+          syncVisibleReadReceipts();
+        });
       }
     };
     sendFocus();
@@ -266,7 +266,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
       window.removeEventListener("touchstart", resetIdle);
       if (idleTimer) clearTimeout(idleTimer);
     };
-  }, [activeChannelRef, messagesRef, sendChannelRead, wsConnected, wsRef]);
+  }, [activeChannelRef, syncVisibleReadReceipts, wsConnected, wsRef]);
 
   useEffect(() => {
     if (!session) return;
@@ -351,6 +351,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     refreshMembers,
     restoreOutboxForUser,
     sendChannelRead,
+    syncVisibleReadReceipts,
     syncRoomKeys,
   });
   wsHandlersRef.current = {
@@ -368,6 +369,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     refreshMembers,
     restoreOutboxForUser,
     sendChannelRead,
+    syncVisibleReadReceipts,
     syncRoomKeys,
   };
 
@@ -498,14 +500,26 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
                     }),
                   );
                 }
+                if (sess.kekB64) {
+                  void upsertEncryptedSearchEntries(b64uDecode(sess.kekB64), [
+                    {
+                      message_id: m.message_id,
+                      channel_id: m.channel_id,
+                      sender_user_id: m.sender_user_id,
+                      created_at: m.created_at,
+                      text: m.text,
+                      file_name: m.file_name,
+                    },
+                  ]).catch(() => {});
+                }
                 const isMentioned =
-                  m.sender_user_id !== sess.userId &&
-                  (m.text.includes(`@${sess.username}`) || m.text.includes("@all"));
+                  m.sender_user_id !== sess.userId && textMentionsUser(m.text, sess.username);
                 if (m.channel_id === activeChannelRef.current) {
                   if (m.sender_user_id === sess.userId || isAtBottomRef.current) {
                     setTimeout(() => {
                       if (feedRef.current) {
                         feedRef.current.scrollTop = feedRef.current.scrollHeight;
+                        wsHandlersRef.current.syncVisibleReadReceipts();
                       }
                     }, 40);
                   } else {
@@ -517,7 +531,10 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
                 if (m.sender_user_id !== sess.userId) {
                   const isSilent = Boolean(p.silent);
                   const isDnd = myPresenceStatusRef.current === "dnd";
-                  if (!isSilent && !isDnd) {
+                  const notifyMode = loadChannelNotifyModes()[m.channel_id] || "all";
+                  const allowNotify =
+                    !isDnd && shouldNotifyForChannelMessage(notifyMode, m.text, sess.username, isSilent);
+                  if (allowNotify) {
                     if (clientSettingsRef.current.messageSounds || isMentioned) soundManager.playMessage();
                     if (document.hidden || !document.hasFocus()) {
                       if (isMentioned) {
@@ -527,8 +544,8 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
                       }
                     }
                   }
-                  if (!document.hidden && m.channel_id === activeChannelRef.current && m.seq > 0) {
-                    wsHandlersRef.current.sendChannelRead(m.channel_id, m.seq);
+                  if (!document.hidden && m.channel_id === activeChannelRef.current && isAtBottomRef.current) {
+                    requestAnimationFrame(() => wsHandlersRef.current.syncVisibleReadReceipts());
                   }
                 }
               }
@@ -681,6 +698,15 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
                   return { ...m, todo_checks: cur };
                 }),
               );
+              break;
+            }
+            case "msg.poll.vote": {
+              const mid = String(p.message_id || "");
+              if (mid && Array.isArray(p.votes)) {
+                setMessages((prev) =>
+                  prev.map((m) => (m.message_id === mid ? { ...m, poll_votes: p.votes as PollVote[] } : m)),
+                );
+              }
               break;
             }
             case "typing": {

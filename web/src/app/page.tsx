@@ -34,8 +34,11 @@ import { AppSidebar } from "@/components/sidebar/AppSidebar";
 import { ServerMonitorModal, type TelemetryPoint } from "@/components/ServerMonitorModal";
 import { ChatHeader } from "@/components/chat/ChatHeader";
 import { FilesPanel } from "@/components/chat/FilesPanel";
+import { EncryptedSearchDrawer } from "@/components/chat/EncryptedSearchDrawer";
+import { ThreadDrawer } from "@/components/chat/ThreadDrawer";
 import { CallStage } from "@/components/call/CallStage";
 import { MessageRow } from "@/components/chat/MessageRow";
+import { loadChannelNotifyModes, saveChannelNotifyMode, type ChannelNotifyMode } from "@/lib/channel-notifications";
 import { useDragResize } from "@/hooks/useDragResize";
 import { useTypingIndicator } from "@/hooks/useTypingIndicator";
 import { useOutboxAndSync } from "@/hooks/useOutboxAndSync";
@@ -125,7 +128,14 @@ export default function HyperCordPage() {
   const [showSoundpad, setShowSoundpad] = useState(false);
   const [showBoard, setShowBoard] = useState(false);
   const [showKanban, setShowKanban] = useState(false);
+  const [kanbanFocusTaskId, setKanbanFocusTaskId] = useState<string | null>(null);
+  const [kanbanInitialDraft, setKanbanInitialDraft] = useState<{ title?: string; description?: string } | null>(null);
   const [kanbanSyncNonce, setKanbanSyncNonce] = useState(0);
+  const [showEncryptedSearch, setShowEncryptedSearch] = useState(false);
+  const [activeThreadRootId, setActiveThreadRootId] = useState<string | null>(null);
+  const [channelNotifyModes, setChannelNotifyModes] = useState<Record<string, ChannelNotifyMode>>(() =>
+    loadChannelNotifyModes(),
+  );
   const [wbRemoteEvent, setWbRemoteEvent] = useState<WbRemoteEventState | null>(null);
   const [wbRemoteCursors, setWbRemoteCursors] = useState<WbRemoteCursorsState>({});
   const [incomingStroke, setIncomingStroke] = useState<BoardStroke | null>(null);
@@ -259,6 +269,7 @@ export default function HyperCordPage() {
     chat.setChannels([]);
     chat.setMembers([]);
     call.cleanupCall(false);
+    void chat.clearLocalSearchIndex().catch(() => {});
   };
 
   const wsConn = useWebSocketConnection({
@@ -282,6 +293,7 @@ export default function HyperCordPage() {
     decodeWireMessage: chat.decodeWireMessage,
     loadChannelMessages: chat.loadChannelMessages,
     sendChannelRead: chat.sendChannelRead,
+    syncVisibleReadReceipts: chat.syncVisibleReadReceipts,
     restoreOutboxForUser: outbox.restoreOutboxForUser,
     flushOutbox: outbox.flushOutbox,
     markMessageDelivered: outbox.markMessageDelivered,
@@ -791,15 +803,23 @@ export default function HyperCordPage() {
 
         <ChatHeader
           channelName={chat.channels.find((c) => c.channel_id === activeChannelId)?.name || "общий"}
+          channelNotifyMode={channelNotifyModes[activeChannelId] || "all"}
           showMediaPlayer={showMediaPlayer}
           showFilesDrawer={showFilesDrawer}
+          showEncryptedSearch={showEncryptedSearch}
           pinnedCount={chat.pinnedMsgs.length}
           searchQuery={searchQuery}
           searchMatchCount={searchMatches.length}
           searchMatchIdx={searchMatchIdx}
           onOpenMobileMenu={() => setMobileMenuOpen((v) => !v)}
+          onCycleChannelNotify={() => {
+            const cur = channelNotifyModes[activeChannelId] || "all";
+            const next: ChannelNotifyMode = cur === "all" ? "mentions" : cur === "mentions" ? "muted" : "all";
+            setChannelNotifyModes(saveChannelNotifyMode(activeChannelId, next));
+          }}
           onToggleMediaPlayer={() => setShowMediaPlayer((v) => !v)}
           onToggleFilesDrawer={() => setShowFilesDrawer((v) => !v)}
+          onToggleEncryptedSearch={() => setShowEncryptedSearch((v) => !v)}
           onOpenPinnedModal={() => setShowPinnedModal(true)}
           onSearchChange={(val) => {
             setSearchQuery(val);
@@ -847,6 +867,7 @@ export default function HyperCordPage() {
         {showFilesDrawer && (
           <FilesPanel
             messages={chat.messages}
+            fileTransfers={chat.fileTransfers}
             filesViewMode={filesViewMode}
             filesSearch={filesSearch}
             filesFilter={filesFilter}
@@ -859,6 +880,31 @@ export default function HyperCordPage() {
             onFetchDecryptedFile={chat.fetchDecryptedFile}
             onSaveFileAs={chat.saveFileAs}
             onClose={() => setShowFilesDrawer(false)}
+          />
+        )}
+
+        <EncryptedSearchDrawer
+          isOpen={showEncryptedSearch}
+          kekB64={session.kekB64}
+          channels={chat.channels}
+          members={chat.members}
+          activeChannelId={activeChannelId}
+          onJumpToMessage={chat.jumpToMessage}
+          onClose={() => setShowEncryptedSearch(false)}
+        />
+
+        {activeThreadRootId && (
+          <ThreadDrawer
+            rootMessage={chat.msgMap[activeThreadRootId] || null}
+            replies={chat.messages.filter((m) => m.thread_root_id === activeThreadRootId)}
+            memberMap={chat.memberMap}
+            sessionToken={session.token}
+            onSendReply={(rootId, text) => chat.sendThreadReply(rootId, text, outbox)}
+            onOpenKanbanTask={(taskId) => {
+              setKanbanFocusTaskId(taskId);
+              setShowKanban(true);
+            }}
+            onClose={() => setActiveThreadRootId(null)}
           />
         )}
 
@@ -953,6 +999,7 @@ export default function HyperCordPage() {
               );
             } catch {}
             if (atBottom && chat.unreadBelow > 0) chat.setUnreadBelow(0);
+            chat.syncVisibleReadReceipts();
             if (
               el.scrollTop < 120 &&
               chat.hasMoreByChannel[activeChannelId] &&
@@ -1018,6 +1065,8 @@ export default function HyperCordPage() {
                   channelReads={chat.readUpToByChannelPeer[m.channel_id] || {}}
                   allFilesDeleted={chat.allFilesDeleted}
                   deletedBlobIds={chat.deletedBlobIds}
+                  fileTransfer={chat.fileTransfers[m.message_id]}
+                  threadReplyCount={chat.messages.filter((x) => x.thread_root_id === m.message_id).length}
                   recentEmojis={recentEmojis}
                   msgRefs={chat.msgRefs}
                   longPressTimerRef={longPressTimerRef}
@@ -1049,6 +1098,12 @@ export default function HyperCordPage() {
                   onRetryOutbox={outbox.retryOutboxMessage}
                   onDeleteOutbox={outbox.deleteOutboxMessage}
                   onTodoToggle={chat.toggleTodoItem}
+                  onVotePoll={chat.votePoll}
+                  onOpenThread={(msg) => setActiveThreadRootId(msg.thread_root_id || msg.message_id)}
+                  onOpenKanbanTask={(taskId) => {
+                    setKanbanFocusTaskId(taskId);
+                    setShowKanban(true);
+                  }}
                   onToggleReaction={chat.toggleReaction}
                   onQuickReact={(messageId, em) => {
                     setRecentEmojis(pushRecentEmoji(em).slice(0, 5));
@@ -1099,6 +1154,7 @@ export default function HyperCordPage() {
             replyingTo={chat.replyingTo}
             editingMsg={chat.editingMsg}
             uploadingFile={chat.uploadingFile}
+            uploadProgress={chat.activeUploadProgress}
             silentSend={silentSend}
             onToggleSilentSend={() => setSilentSend((v) => !v)}
             onCancelReplyEdit={() => {
@@ -1457,6 +1513,16 @@ export default function HyperCordPage() {
             chat.setReplyingTo(cm);
             composerRef.current?.focus();
           }}
+          onOpenThread={(cm) => setActiveThreadRootId(cm.thread_root_id || cm.message_id)}
+          onCreateKanbanFromMessage={(cm) => {
+            const firstLine = (cm.text || "").split("\n")[0].slice(0, 120);
+            const author = chat.memberMap[cm.sender_user_id]?.username || cm.sender_user_id;
+            setKanbanInitialDraft({
+              title: firstLine || "Задача из чата",
+              description: `Создано из сообщения @${author}:\n\n${cm.text || ""}`,
+            });
+            setShowKanban(true);
+          }}
           onPin={(messageId, pinned) => {
             sendWsEvent(wsRef.current, "msg.pin", { message_id: messageId, pinned });
           }}
@@ -1648,7 +1714,17 @@ export default function HyperCordPage() {
         token={session.token}
         members={chat.members}
         syncNonce={kanbanSyncNonce}
-        onClose={() => setShowKanban(false)}
+        focusTaskId={kanbanFocusTaskId}
+        initialDraft={kanbanInitialDraft}
+        onClearFocus={() => {
+          setKanbanFocusTaskId(null);
+          setKanbanInitialDraft(null);
+        }}
+        onClose={() => {
+          setShowKanban(false);
+          setKanbanFocusTaskId(null);
+          setKanbanInitialDraft(null);
+        }}
       />
 
       {showQuickSwitcher && (

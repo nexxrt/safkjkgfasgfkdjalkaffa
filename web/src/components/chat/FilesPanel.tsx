@@ -3,11 +3,13 @@
 import React, { memo } from "react";
 import { FolderOpen, LayoutGrid, List, X } from "lucide-react";
 import type { ChatMessage } from "@/lib/chat-types";
+import type { FileTransferProgress } from "@/lib/file-transfer-v3";
 import { formatBytes, isImageName } from "@/lib/app-types";
-import { FileGridThumb } from "@/components/chat/MediaAttachments";
+import { FileGridThumb, FileTransferBar } from "@/components/chat/MediaAttachments";
 
 export interface FilesPanelProps {
   messages: ChatMessage[];
+  fileTransfers?: Record<string, FileTransferProgress>;
   filesViewMode: "list" | "grid";
   filesSearch: string;
   filesFilter: "all" | "image" | "doc" | "media";
@@ -24,6 +26,7 @@ export interface FilesPanelProps {
 
 export const FilesPanel = memo(function FilesPanel({
   messages,
+  fileTransfers,
   filesViewMode,
   filesSearch,
   filesFilter,
@@ -102,6 +105,7 @@ export const FilesPanel = memo(function FilesPanel({
         ) : (
           fileMsgs.map((fm) => {
             const isDel = allFilesDeleted || deletedBlobIds.has(fm.file_blob_id!);
+            const transfer = fileTransfers?.[fm.message_id];
             if (filesViewMode === "grid") {
               return (
                 <div key={fm.message_id} data-testid="files-grid-item" className="flex flex-col justify-between rounded-lg border border-zinc-700/70 bg-[#1e1f22] p-2 text-xs">
@@ -116,6 +120,7 @@ export const FilesPanel = memo(function FilesPanel({
                     <div className="truncate font-medium text-zinc-200" title={fm.file_name}>{fm.file_name}</div>
                     <div className="text-[10px] text-zinc-500">{formatBytes(fm.file_size)}</div>
                     {isDel && <div className="text-[10px] text-rose-400">Файл удалён</div>}
+                    <FileTransferBar transfer={transfer} />
                   </div>
                   <div className="mt-1.5 flex items-center gap-1">
                     <button onClick={() => onJumpToMessage(fm.message_id, fm.channel_id)} className="flex-1 rounded bg-zinc-700 px-1.5 py-0.5 text-[10px] text-zinc-200 hover:bg-zinc-600">
@@ -123,7 +128,7 @@ export const FilesPanel = memo(function FilesPanel({
                     </button>
                     {!isDel && (
                       <button onClick={() => onSaveFileAs(fm)} className="flex-1 rounded bg-indigo-600 px-1.5 py-0.5 text-[10px] text-white hover:bg-indigo-500">
-                        Скачать
+                        {transfer && transfer.phase !== "done" && transfer.phase !== "error" ? `${transfer.percent}%` : "Скачать"}
                       </button>
                     )}
                   </div>
@@ -131,24 +136,27 @@ export const FilesPanel = memo(function FilesPanel({
               );
             }
             return (
-              <div key={fm.message_id} data-testid="files-list-item" className="flex items-center justify-between gap-2 rounded-lg border border-zinc-700/70 bg-[#1e1f22] px-3 py-2 text-xs">
-                <div className="min-w-0 flex-1">
-                  <div className="truncate font-medium text-zinc-200" title={fm.file_name}>{fm.file_name}</div>
-                  <div className="text-[10px] text-zinc-500">
-                    {formatBytes(fm.file_size)}
-                    {isDel && <span className="ml-2 text-rose-400">(Файл удалён)</span>}
+              <div key={fm.message_id} data-testid="files-list-item" className="rounded-lg border border-zinc-700/70 bg-[#1e1f22] px-3 py-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-medium text-zinc-200" title={fm.file_name}>{fm.file_name}</div>
+                    <div className="text-[10px] text-zinc-500">
+                      {formatBytes(fm.file_size)}
+                      {isDel && <span className="ml-2 text-rose-400">(Файл удалён)</span>}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button onClick={() => onJumpToMessage(fm.message_id, fm.channel_id)} className="rounded bg-zinc-700 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-600">
+                      К сообщению
+                    </button>
+                    {!isDel && (
+                      <button onClick={() => onSaveFileAs(fm)} className="rounded bg-indigo-600 px-2 py-0.5 text-[11px] text-white hover:bg-indigo-500">
+                        {transfer && transfer.phase !== "done" && transfer.phase !== "error" ? `${transfer.percent}%` : "Скачать"}
+                      </button>
+                    )}
                   </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  <button onClick={() => onJumpToMessage(fm.message_id, fm.channel_id)} className="rounded bg-zinc-700 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-600">
-                    К сообщению
-                  </button>
-                  {!isDel && (
-                    <button onClick={() => onSaveFileAs(fm)} className="rounded bg-indigo-600 px-2 py-0.5 text-[11px] text-white hover:bg-indigo-500">
-                      Скачать
-                    </button>
-                  )}
-                </div>
+                <FileTransferBar transfer={transfer} />
               </div>
             );
           })

@@ -426,6 +426,24 @@ CREATE TABLE IF NOT EXISTS webauthn_credentials (
 
 CREATE INDEX IF NOT EXISTS idx_webauthn_user ON webauthn_credentials(user_id);
 
+CREATE TABLE IF NOT EXISTS kanban_comments (
+  comment_id     TEXT PRIMARY KEY,
+  task_id        TEXT NOT NULL REFERENCES kanban_tasks(task_id) ON DELETE CASCADE,
+  author_user_id TEXT NOT NULL,
+  body           TEXT NOT NULL,
+  created_at     INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_kanban_comments_task ON kanban_comments(task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS poll_votes (
+  message_id TEXT NOT NULL,
+  option_idx INTEGER NOT NULL,
+  user_id    TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (message_id, option_idx, user_id)
+);
+
 CREATE TABLE IF NOT EXISTS server_counters (
   name       TEXT PRIMARY KEY,
   val        INTEGER NOT NULL DEFAULT 0,
@@ -462,6 +480,10 @@ CREATE TABLE IF NOT EXISTS server_counters (
 		{"channels", "allowed_users", "TEXT NOT NULL DEFAULT '[]'"},
 		{"whiteboard_elements", "board_id", "TEXT NOT NULL DEFAULT 'default'"},
 		{"kanban_tasks", "updated_by", "TEXT NOT NULL DEFAULT ''"},
+		{"kanban_tasks", "due_at", "INTEGER"},
+		{"kanban_tasks", "tags_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"kanban_tasks", "checklist_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"kanban_tasks", "attachments_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"mcp_api_keys", "e2ee_pubkey", "BLOB"},
 		{"bots", "has_client_e2ee_key", "INTEGER NOT NULL DEFAULT 0"},
 	}

@@ -548,8 +548,9 @@ func formatKanbanEventMessage(ev kanbanEvent, userFn func(string) string) (strin
 			assignee = userFn(after.AssigneeID)
 		}
 		return fmt.Sprintf(
-			"🆕 **Kanban:** создана задача **%s**\n• Колонка: `%s` · Приоритет: `%s` · Исполнитель: %s\n• Автор: %s",
+			"🆕 **Kanban:** создана задача **%s** (`#kanban:%s`)\n• Колонка: `%s` · Приоритет: `%s` · Исполнитель: %s\n• Автор: %s",
 			after.Title,
+			ev.TaskID,
 			columnLabel(after.ColumnID),
 			priorityLabel(after.Priority),
 			assignee,
@@ -597,8 +598,9 @@ func formatKanbanEventMessage(ev kanbanEvent, userFn func(string) string) (strin
 			return "", false
 		}
 		return fmt.Sprintf(
-			"✏️ **Kanban:** изменена задача **%s**\n%s\n• Изменил: %s",
+			"✏️ **Kanban:** изменена задача **%s** (`#kanban:%s`)\n%s\n• Изменил: %s",
 			after.Title,
+			ev.TaskID,
 			strings.Join(changes, "\n"),
 			actor,
 		), true
