@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.5.0...v1.6.0) (2026-12-06)
+
+
+### Features
+
+* **v2:** zero-knowledge MCP v2, PQC ML-KEM-1024/CNSA 2.0, Go-SFU, Rust Linux client, and Kanban v2 ([#47](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/47)) ([e21a31d](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/e21a31dbf7f9daa778ce9f9effa2e47d12f35263))
+
 ## 2026-12-06 — HyperCord v2 Roadmap (PQC/CNSA, MCP UX v2, Go-SFU, Rust Linux Client, Kanban & Chat v2)
 
 - **MCP UX v2 & Event-Driven Bots:** 1-token Zero-Knowledge composite keys (`hcmcp2_...`), multi-epoch `room_keys_list` cache in `cmd/mcp`, Streamable HTTP `2025-03-26`, `mcp_whoami`, `#channel`/`@username` resolution, 1-click auto-E2EE wizard in Web Settings, WebSocket-first `kanban-bot` with slash commands (`/task`, `/kanban`, `/remind`, `/help`), and modular decomposition of `server/internal/api/handlers.go`.
