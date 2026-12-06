@@ -91,6 +91,11 @@
           "jsonpath": "$.package.version"
         },
         {
+          "type": "toml",
+          "path": "linux/Cargo.lock",
+          "jsonpath": "$.package[?(@.name=='hypercord-linux')].version"
+        },
+        {
           "type": "json",
           "path": "linux/tauri.conf.json",
           "jsonpath": "$.version"

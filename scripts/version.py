@@ -118,6 +118,19 @@ def check_repository(root: Path) -> tuple[str, int]:
             f"linux/Cargo.toml must declare version {version}",
         )
 
+    linux_cargo_lock_path = root / "linux/Cargo.lock"
+    if linux_cargo_lock_path.exists():
+        cargo_lock_text = linux_cargo_lock_path.read_text(encoding="utf-8")
+        lock_match = re.search(
+            r'name\s*=\s*"hypercord-linux"\r?\nversion\s*=\s*"([^"]+)"',
+            cargo_lock_text,
+        )
+        _require(
+            lock_match is not None and lock_match.group(1) == version,
+            errors,
+            f"linux/Cargo.lock must declare hypercord-linux version {version}",
+        )
+
     linux_tauri_path = root / "linux/tauri.conf.json"
     if linux_tauri_path.exists():
         tauri_conf = json.loads(linux_tauri_path.read_text(encoding="utf-8"))
@@ -210,6 +223,19 @@ def set_version(root: Path, new_version: str) -> tuple[str, int]:
         if count != 1:
             raise ValueError("Could not update exactly one version field in linux/Cargo.toml")
         linux_cargo_path.write_text(updated_cargo, encoding="utf-8")
+
+    linux_cargo_lock_path = root / "linux/Cargo.lock"
+    if linux_cargo_lock_path.exists():
+        cargo_lock_text = linux_cargo_lock_path.read_text(encoding="utf-8")
+        updated_cargo_lock, count = re.subn(
+            r'(name\s*=\s*"hypercord-linux"\r?\nversion\s*=\s*")[^"]+(")',
+            rf'\g<1>{new_version}\g<2>',
+            cargo_lock_text,
+            count=1,
+        )
+        if count != 1:
+            raise ValueError("Could not update hypercord-linux version in linux/Cargo.lock")
+        linux_cargo_lock_path.write_text(updated_cargo_lock, encoding="utf-8")
 
     linux_tauri_path = root / "linux/tauri.conf.json"
     if linux_tauri_path.exists():
