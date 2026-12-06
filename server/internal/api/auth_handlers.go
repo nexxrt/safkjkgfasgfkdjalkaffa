@@ -286,13 +286,24 @@ func (s *Server) handleVerifyTotp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	usedTemp := false
+	usedRecovery := false
 	if !verifyAndConsumeTOTP(s.store, u.UserID, u.TotpSecret, req.Code, time.Now()) {
 		usedTemp = s.store.ConsumeTempTotpCode(u.UserID, strings.TrimSpace(req.Code))
 		if !usedTemp {
+			if ok, recErr := s.store.ConsumeTOTPRecoveryCode(u.UserID, auth.HashString(normalizeRecoveryCode(req.Code)), time.Now().Unix()); recErr == nil && ok {
+				usedRecovery = true
+				s.auditLog(r, u.UserID, u.Role, "auth.totp_recovery_used", u.UserID, "ok", "device="+req.DeviceID)
+			}
+		}
+		if !usedTemp && !usedRecovery {
 			s.auth.RecordFailure(ip, req.Username)
+			s.auditLog(r, u.UserID, u.Role, "auth.login_totp", u.Username, "failed", "invalid_code")
 			writeErr(w, http.StatusUnauthorized, "invalid or already used totp code")
 			return
 		}
+	}
+	if !usedRecovery {
+		s.auditLog(r, u.UserID, u.Role, "auth.login_totp", u.Username, "ok", "device="+req.DeviceID)
 	}
 	wasVerified := u.TotpVerified
 	if !wasVerified {
@@ -398,13 +409,24 @@ func (s *Server) handleLoginTotp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	usedTemp := false
+	usedRecovery := false
 	if !verifyAndConsumeTOTP(s.store, u.UserID, u.TotpSecret, req.Code, time.Now()) {
 		usedTemp = s.store.ConsumeTempTotpCode(u.UserID, strings.TrimSpace(req.Code))
 		if !usedTemp {
+			if ok, recErr := s.store.ConsumeTOTPRecoveryCode(u.UserID, auth.HashString(normalizeRecoveryCode(req.Code)), time.Now().Unix()); recErr == nil && ok {
+				usedRecovery = true
+				s.auditLog(r, u.UserID, u.Role, "auth.totp_recovery_used", u.UserID, "ok", "device="+req.DeviceID)
+			}
+		}
+		if !usedTemp && !usedRecovery {
 			s.auth.RecordFailure(ip, req.Username)
+			s.auditLog(r, u.UserID, u.Role, "auth.login_totp", u.Username, "failed", "invalid_code")
 			writeErr(w, http.StatusUnauthorized, "invalid or already used totp code")
 			return
 		}
+	}
+	if !usedRecovery {
+		s.auditLog(r, u.UserID, u.Role, "auth.login_totp", u.Username, "ok", "device="+req.DeviceID)
 	}
 	now := time.Now().Unix()
 	if err := s.store.UpsertDevice(store.Device{

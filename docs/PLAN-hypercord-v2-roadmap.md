@@ -63,13 +63,13 @@
 ## Live Kanban Tasks Incorporated
 - [ ] `001664f7-0f8f-4e55-a9f3-e625390888cd` — БАГ с отображением прочитанного сообщения (viewport-aware read receipts)
 - [ ] `9400c21e-3e16-4f84-bbcc-5f266f6f1c96` — Фича со статусом скачивания файла (upload/download progress indicator)
-- [ ] `92ef7dde-833e-4796-b281-2a61277170fb` — Фича с актуальной версией (желтая каска на тамагочи + уведомление при обновлении сервера, белая после обновления)
-- [ ] `7552281d-e1dc-4e06-8589-13fda66aeb1a` — Фича со счётчиком неудачных попыток SSH в тамагочи (с запуска сервера / всего)
+- [x] `92ef7dde-833e-4796-b281-2a61277170fb` — Фича с актуальной версией (желтая каска на тамагочи + уведомление при обновлении сервера, белая после обновления)
+- [x] `7552281d-e1dc-4e06-8589-13fda66aeb1a` — Фича со счётчиком неудачных попыток SSH в тамагочи (с запуска сервера / всего)
 
 ## Phase Progress
 - [x] Step 0: Audit git state, toolchains, Kanban tasks, compliance, and CI/CD; create `feat/hypercord-v2-roadmap` from `origin/main`
 - [x] Phase 1: MCP UX v2, WS bots, slash-commands, and `handlers.go` refactor
-- [ ] Phase 2: Security hardening, PQC/CNSA crypto, Passkeys, Safety Numbers, Tamagotchi charts/hard-hat/SSH counter
+- [x] Phase 2: Security hardening, PQC/CNSA crypto, Passkeys, Safety Numbers, Tamagotchi charts/hard-hat/SSH counter
 - [ ] Phase 3: Chat features, viewport read receipts, file progress, E2EE search, Kanban extensions, File v3
 - [ ] Phase 4: Next-gen calls (RNNoise, PTT, Media E2EE) & embedded Go-SFU
 - [ ] Phase 5: Windows, Android, Rust Linux Desktop (Tauri v2), and PWA

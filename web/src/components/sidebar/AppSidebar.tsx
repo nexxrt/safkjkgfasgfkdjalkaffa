@@ -44,6 +44,8 @@ export interface AppSidebarProps {
   petScared: boolean;
   pingMs: number;
   serverLoadHigh: boolean;
+  clientVersion?: string;
+  serverVersion?: string;
   onCloseMobileMenu: () => void;
   onSwapSidebarSide: () => void;
   onOpenSettings: (tab: SettingsTab) => void;
@@ -84,6 +86,8 @@ export const AppSidebar = memo(function AppSidebar({
   petScared,
   pingMs,
   serverLoadHigh,
+  clientVersion,
+  serverVersion,
   onCloseMobileMenu,
   onSwapSidebarSide,
   onOpenSettings,
@@ -451,6 +455,8 @@ export const AppSidebar = memo(function AppSidebar({
                   wsConnected={wsConnected}
                   pingMs={pingMs}
                   serverLoadHigh={serverLoadHigh}
+                  clientVersion={clientVersion}
+                  serverVersion={serverVersion}
                   onClick={onOpenMonitor}
                 />
               </div>

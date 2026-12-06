@@ -33,6 +33,7 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
 		Role            string         `json:"role"`
 		IsBot           bool           `json:"is_bot"`
 		IdentityPubkey  string         `json:"identity_pubkey"`
+		PQCKEMPubkey    string         `json:"pqc_kem_pubkey,omitempty"`
 		StatusText      string         `json:"status_text"`
 		StatusColor     string         `json:"status_color"`
 		Devices         []store.Device `json:"devices"`
@@ -50,6 +51,11 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
 				onlineDevs = append(onlineDevs, d.DeviceID)
 			}
 		}
+		pqcPub, _ := s.store.GetUserPQCKEMPubkey(u.UserID)
+		pqcPubB64 := ""
+		if len(pqcPub) == 1568 {
+			pqcPubB64 = base64.RawURLEncoding.EncodeToString(pqcPub)
+		}
 		out = append(out, memberDTO{
 			UserID:          u.UserID,
 			Username:        u.Username,
@@ -60,6 +66,7 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
 			Role:            u.Role,
 			IsBot:           u.IsBot,
 			IdentityPubkey:  base64.RawURLEncoding.EncodeToString(u.IdentityPubkey),
+			PQCKEMPubkey:    pqcPubB64,
 			StatusText:      u.StatusText,
 			StatusColor:     u.StatusColor,
 			Devices:         devs,

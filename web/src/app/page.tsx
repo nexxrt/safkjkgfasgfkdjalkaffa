@@ -31,6 +31,7 @@ import { MessageContextMenu } from "@/components/chat/MessageContextMenu";
 import { ChatComposer, type ChatComposerHandle } from "@/components/chat/ChatComposer";
 import { TypingIndicatorBar } from "@/components/chat/TypingIndicatorBar";
 import { AppSidebar } from "@/components/sidebar/AppSidebar";
+import { ServerMonitorModal, type TelemetryPoint } from "@/components/ServerMonitorModal";
 import { ChatHeader } from "@/components/chat/ChatHeader";
 import { FilesPanel } from "@/components/chat/FilesPanel";
 import { CallStage } from "@/components/call/CallStage";
@@ -119,6 +120,7 @@ export default function HyperCordPage() {
   const [inviteCopied, setInviteCopied] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [showMonitor, setShowMonitor] = useState(false);
+  const [telemetryHistory, setTelemetryHistory] = useState<TelemetryPoint[]>([]);
   const [cipherEmojis, setCipherEmojis] = useState<string[] | null>(null);
   const [showSoundpad, setShowSoundpad] = useState(false);
   const [showBoard, setShowBoard] = useState(false);
@@ -390,6 +392,32 @@ export default function HyperCordPage() {
     if (latestMatch) jumpToMessageRef.current(latestMatch.message_id);
   }, [deferredSearchQuery, searchMatches, searchQuery]);
 
+  const telemetryLatestRef = useRef({ pingMs: 0, wsConnected: false, packetLossPct: 0 });
+  telemetryLatestRef.current = {
+    pingMs: wsConn.pingMs,
+    wsConnected,
+    packetLossPct: call.packetLossPct,
+  };
+  useEffect(() => {
+    if (!auth.session) {
+      setTelemetryHistory([]);
+      return;
+    }
+    const sample = () => {
+      const cur = telemetryLatestRef.current;
+      const point: TelemetryPoint = {
+        ts: Date.now(),
+        pingMs: cur.wsConnected ? cur.pingMs : 0,
+        available: cur.wsConnected ? 100 : 0,
+        packetLossPct: cur.packetLossPct,
+      };
+      setTelemetryHistory((prev) => [...prev.slice(-59), point]);
+    };
+    sample();
+    const timer = setInterval(sample, 5000);
+    return () => clearInterval(timer);
+  }, [auth.session]);
+
   if (!auth.session) {
     return (
       <OnboardingView
@@ -584,6 +612,8 @@ export default function HyperCordPage() {
         petScared={peeActive || doodooActive || megadoodooActive}
         pingMs={wsConn.pingMs}
         serverLoadHigh={Boolean(wsConn.serverMetrics?.load_high)}
+        clientVersion={packageJson.version}
+        serverVersion={wsConn.serverMetrics?.version}
         onCloseMobileMenu={() => setMobileMenuOpen(false)}
         onSwapSidebarSide={() => {
           const next = sidebarSide === "left" ? "right" : "left";
@@ -1516,78 +1546,17 @@ export default function HyperCordPage() {
         </div>
       )}
 
-      {showMonitor && (
-        <div
-          data-testid="server-monitor-modal"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
-          onClick={() => setShowMonitor(false)}
-        >
-          <div
-            className="w-full max-w-md rounded-2xl border border-zinc-700 bg-[#2b2d31] p-5 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="mb-4 flex items-center justify-between">
-              <h3 className="text-base font-bold text-white">Мониторинг сервера и связи</h3>
-              <button onClick={() => setShowMonitor(false)} className="text-zinc-400 hover:text-white">
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="rounded-xl border border-zinc-700/70 bg-[#1e1f22] p-3">
-                <div className="text-zinc-400">Пинг (RTT)</div>
-                <div className={`mt-1 text-lg font-bold ${wsConn.pingMs > 300 ? "text-rose-400" : "text-emerald-400"}`}>
-                  {wsConn.pingMs} ms
-                </div>
-              </div>
-              <div className="rounded-xl border border-zinc-700/70 bg-[#1e1f22] p-3">
-                <div className="text-zinc-400">Статус WS</div>
-                <div className={`mt-1 text-lg font-bold ${wsConnected ? "text-emerald-400" : "text-rose-400"}`}>
-                  {wsConnected ? "Подключено" : "Обрыв"}
-                </div>
-              </div>
-              <div className="rounded-xl border border-zinc-700/70 bg-[#1e1f22] p-3">
-                <div className="text-zinc-400">Память Go (Alloc / Sys)</div>
-                <div className="mt-1 text-sm font-bold text-white">
-                  {wsConn.serverMetrics ? `${wsConn.serverMetrics.alloc_mb} / ${wsConn.serverMetrics.sys_mb} МБ` : "—"}
-                </div>
-              </div>
-              <div className="rounded-xl border border-zinc-700/70 bg-[#1e1f22] p-3">
-                <div className="text-zinc-400">Горутины / CPU</div>
-                <div className="mt-1 text-sm font-bold text-white">
-                  {wsConn.serverMetrics ? `${wsConn.serverMetrics.goroutines} / ${wsConn.serverMetrics.num_cpu} ядер` : "—"}
-                </div>
-              </div>
-              <div className="rounded-xl border border-zinc-700/70 bg-[#1e1f22] p-3">
-                <div className="text-zinc-400">Онлайн-устройств / Сообщений</div>
-                <div className="mt-1 text-sm font-bold text-white">
-                  {wsConn.serverMetrics ? `${wsConn.serverMetrics.ws_clients} / ${wsConn.serverMetrics.db_messages}` : "—"}
-                </div>
-              </div>
-              <div className="rounded-xl border border-zinc-700/70 bg-[#1e1f22] p-3">
-                <div className="text-zinc-400">Аптайм</div>
-                <div className="mt-1 text-sm font-bold text-white">
-                  {wsConn.serverMetrics ? formatDuration(wsConn.serverMetrics.uptime_sec) : "—"}
-                </div>
-              </div>
-              <div className="rounded-xl border border-zinc-700/70 bg-[#1e1f22] p-3">
-                <div className="text-zinc-400">Установленная версия</div>
-                <div data-testid="monitor-app-version" className="mt-1 text-sm font-bold font-mono text-white">
-                  v{packageJson.version}
-                </div>
-              </div>
-              <div className="col-span-2 rounded-xl border border-zinc-700/70 bg-[#1e1f22] p-3">
-                <div className="text-zinc-400">Потеря пакетов (WebRTC)</div>
-                <div
-                  data-testid="monitor-packet-loss"
-                  className={`mt-1 text-sm font-bold ${call.packetLossPct > 2 ? "text-rose-400" : "text-emerald-400"}`}
-                >
-                  {call.packetLossPct.toFixed(1)}%
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <ServerMonitorModal
+        isOpen={showMonitor}
+        onClose={() => setShowMonitor(false)}
+        wsConnected={wsConnected}
+        pingMs={wsConn.pingMs}
+        packetLossPct={call.packetLossPct}
+        serverMetrics={wsConn.serverMetrics}
+        clientVersion={packageJson.version}
+        telemetryHistory={telemetryHistory}
+        formatDuration={formatDuration}
+      />
 
       {cipherEmojis && (
         <div

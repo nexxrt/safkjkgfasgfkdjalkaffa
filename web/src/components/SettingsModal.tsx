@@ -38,6 +38,10 @@ const AdminBotsTab = dynamic(
   () => import("@/components/AdminBotsTab").then((m) => m.AdminBotsTab),
   { ssr: false },
 );
+const SecurityV2Panel = dynamic(
+  () => import("@/components/SecurityV2Panel").then((m) => m.SecurityV2Panel),
+  { ssr: false },
+);
 import type { AdminChannelOption, AdminMemberOption } from "@/lib/mcp-admin";
 import { fetchActiveDevices, type ActiveDevice } from "@/lib/device-sessions";
 import {
@@ -1389,6 +1393,8 @@ export function SettingsModal({
                   <div className="text-xs font-bold uppercase text-zinc-400 mb-1">Текущая эпоха ключа</div>
                   <div className="text-sm font-semibold text-white">Эпоха #{currentEpoch || 1}</div>
                 </div>
+
+                <SecurityV2Panel token={token} role={role} />
 
                 <div className="border-t border-zinc-800 pt-4">
                   <div className="mb-3 flex items-center justify-between">

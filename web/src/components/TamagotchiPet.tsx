@@ -2,12 +2,18 @@
 
 import React, { useEffect, useState } from "react";
 
+export function normalizeVersionStr(v?: string): string {
+  return (v ?? "").trim().replace(/^v/i, "");
+}
+
 export function TamagotchiPet({
   lastMessageAt,
   scared = false,
   wsConnected = true,
   pingMs = 0,
   serverLoadHigh = false,
+  clientVersion = "",
+  serverVersion = "",
   onClick,
 }: {
   lastMessageAt: number;
@@ -15,6 +21,8 @@ export function TamagotchiPet({
   wsConnected?: boolean;
   pingMs?: number;
   serverLoadHigh?: boolean;
+  clientVersion?: string;
+  serverVersion?: string;
   onClick?: () => void;
 }) {
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
@@ -24,10 +32,19 @@ export function TamagotchiPet({
     return () => clearInterval(t);
   }, []);
 
+  const normClient = normalizeVersionStr(clientVersion);
+  const normServer = normalizeVersionStr(serverVersion);
+  const hasServerVersion = Boolean(normServer);
+  const updateAvailable = Boolean(hasServerVersion && normClient && normServer !== normClient);
+  const helmetState: "yellow" | "white" | "none" = !hasServerVersion
+    ? "none"
+    : updateAvailable
+    ? "yellow"
+    : "white";
+
   const isDeadOrLag = !wsConnected || pingMs > 300;
   const silentSec = lastMessageAt > 0 ? Math.max(0, now - lastMessageAt) : 0;
   const isCrying = !scared && !isDeadOrLag && lastMessageAt > 0 && silentSec > 600; // > 10 minutes
-  const mins = Math.floor(silentSec / 60);
 
   // Priority: black on disconnect/high ping -> red on high server load -> amber on scared -> slate on crying -> original indigo
   const bodyFill = isDeadOrLag
@@ -49,67 +66,122 @@ export function TamagotchiPet({
       data-testid="tamagotchi-pet"
       data-scared={scared ? "true" : "false"}
       data-health={isDeadOrLag ? "dead" : serverLoadHigh ? "hot" : "ok"}
-      title="Нажмите для мониторинга нагрузки сервера"
-      className="flex w-full items-center gap-2.5 rounded-xl border border-zinc-700/80 bg-[#1e1f22]/90 px-3 py-2 text-left shadow-sm transition hover:border-indigo-500/70"
+      data-helmet={helmetState}
+      data-update-available={updateAvailable ? "true" : "false"}
+      title={
+        updateAvailable
+          ? `Сервер обновлён до v${normServer} (у вас v${normClient}). Нажмите, чтобы обновить клиент`
+          : "Нажмите для мониторинга нагрузки сервера, графиков связи и SSH"
+      }
+      className={`flex w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left shadow-sm transition ${
+        updateAvailable
+          ? "border-amber-400/80 bg-amber-950/30 hover:border-amber-300"
+          : "border-zinc-700/80 bg-[#1e1f22]/90 hover:border-indigo-500/70"
+      }`}
     >
       <div className={`relative select-none shrink-0 ${scared ? "animate-screen-shake" : isCrying || isDeadOrLag ? "" : "animate-pet-bounce"}`}>
-        <svg width="36" height="36" viewBox="0 0 40 40" className="drop-shadow">
-          <rect x="6" y="8" width="28" height="24" rx="10" fill={bodyFill} stroke={isDeadOrLag ? "#52525b" : "none"} strokeWidth="1.5" />
-          <polygon points="9,12 13,3 17,10" fill={bodyFill} />
-          <polygon points="31,12 27,3 23,10" fill={bodyFill} />
+        <svg width="38" height="40" viewBox="0 0 40 44" className="drop-shadow">
+          {/* Body */}
+          <rect x="6" y="12" width="28" height="24" rx="10" fill={bodyFill} stroke={isDeadOrLag ? "#52525b" : "none"} strokeWidth="1.5" />
+          <polygon points="9,16 13,7 17,14" fill={bodyFill} />
+          <polygon points="31,16 27,7 23,14" fill={bodyFill} />
+
+          {/* Construction Hard-Hat: yellow when client outdated vs server, white once updated */}
+          {helmetState !== "none" && (
+            <g data-testid="tamagotchi-helmet">
+              <path
+                d="M10 13 C10 5.5, 30 5.5, 30 13 Z"
+                fill={helmetState === "yellow" ? "#facc15" : "#f8fafc"}
+                stroke={helmetState === "yellow" ? "#a16207" : "#94a3b8"}
+                strokeWidth="1.2"
+              />
+              {/* Hard-hat center ridge */}
+              <path
+                d="M18 6.5 L22 6.5 L21.5 12.5 L18.5 12.5 Z"
+                fill={helmetState === "yellow" ? "#fef08a" : "#e2e8f0"}
+              />
+              {/* Hard-hat brim */}
+              <rect
+                x="7.5"
+                y="12"
+                width="25"
+                height="3"
+                rx="1.5"
+                fill={helmetState === "yellow" ? "#eab308" : "#e2e8f0"}
+                stroke={helmetState === "yellow" ? "#a16207" : "#64748b"}
+                strokeWidth="1"
+              />
+            </g>
+          )}
+
           {isDeadOrLag ? (
             <>
-              {/* X eyes on disconnect or >300ms ping */}
-              <path d="M12 16 L17 21 M17 16 L12 21" stroke={strokeColor} strokeWidth="2.2" strokeLinecap="round" />
-              <path d="M23 16 L28 21 M28 16 L23 21" stroke={strokeColor} strokeWidth="2.2" strokeLinecap="round" />
-              <path d="M15 27 L25 27" stroke={strokeColor} strokeWidth="2" strokeLinecap="round" />
+              <path d="M12 20 L17 25 M17 20 L12 25" stroke={strokeColor} strokeWidth="2.2" strokeLinecap="round" />
+              <path d="M23 20 L28 25 M28 20 L23 25" stroke={strokeColor} strokeWidth="2.2" strokeLinecap="round" />
+              <path d="M15 31 L25 31" stroke={strokeColor} strokeWidth="2" strokeLinecap="round" />
             </>
           ) : scared ? (
             <>
-              <circle cx="14" cy="18" r="3.6" fill="#ffffff" />
-              <circle cx="26" cy="18" r="3.6" fill="#ffffff" />
-              <circle cx="14" cy="18" r="1.4" fill="#0f172a" />
-              <circle cx="26" cy="18" r="1.4" fill="#0f172a" />
-              <ellipse cx="20" cy="26.5" rx="3" ry="3.5" fill="#0f172a" />
-              <path d="M32 10 Q35 14 32 16 Q29 14 32 10 Z" fill="#38bdf8" />
+              <circle cx="14" cy="22" r="3.6" fill="#ffffff" />
+              <circle cx="26" cy="22" r="3.6" fill="#ffffff" />
+              <circle cx="14" cy="22" r="1.4" fill="#0f172a" />
+              <circle cx="26" cy="22" r="1.4" fill="#0f172a" />
+              <ellipse cx="20" cy="30.5" rx="3" ry="3.5" fill="#0f172a" />
+              <path d="M32 14 Q35 18 32 20 Q29 18 32 14 Z" fill="#38bdf8" />
             </>
           ) : isCrying ? (
             <>
-              <path d="M12 18 L16 20 M16 18 L12 20" stroke="#0f172a" strokeWidth="2" strokeLinecap="round" />
-              <path d="M24 18 L28 20 M28 18 L24 20" stroke="#0f172a" strokeWidth="2" strokeLinecap="round" />
-              <path d="M15 27 Q20 23 25 27" stroke="#0f172a" strokeWidth="2" fill="none" strokeLinecap="round" />
+              <path d="M12 22 L16 24 M16 22 L12 24" stroke="#0f172a" strokeWidth="2" strokeLinecap="round" />
+              <path d="M24 22 L28 24 M28 22 L24 24" stroke="#0f172a" strokeWidth="2" strokeLinecap="round" />
+              <path d="M15 31 Q20 27 25 31" stroke="#0f172a" strokeWidth="2" fill="none" strokeLinecap="round" />
             </>
           ) : (
             <>
-              <circle cx="14" cy="19" r="2.2" fill="#0f172a" />
-              <circle cx="26" cy="19" r="2.2" fill="#0f172a" />
-              <path d="M16 25 Q20 29 24 25" stroke="#0f172a" strokeWidth="2" fill="none" strokeLinecap="round" />
+              <circle cx="14" cy="23" r="2.2" fill="#0f172a" />
+              <circle cx="26" cy="23" r="2.2" fill="#0f172a" />
+              <path d="M16 29 Q20 33 24 29" stroke="#0f172a" strokeWidth="2" fill="none" strokeLinecap="round" />
             </>
           )}
         </svg>
         {isCrying && (
           <>
-            <span className="animate-tear absolute left-1.5 top-4 h-2 w-1.5 rounded-full bg-sky-400" />
-            <span className="animate-tear absolute right-1.5 top-4 h-2 w-1.5 rounded-full bg-sky-400" style={{ animationDelay: "0.4s" }} />
+            <span className="animate-tear absolute left-1.5 top-5 h-2 w-1.5 rounded-full bg-sky-400" />
+            <span className="animate-tear absolute right-1.5 top-5 h-2 w-1.5 rounded-full bg-sky-400" style={{ animationDelay: "0.4s" }} />
           </>
         )}
       </div>
       <div className="min-w-0 flex-1">
-        <div className="text-xs font-semibold text-zinc-200 truncate">
-          {!wsConnected
-            ? "Нет связи!"
-            : pingMs > 300
-            ? `Лагает (${pingMs}ms)`
-            : serverLoadHigh
-            ? "Сервер нагружен!"
-            : scared
-            ? "ААА! Страшно!"
-            : isCrying
-            ? "Скучно..."
-            : "Тамагочи"}
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200 truncate">
+          <span className="truncate">
+            {updateAvailable
+              ? `Обновление v${normServer}!`
+              : !wsConnected
+              ? "Нет связи!"
+              : pingMs > 300
+              ? `Лагает (${pingMs}ms)`
+              : serverLoadHigh
+              ? "Сервер нагружен!"
+              : scared
+              ? "ААА! Страшно!"
+              : isCrying
+              ? "Скучно..."
+              : "Тамагочи"}
+          </span>
+          {updateAvailable && (
+            <span
+              data-testid="tamagotchi-update-badge"
+              className="shrink-0 rounded bg-amber-400 px-1 py-0.5 text-[9px] font-bold text-zinc-950"
+            >
+              NEW
+            </span>
+          )}
         </div>
         <div className="text-[10px] text-zinc-400 truncate">
-          {wsConnected ? `Ping: ${pingMs} ms • Монитор` : "Переподключение..."}
+          {updateAvailable
+            ? `Клиент v${normClient} → v${normServer} • Обновите`
+            : wsConnected
+            ? `Ping: ${pingMs} ms • Монитор`
+            : "Переподключение..."}
         </div>
       </div>
     </button>

@@ -30,6 +30,8 @@ type Config struct {
 	FileTTLDays          int
 	MessageRetentionDays int
 	LogLevel             string
+	AppVersion           string
+	SSHAuthLogPath       string
 }
 
 func Load() Config {
@@ -57,6 +59,8 @@ func Load() Config {
 		FileTTLDays:          envInt("FILE_TTL_DAYS", 30),
 		MessageRetentionDays: envInt("MESSAGE_RETENTION_DAYS", 0),
 		LogLevel:             envStr("LOG_LEVEL", "info"),
+		AppVersion:           envStr("HYPERCORD_VERSION", ""),
+		SSHAuthLogPath:       strings.TrimSpace(os.Getenv("SSH_AUTH_LOG_PATH")),
 	}
 }
 

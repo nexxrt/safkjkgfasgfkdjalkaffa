@@ -21,6 +21,9 @@ import (
 	"hypercord/server/internal/ws"
 )
 
+// BuildVersion is overridden at build time via -ldflags "-X hypercord/server/internal/api.BuildVersion=..."
+var BuildVersion = "1.5.0"
+
 type Server struct {
 	cfg                  config.Config
 	store                *store.Store
@@ -32,6 +35,8 @@ type Server struct {
 	captchaHTTPClient    *http.Client
 	captchaVerifyURL     string
 	sharedMediaUploadSem chan struct{}
+	sshCache             sshMetricsCache
+	resolvedVersion      string
 }
 
 func NewServer(cfg config.Config, st *store.Store, am *auth.Manager, hub *ws.Hub, log *slog.Logger) *Server {
@@ -126,6 +131,17 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/admin/mcp-keys/{id}/room-keys", s.requireAuth(s.handleGrantMCPKeyRoomKeys))
 	mux.HandleFunc("DELETE /api/admin/mcp-keys/{id}", s.requireAuth(s.handleRevokeMCPKey))
 	mux.HandleFunc("POST /api/mcp/ws-ticket", s.handleCreateMCPWebSocketTicket)
+	mux.HandleFunc("GET /api/admin/audit-logs", s.requireAuth(s.handleListAuditLogs))
+	mux.HandleFunc("GET /api/admin/metrics/prometheus", s.requireAuth(s.handlePrometheusMetrics))
+	mux.HandleFunc("GET /api/users/me/totp/recovery-codes", s.requireAuth(s.handleGetTOTPRecoveryCodesStatus))
+	mux.HandleFunc("POST /api/users/me/totp/recovery-codes", s.requireAuth(s.handleGenerateTOTPRecoveryCodes))
+	mux.HandleFunc("PUT /api/users/me/pqc-key", s.requireAuth(s.handleSetMyPQCKey))
+	mux.HandleFunc("POST /api/auth/passkeys/register/begin", s.requireAuth(s.handlePasskeyRegisterBegin))
+	mux.HandleFunc("POST /api/auth/passkeys/register/finish", s.requireAuth(s.handlePasskeyRegisterFinish))
+	mux.HandleFunc("GET /api/auth/passkeys", s.requireAuth(s.handleListPasskeys))
+	mux.HandleFunc("DELETE /api/auth/passkeys/{id}", s.requireAuth(s.handleDeletePasskey))
+	mux.HandleFunc("POST /api/auth/passkeys/login/begin", s.handlePasskeyLoginBegin)
+	mux.HandleFunc("POST /api/auth/passkeys/login/finish", s.handlePasskeyLoginFinish)
 	mux.HandleFunc("GET /api/bots", s.requireAuth(s.handleListBots))
 	mux.HandleFunc("POST /api/bots", s.requireAuth(s.handleCreateBot))
 	mux.HandleFunc("GET /api/bots/{id}", s.requireAuth(s.handleGetBot))
@@ -177,11 +193,15 @@ func (s *Server) Routes() http.Handler {
 func (s *Server) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/mcp" {
 			// API responses may contain session credentials, encrypted key bundles,
 			// push metadata, or private account information.
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Pragma", "no-cache")
+		} else if r.URL.Path != "/ws" {
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' wss: https: http:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		}
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if origin != "" {
@@ -318,6 +338,26 @@ func (s *Server) authenticateToken(token string) (string, string, string, bool) 
 	return userID, deviceID, u.Role, true
 }
 
+func (s *Server) serverVersion() string {
+	if s.resolvedVersion != "" {
+		return s.resolvedVersion
+	}
+	if v := strings.TrimSpace(s.cfg.AppVersion); v != "" {
+		s.resolvedVersion = strings.TrimPrefix(v, "v")
+		return s.resolvedVersion
+	}
+	for _, cand := range []string{"./VERSION", "../VERSION"} {
+		if b, err := os.ReadFile(cand); err == nil {
+			if v := strings.TrimSpace(string(b)); v != "" {
+				s.resolvedVersion = strings.TrimPrefix(v, "v")
+				return s.resolvedVersion
+			}
+		}
+	}
+	s.resolvedVersion = strings.TrimPrefix(strings.TrimSpace(BuildVersion), "v")
+	return s.resolvedVersion
+}
+
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	n, err := s.store.TotalUserCount()
 	if err != nil {
@@ -328,6 +368,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"ok":          true,
 		"initialized": n > 0,
 		"max_users":   s.cfg.MaxUsers,
+		"version":     s.serverVersion(),
 	})
 }
 

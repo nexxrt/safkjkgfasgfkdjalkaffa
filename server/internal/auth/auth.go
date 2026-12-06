@@ -98,6 +98,7 @@ type Manager struct {
 	globalMCPRequests       []time.Time
 	mcpAuthFailures         map[string][]time.Time
 	globalMCPAuthFailures   []time.Time
+	webAuthnChallenges      map[string]WebAuthnChallenge
 }
 
 func NewManager() *Manager {

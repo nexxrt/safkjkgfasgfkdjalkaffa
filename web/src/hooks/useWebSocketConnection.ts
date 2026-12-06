@@ -22,6 +22,7 @@ import type { ClientSettings } from "@/components/SettingsModal";
 import type { BoardStroke, WbElement } from "@/components/WhiteboardModal";
 
 export interface ServerMetricsState {
+  version?: string;
   uptime_sec: number;
   goroutines: number;
   num_cpu: number;
@@ -30,6 +31,14 @@ export interface ServerMetricsState {
   ws_clients: number;
   db_messages: number;
   load_high: boolean;
+  ssh_failed_since_boot?: number;
+  ssh_failed_total?: number;
+  ssh_log_available?: boolean;
+  storage_used_bytes?: number;
+  storage_quota_bytes?: number;
+  active_bots?: number;
+  active_mcp_keys?: number;
+  fips140_enabled?: boolean;
 }
 
 export interface WbRemoteEventState {

@@ -10,12 +10,13 @@ RUN npm run build
 FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine3.23@sha256:f70850ef6ce341e8b6427f677049145d63c0b7ce002d4d7e3d464828b1b96dcd AS server-builder
 ARG TARGETOS
 ARG TARGETARCH
+ARG HYPERCORD_VERSION=1.5.0
 WORKDIR /src/server
 COPY server/go.mod server/go.sum ./
 RUN go mod download
 COPY server/ ./
 RUN test -n "$TARGETOS" && test -n "$TARGETARCH" && \
-    CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -ldflags="-s -w" -o /out/hypercord-server ./cmd/server && \
+    CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -ldflags="-s -w -X hypercord/server/internal/api.BuildVersion=${HYPERCORD_VERSION}" -o /out/hypercord-server ./cmd/server && \
     CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -ldflags="-s -w" -o /out/hypercord-mcp ./cmd/mcp && \
     CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -ldflags="-s -w" -o /out/hypercord-kanban-bot ./cmd/kanban-bot
 

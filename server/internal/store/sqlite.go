@@ -388,6 +388,49 @@ CREATE TABLE IF NOT EXISTS mcp_key_room_keys (
   created_at         INTEGER NOT NULL,
   PRIMARY KEY (key_id, epoch)
 );
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+  audit_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at    INTEGER NOT NULL,
+  actor_user_id TEXT NOT NULL DEFAULT '',
+  actor_role    TEXT NOT NULL DEFAULT '',
+  ip            TEXT NOT NULL DEFAULT '',
+  action        TEXT NOT NULL,
+  target        TEXT NOT NULL DEFAULT '',
+  outcome       TEXT NOT NULL DEFAULT 'ok',
+  detail        TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS totp_recovery_codes (
+  code_id    TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+  code_hash  TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  used_at    INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_recovery_codes_user ON totp_recovery_codes(user_id);
+
+CREATE TABLE IF NOT EXISTS webauthn_credentials (
+  cred_id     TEXT PRIMARY KEY,
+  user_id     TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+  name        TEXT NOT NULL DEFAULT 'Passkey',
+  pubkey_spki BLOB NOT NULL,
+  alg         INTEGER NOT NULL DEFAULT -7,
+  sign_count  INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL,
+  last_used   INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_webauthn_user ON webauthn_credentials(user_id);
+
+CREATE TABLE IF NOT EXISTS server_counters (
+  name       TEXT PRIMARY KEY,
+  val        INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
 `
 	if _, err := s.DB.Exec(schema); err != nil {
 		return err
@@ -415,6 +458,7 @@ CREATE TABLE IF NOT EXISTS mcp_key_room_keys (
 		{"users", "totp_reset_required", "INTEGER NOT NULL DEFAULT 0"},
 		{"users", "presence_status", "TEXT NOT NULL DEFAULT 'online'"},
 		{"users", "is_bot", "INTEGER NOT NULL DEFAULT 0"},
+		{"users", "pqc_kem_pubkey", "BLOB"},
 		{"channels", "allowed_users", "TEXT NOT NULL DEFAULT '[]'"},
 		{"whiteboard_elements", "board_id", "TEXT NOT NULL DEFAULT 'default'"},
 		{"kanban_tasks", "updated_by", "TEXT NOT NULL DEFAULT ''"},

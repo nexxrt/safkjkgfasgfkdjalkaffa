@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"hypercord/server/internal/auth"
+	"hypercord/server/internal/e2ee"
 	"hypercord/server/internal/store"
 )
 
@@ -73,7 +74,19 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	wsClients := len(s.hub.OnlineDeviceIDs())
 	loadHigh := goroutines > 500 || allocMB > 512
+	sshStats := s.getSSHFailureMetrics()
+	usedBytes, _ := s.store.TotalStoredBytesAt(time.Now().Unix())
+	botCount, _ := s.store.BotCount()
+	mcpKeys, _ := s.store.ListMCPAPIKeys("", true)
+	activeMCPKeys := 0
+	nowUnix := time.Now().Unix()
+	for _, k := range mcpKeys {
+		if k.RevokedAt == nil && (k.ExpiresAt == nil || *k.ExpiresAt > nowUnix) {
+			activeMCPKeys++
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"version":                s.serverVersion(),
 		"uptime_sec":             int64(time.Since(serverStartedAt).Seconds()),
 		"goroutines":             goroutines,
 		"num_cpu":                runtime.NumCPU(),
@@ -83,6 +96,14 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		"db_messages":            msgCount,
 		"legacy_bundle_accounts": legacyBundles,
 		"load_high":              loadHigh,
+		"ssh_failed_since_boot":  sshStats.SinceBoot,
+		"ssh_failed_total":       sshStats.Total,
+		"ssh_log_available":      sshStats.Available,
+		"storage_used_bytes":     usedBytes,
+		"storage_quota_bytes":    s.cfg.StorageQuotaBytes,
+		"fips140_enabled":        e2ee.FIPS140Enabled(),
+		"active_bots":            botCount,
+		"active_mcp_keys":        activeMCPKeys,
 	})
 }
 
@@ -99,15 +120,21 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	wsClients := len(s.hub.OnlineDeviceIDs())
 	loadHigh := goroutines > 500 || allocMB > 512
+	sshStats := s.getSSHFailureMetrics()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"uptime_sec":  int64(time.Since(serverStartedAt).Seconds()),
-		"goroutines":  goroutines,
-		"num_cpu":     runtime.NumCPU(),
-		"alloc_mb":    float64(int(allocMB*10)) / 10,
-		"sys_mb":      float64(int(sysMB*10)) / 10,
-		"ws_clients":  wsClients,
-		"db_messages": msgCount,
-		"load_high":   loadHigh,
+		"version":               s.serverVersion(),
+		"uptime_sec":            int64(time.Since(serverStartedAt).Seconds()),
+		"goroutines":            goroutines,
+		"num_cpu":               runtime.NumCPU(),
+		"alloc_mb":              float64(int(allocMB*10)) / 10,
+		"sys_mb":                float64(int(sysMB*10)) / 10,
+		"ws_clients":            wsClients,
+		"db_messages":           msgCount,
+		"load_high":             loadHigh,
+		"ssh_failed_since_boot": sshStats.SinceBoot,
+		"ssh_failed_total":      sshStats.Total,
+		"ssh_log_available":     sshStats.Available,
+		"fips140_enabled":       e2ee.FIPS140Enabled(),
 	})
 }
 
