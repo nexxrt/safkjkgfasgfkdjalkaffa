@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.6.1...v2.0.0) (2026-12-06)
+
+
+### ⚠ BREAKING CHANGES
+
+* **v2:** Introduces HyperCord v2.0 modular Core/Modules architecture (API v2.0), multi-user Go-SFU voice channels with dynamic Media E2EE rotation, strict 2-party private DMs, and full template UI integration.
+
+### Features
+
+* **v2:** modular architecture, SFU voice channels, and template UI integration ([3998978](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/39989789da17d7beb5b051f4c2d869548fa53035))
+
 ## [1.6.1](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.6.0...v1.6.1) (2026-12-06)
 
 
