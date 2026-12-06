@@ -170,6 +170,9 @@ export function useCallManager({
   const extraPeersRef = useRef<Map<string, { pc: RTCPeerConnection; callId: string; userId: string }>>(new Map());
   const noisePipelineRef = useRef<NoiseSuppressionPipeline | null>(null);
   const sfuRoomIdRef = useRef<string | null>(null);
+  const sfuPendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const remoteStreamsRef = useRef<{ id: string; stream: MediaStream }[]>([]);
+  remoteStreamsRef.current = remoteStreams;
   const [callTopology, setCallTopology] = useState<CallTopology>("p2p-mesh");
   const [pttActive, setPttActive] = useState(false);
   const pttReleaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -469,6 +472,7 @@ export function useCallManager({
         sendWsEvent(wsRef.current, "sfu.leave", { room_id: sfuRoomIdRef.current });
       }
       sfuRoomIdRef.current = null;
+      sfuPendingIceRef.current = [];
       setCallTopology("p2p-mesh");
       noisePipelineRef.current?.dispose();
       noisePipelineRef.current = null;
@@ -716,10 +720,11 @@ export function useCallManager({
   useEffect(() => {
     if (callStatus !== "connected" || !mediaE2EEForCallRef.current) return;
     const timer = window.setTimeout(() => {
+      const requireDecode = !sfuRoomIdRef.current || remoteStreamsRef.current.length > 0;
       if (
         !mediaE2eeKeyReadyRef.current ||
         !mediaE2eeEncodeFrameReadyRef.current ||
-        !mediaE2eeDecodeFrameReadyRef.current
+        (requireDecode && !mediaE2eeDecodeFrameReadyRef.current)
       ) {
         setMediaE2eeActive(false);
         setCallError(
@@ -956,13 +961,9 @@ export function useCallManager({
         });
       };
 
-      try {
-        const rawStream = await navigator.mediaDevices.getUserMedia({
-          audio: audioConstraint,
-          video: wantVideo ? makeVideoConstraint(cs.cameraResolution, requestedFps) : false,
-        });
+      const finalizeAcquiredStream = async (rawStream: MediaStream) => {
         let stream = rawStream;
-        if (wantAudio && cs.rnnoiseEnabled) {
+        if (wantAudio && cs.rnnoiseEnabled && rawStream.getAudioTracks().length > 0) {
           noisePipelineRef.current?.dispose();
           const pipeline = await attachAudioWorkletNoiseSuppression(rawStream, true);
           noisePipelineRef.current = pipeline;
@@ -972,6 +973,15 @@ export function useCallManager({
           stream.getAudioTracks().forEach((t) => (t.enabled = false));
           setMicOn(false);
         }
+        return stream;
+      };
+
+      try {
+        const rawStream = await navigator.mediaDevices.getUserMedia({
+          audio: audioConstraint,
+          video: wantVideo ? makeVideoConstraint(cs.cameraResolution, requestedFps) : false,
+        });
+        const stream = await finalizeAcquiredStream(rawStream);
         logAcquiredMedia(stream);
         return stream;
       } catch (primaryError) {
@@ -983,10 +993,11 @@ export function useCallManager({
 
           for (const profile of fallbackProfiles) {
             try {
-              const stream = await navigator.mediaDevices.getUserMedia({
+              const rawFallback = await navigator.mediaDevices.getUserMedia({
                 audio: audioConstraint,
                 video: makeVideoConstraint(profile.resolution, profile.fps),
               });
+              const stream = await finalizeAcquiredStream(rawFallback);
               logger.warn("MEDIA", "Camera started with a lower fallback profile", {
                 requested: { resolution: cs.cameraResolution, frameRate: requestedFps },
                 fallback: profile,
@@ -1005,7 +1016,8 @@ export function useCallManager({
 
         if (wantVideo && wantAudio) {
           try {
-            const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: false });
+            const rawAudioOnly = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: false });
+            const audioOnly = await finalizeAcquiredStream(rawAudioOnly);
             setCallError("Камера недоступна — подключено только аудио.");
             setCamOn(false);
             logAcquiredMedia(audioOnly);
@@ -1989,20 +2001,6 @@ export function useCallManager({
     ],
   );
 
-  // Re-key active Media E2EE worker automatically when the room key epoch rotates during a call
-  useEffect(() => {
-    const worker = e2eeWorkerRef.current;
-    const rk = currentRoomKey?.key;
-    if (!worker || !mediaE2EEForCallRef.current || !rk || rk.byteLength !== 32) return;
-    const requestId = safeUUID();
-    mediaE2eeKeyRequestIdRef.current = requestId;
-    const mediaKey = deriveSubkey(rk, "hc_media_e2ee", MEDIA_E2EE_PROTOCOL_VERSION);
-    const keyBytes = Array.from(mediaKey);
-    mediaKey.fill(0);
-    worker.postMessage({ kind: "setKey", keyBytes, requestId });
-    keyBytes.fill(0);
-  }, [currentRoomKey?.epoch, currentRoomKey?.key]);
-
   // Push-to-Talk (keyboard + desktop native global hotkey bridge)
   useEffect(() => {
     const applyPttPressed = (pressed: boolean) => {
@@ -2057,6 +2055,7 @@ export function useCallManager({
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (!clientSettingsRef.current.pushToTalk) return;
+      if (isEditableEventTarget(e.target)) return;
       if (matchesPttKey(e, normalizePttKeyCode(clientSettingsRef.current.pttKey))) {
         applyPttPressed(false);
       }
@@ -2080,6 +2079,10 @@ export function useCallManager({
   const joinSfuRoom = useCallback(
     async (channelId: string, video = false) => {
       if (callBusyRef.current) return;
+      if (clientSettingsRef.current.sfuEnabled === false) {
+        setCallError("SFU-режим отключён в настройках клиента.");
+        return;
+      }
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
         setCallError("Нет соединения с сервером (WebSocket отключён).");
         return;
@@ -2089,6 +2092,7 @@ export function useCallManager({
       mediaE2EEForCallRef.current = clientSettingsRef.current.mediaE2EE;
       const gen = ++callGenRef.current;
       sfuRoomIdRef.current = roomId;
+      sfuPendingIceRef.current = [];
       setCallTopology("sfu");
       setCallStatus("connected");
       setCallConnectedAt(Date.now());
@@ -2151,28 +2155,49 @@ export function useCallManager({
   );
 
   const handleIncomingSfuEvent = useCallback(
-    async (eventType: string, payload: Record<string, unknown>) => {
-      const pc = pcRef.current;
+    (eventType: string, payload: Record<string, unknown>) => {
       const roomId = String(payload.room_id || "");
       if (!roomId || roomId !== sfuRoomIdRef.current) return;
-      try {
-        if (eventType === "sfu.answer" && pc && typeof payload.sdp === "string") {
-          await pc.setRemoteDescription({ type: "answer", sdp: payload.sdp });
-        } else if (eventType === "sfu.offer" && pc && typeof payload.sdp === "string") {
-          await pc.setRemoteDescription({ type: "offer", sdp: payload.sdp });
-          const ans = await pc.createAnswer();
-          await pc.setLocalDescription(ans);
-          sendWsEvent(wsRef.current, "sfu.answer", { room_id: roomId, sdp: ans.sdp });
-        } else if (eventType === "sfu.ice" && pc && payload.candidate && typeof payload.candidate === "object") {
-          await pc.addIceCandidate(payload.candidate as RTCIceCandidateInit);
-        } else if (eventType === "sfu.error") {
-          setCallError(`Ошибка SFU: ${String(payload.error || "unknown")}`);
-        }
-      } catch (err) {
-        logger.warn("RTC", `SFU event ${eventType} handling error`, err instanceof Error ? err.message : String(err));
-      }
+      signalQueueRef.current = signalQueueRef.current
+        .then(async () => {
+          const pc = pcRef.current;
+          if (roomId !== sfuRoomIdRef.current) return;
+          const flushSfuIce = async (peerConn: RTCPeerConnection) => {
+            if (!peerConn.remoteDescription || sfuPendingIceRef.current.length === 0) return;
+            const queued = sfuPendingIceRef.current.splice(0, sfuPendingIceRef.current.length);
+            for (const cand of queued) {
+              try {
+                await peerConn.addIceCandidate(cand);
+              } catch {}
+            }
+          };
+          if (eventType === "sfu.answer" && pc && typeof payload.sdp === "string") {
+            await pc.setRemoteDescription({ type: "answer", sdp: payload.sdp });
+            await flushSfuIce(pc);
+          } else if (eventType === "sfu.offer" && pc && typeof payload.sdp === "string") {
+            await pc.setRemoteDescription({ type: "offer", sdp: payload.sdp });
+            await flushSfuIce(pc);
+            const ans = await pc.createAnswer();
+            await pc.setLocalDescription(ans);
+            sendWsEvent(wsRef.current, "sfu.answer", { room_id: roomId, sdp: ans.sdp });
+          } else if (eventType === "sfu.ice" && pc && payload.candidate && typeof payload.candidate === "object") {
+            const cand = payload.candidate as RTCIceCandidateInit;
+            if (!pc.remoteDescription) {
+              sfuPendingIceRef.current.push(cand);
+            } else {
+              await pc.addIceCandidate(cand);
+            }
+          } else if (eventType === "sfu.peer_left" && pc) {
+            pruneInactiveRemoteStreams(pc);
+          } else if (eventType === "sfu.error") {
+            setCallError(`Ошибка SFU: ${String(payload.error || "unknown")}`);
+          }
+        })
+        .catch((err) => {
+          logger.warn("RTC", `SFU event ${eventType} handling error`, err instanceof Error ? err.message : String(err));
+        });
     },
-    [setCallError, wsRef],
+    [pruneInactiveRemoteStreams, setCallError, wsRef],
   );
 
   return {

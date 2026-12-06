@@ -67,7 +67,7 @@ export interface MessageRowProps {
   onToggleReaction: (messageId: string, emoji: string) => void;
   onQuickReact: (messageId: string, emoji: string) => void;
   onToggleEmojiPicker: (messageId: string) => void;
-  onFetchDecryptedFile: (msg: ChatMessage, maxBytes?: number) => Promise<Uint8Array | null>;
+  onFetchDecryptedFile: (msg: ChatMessage, maxBytes?: number, trackProgress?: boolean) => Promise<Uint8Array | null>;
   onZoomImage: (url: string) => void;
   onSaveFileAs: (msg: ChatMessage) => void;
 }
@@ -394,7 +394,7 @@ export const MessageRow = memo(function MessageRow({
               {m.file_blob_id && isImageName(m.file_name) && (
                 <ImageAttachment
                   msg={m}
-                  loader={() => onFetchDecryptedFile(m, FILE_V2_MAX_PREVIEW_BYTES)}
+                  loader={() => onFetchDecryptedFile(m, FILE_V2_MAX_PREVIEW_BYTES, true)}
                   transfer={fileTransfer}
                   onZoom={onZoomImage}
                   onSaveAs={() => onSaveFileAs(m)}
@@ -407,7 +407,7 @@ export const MessageRow = memo(function MessageRow({
                   <>
                     <MediaAttachment
                       msg={m}
-                      loader={() => onFetchDecryptedFile(m)}
+                      loader={() => onFetchDecryptedFile(m, undefined, true)}
                       onSaveAs={() => onSaveFileAs(m)}
                     />
                     <FileTransferBar transfer={fileTransfer} />

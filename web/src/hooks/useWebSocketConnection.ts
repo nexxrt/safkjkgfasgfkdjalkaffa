@@ -7,7 +7,7 @@ import { upsertOrderedChatMessage } from "@/lib/chat-message-order";
 import { MAX_CHAT_MESSAGES_PER_CHANNEL } from "@/lib/chat-message-window";
 import type { ChatMessage, Member, PollVote } from "@/lib/chat-types";
 import { loadChannelNotifyModes, shouldNotifyForChannelMessage, textMentionsUser } from "@/lib/channel-notifications";
-import { upsertEncryptedSearchEntries } from "@/lib/encrypted-search-index";
+import { deleteEncryptedSearchEntry, upsertEncryptedSearchEntries } from "@/lib/encrypted-search-index";
 import { getWebSocketReconnectDelay } from "@/lib/reconnect-backoff";
 import {
   WS_DISCONNECT_BANNER_GRACE_MS,
@@ -548,7 +548,9 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
                     if (clientSettingsRef.current.messageSounds || isMentioned) soundManager.playMessage();
                     if (document.hidden || !document.hasFocus()) {
                       if (isMentioned) {
-                        showBrowserNotification(`Упоминание от ${m.sender_user_id}`, m.text);
+                        const senderObj = membersRef.current.find((u) => u.user_id === m.sender_user_id);
+                        const senderLabel = senderObj?.display_name || senderObj?.username || m.sender_user_id;
+                        showBrowserNotification(`Упоминание от ${senderLabel}`, m.text);
                       } else {
                         showBrowserNotification("Новое сообщение в HyperCord", m.text);
                       }
@@ -672,7 +674,20 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
                       String(p.ciphertext),
                       String(p.nonce),
                     );
-                    return { ...m, text: String(body.text || m.text), edited_at: Number(p.edited_at || 0) };
+                    const nextText = String(body.text || m.text);
+                    if (sess.kekB64) {
+                      void upsertEncryptedSearchEntries(b64uDecode(sess.kekB64), [
+                        {
+                          message_id: m.message_id,
+                          channel_id: m.channel_id,
+                          sender_user_id: m.sender_user_id,
+                          created_at: m.created_at,
+                          text: nextText,
+                          file_name: m.file_name,
+                        },
+                      ]).catch(() => {});
+                    }
+                    return { ...m, text: nextText, edited_at: Number(p.edited_at || 0) };
                   } catch {
                     return m;
                   }
@@ -681,6 +696,9 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
               break;
             }
             case "msg.delete":
+              if (p.message_id) {
+                void deleteEncryptedSearchEntry(String(p.message_id)).catch(() => {});
+              }
               setMessages((prev) => prev.filter((m) => m.message_id !== p.message_id));
               break;
             case "msg.pin":

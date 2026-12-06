@@ -32,6 +32,9 @@ export async function attachAudioWorkletNoiseSuppression(
       await ctx.close().catch(() => {});
       return { stream: rawStream, setEnabled: () => {}, dispose: () => {} };
     }
+    if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+      await ctx.resume().catch(() => {});
+    }
     await ctx.audioWorklet.addModule("/rnnoise-worklet.js");
     const source = ctx.createMediaStreamSource(new MediaStream([audioTracks[0]]));
     const highpass = ctx.createBiquadFilter();

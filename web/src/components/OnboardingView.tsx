@@ -1,13 +1,14 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, Fingerprint } from "lucide-react";
 import { copyToClipboard } from "@/lib/sound";
 
 interface OnboardingProps {
   error: string | null;
   pendingTotp: { username: string; secret: string; uri: string } | null;
   onLogin: (username: string, code: string, captchaGrant?: string) => Promise<void>;
+  onPasskeyLogin?: (username: string) => Promise<void>;
   onStartRegister: (inviteCode: string, username: string, captchaGrant?: string) => Promise<void>;
   onStartSetup: (setupToken: string, username: string, captchaGrant?: string) => Promise<void>;
   onVerifyTotp: (code: string, captchaGrant?: string) => Promise<void>;
@@ -19,6 +20,7 @@ export function OnboardingView({
   error,
   pendingTotp,
   onLogin,
+  onPasskeyLogin,
   onStartRegister,
   onStartSetup,
   onVerifyTotp,
@@ -253,6 +255,29 @@ export function OnboardingView({
             >
               {busy ? "Загрузка..." : tab === "login" ? "Войти" : "Создать ключ Google Auth"}
             </button>
+            {tab === "login" && onPasskeyLogin && (
+              <button
+                type="button"
+                data-testid="passkey-login-btn"
+                disabled={busy || !username.trim()}
+                onClick={async () => {
+                  if (busy) return;
+                  setBusy(true);
+                  setLocalError(null);
+                  try {
+                    await onPasskeyLogin(username.trim());
+                  } catch (e) {
+                    setLocalError((e as Error).message);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="mt-2.5 flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-[#1e1f22] py-2 text-xs font-semibold text-zinc-200 hover:border-indigo-500 hover:text-white disabled:opacity-50"
+              >
+                <Fingerprint className="h-4 w-4 text-indigo-400" />
+                Войти через Passkey / Биометрию
+              </button>
+            )}
           </>
         )}
       </form>

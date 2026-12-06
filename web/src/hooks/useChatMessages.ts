@@ -209,19 +209,32 @@ export function useChatMessages({
   useEffect(() => {
     if (!session) {
       needInitialScrollRef.current = true;
+      lastSentReadSeqRef.current = {};
       return;
     }
     if (needInitialScrollRef.current && !initialLoading && feedRef.current) {
-      const scrollDown = () => {
-        if (!feedRef.current) return;
-        feedRef.current.scrollTop = feedRef.current.scrollHeight;
-        isAtBottomRef.current = true;
-        setIsAtBottom(true);
-        setUnreadBelow(0);
-      };
-      scrollDown();
-      requestAnimationFrame(scrollDown);
-      setTimeout(scrollDown, 80);
+      let savedScrolledUp = false;
+      try {
+        const raw = localStorage.getItem(`hc_scroll_${activeChannelId}`);
+        if (raw) {
+          const saved = JSON.parse(raw) as { atBottom?: boolean; scrollTop?: number };
+          if (saved && saved.atBottom === false && typeof saved.scrollTop === "number") {
+            savedScrolledUp = true;
+          }
+        }
+      } catch {}
+      if (!savedScrolledUp) {
+        const scrollDown = () => {
+          if (!feedRef.current) return;
+          feedRef.current.scrollTop = feedRef.current.scrollHeight;
+          isAtBottomRef.current = true;
+          setIsAtBottom(true);
+          setUnreadBelow(0);
+        };
+        scrollDown();
+        requestAnimationFrame(scrollDown);
+        setTimeout(scrollDown, 80);
+      }
       needInitialScrollRef.current = false;
     }
   }, [session, activeChannelId, initialLoading, messages.length]);
@@ -693,12 +706,33 @@ export function useChatMessages({
           alert("Нет ключа комнаты для эпохи этого сообщения.");
           return;
         }
+        const editBody: Record<string, unknown> = {
+          text: finalText,
+          ...(editingMsg.reply_to ? { reply_to: editingMsg.reply_to } : {}),
+          ...(editingMsg.thread_root_id ? { thread_root_id: editingMsg.thread_root_id } : {}),
+          ...(editingMsg.poll ? { poll: editingMsg.poll } : {}),
+          ...(editingMsg.file_blob_id
+            ? {
+                file_blob_id: editingMsg.file_blob_id,
+                file_name: editingMsg.file_name,
+                file_size: editingMsg.file_size,
+                ...(editingMsg.file_width && editingMsg.file_height
+                  ? { file_width: editingMsg.file_width, file_height: editingMsg.file_height }
+                  : {}),
+                file_key: editingMsg.file_key,
+                file_encryption_version: editingMsg.file_encryption_version,
+                file_id: editingMsg.file_id,
+                file_chunk_size: editingMsg.file_chunk_size,
+                file_chunk_count: editingMsg.file_chunk_count,
+              }
+            : {}),
+        };
         const { ciphertext, nonce } = encryptMessage(
           b64uDecode(epochKeyB64),
           editingMsg.message_id,
           editingMsg.sender_device_id || session.deviceId,
           editingMsg.key_epoch,
-          { text: finalText, ...(editingMsg.reply_to ? { reply_to: editingMsg.reply_to } : {}) },
+          editBody,
         );
         if (!sendWsEvent(wsRef.current, "msg.edit", { message_id: editingMsg.message_id, ciphertext, nonce })) {
           forceReconnectRef.current?.();
@@ -962,16 +996,25 @@ export function useChatMessages({
         try {
           await uploadFileV3Resumable(file, fileKey, fileId, new Set(), sendOneChunk, onChunkProgress);
         } catch (firstErr) {
-          // Resumable v3 retry: query received_chunks from server and resume only remaining chunks
-          try {
-            const statusRes = (await apiFetch(
-              `/api/files/${uploadId}/status`,
-              { method: "GET" },
-              uploadSession.token,
-            )) as unknown as ResumableUploadStatus;
-            const received = new Set<number>(Array.isArray(statusRes?.received_chunks) ? statusRes.received_chunks : []);
-            await uploadFileV3Resumable(file, fileKey, fileId, received, sendOneChunk, onChunkProgress);
-          } catch {
+          // Resumable v3 retry with backoff: query received_chunks from server and resume only remaining chunks
+          let resumed = false;
+          for (const backoffMs of [500, 1500]) {
+            await new Promise((r) => setTimeout(r, backoffMs));
+            try {
+              const statusRes = (await apiFetch(
+                `/api/files/${uploadId}/status`,
+                { method: "GET" },
+                uploadSession.token,
+              )) as unknown as ResumableUploadStatus;
+              const received = new Set<number>(
+                Array.isArray(statusRes?.received_chunks) ? statusRes.received_chunks : [],
+              );
+              await uploadFileV3Resumable(file, fileKey, fileId, received, sendOneChunk, onChunkProgress);
+              resumed = true;
+              break;
+            } catch {}
+          }
+          if (!resumed) {
             throw firstErr;
           }
         }
@@ -1334,7 +1377,21 @@ export function useChatMessages({
           try {
             await writable?.abort?.();
           } catch {}
-          if ((error as Error)?.name === "AbortError") return;
+          if ((error as Error)?.name === "AbortError") {
+            updateFileTransfer(m.message_id, null);
+            return;
+          }
+          updateFileTransfer(m.message_id, {
+            id: m.message_id,
+            direction: "download",
+            fileName: filename,
+            phase: "error",
+            loadedBytes: 0,
+            totalBytes: m.file_size ?? 0,
+            percent: 0,
+            error: error instanceof Error ? error.message : "Ошибка скачивания",
+          });
+          setTimeout(() => updateFileTransfer(m.message_id, null), 4000);
           throw error;
         } finally {
           fileKey.fill(0);
@@ -1502,6 +1559,7 @@ export function useChatMessages({
     setInitialLoading,
     uploadingFile,
     activeUploadProgress,
+    dismissUploadProgress: useCallback(() => setActiveUploadProgress(null), []),
     fileTransfers,
     unreadBelow,
     setUnreadBelow,

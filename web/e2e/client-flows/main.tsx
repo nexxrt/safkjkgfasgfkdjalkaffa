@@ -96,8 +96,8 @@ function App() {
       await waitFor(() => stateRef.current.typingEvents.some((e) => e.channelId === "general" && e.active), "typing active event");
       checks.push("composer-emits-channel-typing");
 
-      const sendBtn = document.querySelector<HTMLButtonElement>('button[data-testid="send-button"]');
-      if (!sendBtn) throw new Error("send-button missing");
+      const sendBtn = document.querySelector<HTMLButtonElement>('button[data-testid="composer-send-btn"]');
+      if (!sendBtn) throw new Error("composer-send-btn missing");
       sendBtn.click();
       await waitFor(() => stateRef.current.sentTexts.includes("hello modular world"), "composer sent text");
       checks.push("composer-send-message");

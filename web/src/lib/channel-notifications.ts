@@ -3,17 +3,17 @@ export type ChannelNotifyMode = "all" | "mentions" | "muted";
 const NOTIFY_STORAGE_KEY = "hc_channel_notify_v1";
 const DRAFTS_STORAGE_KEY = "hc_channel_drafts_v1";
 
-/** Detects whether message text mentions `@username` (case-insensitive) or `@all` / `@everyone`. */
+/** Detects whether message text mentions `@username` (case-insensitive) or `@all` / `@everyone` (including Markdown wrappers). */
 export function textMentionsUser(text: string, username: string): boolean {
   if (!text) return false;
   const lower = text.toLowerCase();
-  if (/(^|[\s(])@(all|everyone)(?=$|[\s.,!?:;)])/i.test(lower)) {
+  if (/(^|[\s(*_~`>])@(all|everyone)(?=$|[\s.,!?:;)*_~`<])/i.test(lower)) {
     return true;
   }
   const cleanUser = username.trim().toLowerCase();
   if (!cleanUser) return false;
   const escaped = cleanUser.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(^|[\\s(])@${escaped}(?=$|[\\s.,!?:;)])`, "i").test(lower);
+  return new RegExp(`(^|[\\s(*_~` + "`" + `>])@${escaped}(?=$|[\\s.,!?:;)*_~` + "`" + `<])`, "i").test(lower);
 }
 
 /** Evaluates whether a notification sound/alert should fire under the channel's mute rule. */

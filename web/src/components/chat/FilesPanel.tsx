@@ -19,7 +19,7 @@ export interface FilesPanelProps {
   onChangeSearch: (q: string) => void;
   onChangeFilter: (flt: "all" | "image" | "doc" | "media") => void;
   onJumpToMessage: (messageId: string, channelId?: string) => void;
-  onFetchDecryptedFile: (msg: ChatMessage) => Promise<Uint8Array | null>;
+  onFetchDecryptedFile: (msg: ChatMessage, maxBytes?: number, trackProgress?: boolean) => Promise<Uint8Array | null>;
   onSaveFileAs: (msg: ChatMessage) => void;
   onClose: () => void;
 }
@@ -111,7 +111,7 @@ export const FilesPanel = memo(function FilesPanel({
                 <div key={fm.message_id} data-testid="files-grid-item" className="flex flex-col justify-between rounded-lg border border-zinc-700/70 bg-[#1e1f22] p-2 text-xs">
                   <div className="mb-1.5 flex h-20 items-center justify-center overflow-hidden rounded bg-zinc-900">
                     {isImageName(fm.file_name) && !isDel ? (
-                      <FileGridThumb msg={fm} loader={() => onFetchDecryptedFile(fm)} />
+                      <FileGridThumb msg={fm} loader={() => onFetchDecryptedFile(fm, undefined, true)} />
                     ) : (
                       <FolderOpen className="h-6 w-6 text-zinc-500" />
                     )}

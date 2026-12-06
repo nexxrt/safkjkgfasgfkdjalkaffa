@@ -30,13 +30,16 @@ interface AuditEntry {
 export function SecurityV2Panel({
   token,
   role,
+  onSavePqcSeed,
 }: {
   token?: string;
   role: string;
+  onSavePqcSeed?: (seed64: Uint8Array) => Promise<void>;
 }) {
   // TOTP recovery codes
   const [recoveryCount, setRecoveryCount] = useState<{ remaining: number; total: number } | null>(null);
   const [generatedCodes, setGeneratedCodes] = useState<string[] | null>(null);
+  const [recoveryErr, setRecoveryErr] = useState<string | null>(null);
   const [copiedCodes, setCopiedCodes] = useState(false);
 
   // Passkeys (WebAuthn)
@@ -77,16 +80,23 @@ export function SecurityV2Panel({
   const handleGenerateRecoveryCodes = async () => {
     if (!token || busy) return;
     setBusy(true);
+    setRecoveryErr(null);
     try {
       const res = await fetch("/api/users/me/totp/recovery-codes", {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
       });
-      const data = await res.json();
-      if (res.ok && Array.isArray(data.codes)) {
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setRecoveryErr(data?.error || `HTTP ${res.status}`);
+        return;
+      }
+      if (Array.isArray(data?.codes)) {
         setGeneratedCodes(data.codes);
         setRecoveryCount({ remaining: data.remaining ?? data.codes.length, total: data.total ?? data.codes.length });
       }
+    } catch (e: unknown) {
+      setRecoveryErr(e instanceof Error ? e.message : "Не удалось сгенерировать коды");
     } finally {
       setBusy(false);
     }
@@ -98,6 +108,9 @@ export function SecurityV2Panel({
     setPqcStatus(null);
     try {
       const pair = generateMLKEM1024Keypair();
+      if (onSavePqcSeed) {
+        await onSavePqcSeed(pair.seed64);
+      }
       const pubB64 = b64uEncode(pair.publicKey);
       const res = await fetch("/api/users/me/pqc-key", {
         method: "PUT",
@@ -108,7 +121,7 @@ export function SecurityV2Panel({
         const d = await res.json().catch(() => null);
         throw new Error(d?.error || `HTTP ${res.status}`);
       }
-      setPqcStatus("Гибридный постквантовый ключ FIPS 203 ML-KEM-1024 (1568 Б) зарегистрирован.");
+      setPqcStatus("Гибридный постквантовый ключ FIPS 203 ML-KEM-1024 (1568 Б) зарегистрирован и сохранён в зашифрованном хранилище.");
     } catch (e: unknown) {
       setPqcStatus(`Ошибка: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
@@ -132,6 +145,13 @@ export function SecurityV2Panel({
       const opts = await beginRes.json();
       if (!beginRes.ok) throw new Error(opts?.error || `HTTP ${beginRes.status}`);
 
+      const excludeCredentials = Array.isArray(opts.excludeCredentials)
+        ? (opts.excludeCredentials as Array<{ id: string }>).map((c) => ({
+            type: "public-key" as const,
+            id: b64uDecode(c.id) as unknown as BufferSource,
+          }))
+        : undefined;
+
       const cred = (await navigator.credentials.create({
         publicKey: {
           challenge: b64uDecode(opts.challenge) as unknown as BufferSource,
@@ -142,7 +162,8 @@ export function SecurityV2Panel({
             displayName: opts.user.displayName || opts.user.name,
           },
           pubKeyCredParams: opts.pubKeyCredParams,
-          authenticatorSelection: { userVerification: "preferred" },
+          excludeCredentials,
+          authenticatorSelection: { userVerification: "required" },
           timeout: opts.timeout || 120000,
         },
       })) as PublicKeyCredential | null;
@@ -152,6 +173,7 @@ export function SecurityV2Panel({
       const spki = att.getPublicKey?.();
       if (!spki) throw new Error("Браузер не вернул публичный ключ SPKI");
       const alg = att.getPublicKeyAlgorithm?.() ?? -7;
+      const authData = att.getAuthenticatorData?.();
 
       const finishRes = await fetch("/api/auth/passkeys/register/finish", {
         method: "POST",
@@ -163,6 +185,7 @@ export function SecurityV2Panel({
           pubkey_spki: b64uEncode(new Uint8Array(spki)),
           alg,
           client_data_json: b64uEncode(new Uint8Array(att.clientDataJSON)),
+          ...(authData ? { authenticator_data: b64uEncode(new Uint8Array(authData)) } : {}),
         }),
       });
       const finData = await finishRes.json().catch(() => null);
@@ -179,16 +202,24 @@ export function SecurityV2Panel({
 
   const handleDeletePasskey = async (credId: string) => {
     if (!token) return;
-    await fetch(`/api/auth/passkeys/${encodeURIComponent(credId)}`, {
+    const res = await fetch(`/api/auth/passkeys/${encodeURIComponent(credId)}`, {
       method: "DELETE",
       headers: { Authorization: `Bearer ${token}` },
     });
+    if (!res.ok) {
+      const d = await res.json().catch(() => null);
+      setPasskeyMsg(`Ошибка удаления Passkey: ${d?.error || `HTTP ${res.status}`}`);
+      return;
+    }
+    setPasskeyMsg(null);
     await loadStatus();
   };
 
   const handleLoadAuditLogs = async () => {
     if (!token) return;
-    setShowAudit((v) => !v);
+    const nextOpen = !showAudit;
+    setShowAudit(nextOpen);
+    if (!nextOpen) return;
     const res = await fetch("/api/admin/audit-logs?limit=50", {
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -224,6 +255,8 @@ export function SecurityV2Panel({
             Сгенерировать 8 кодов
           </button>
         </div>
+
+        {recoveryErr && <div className="text-xs text-rose-400">{recoveryErr}</div>}
 
         {generatedCodes && (
           <div className="rounded-xl border border-amber-500/40 bg-amber-950/20 p-3 space-y-2">

@@ -3,7 +3,7 @@
 import React from "react";
 import { RefreshCw, ShieldAlert, X } from "lucide-react";
 import type { ServerMetricsState } from "@/hooks/useWebSocketConnection";
-import { normalizeVersionStr } from "@/components/TamagotchiPet";
+import { isServerVersionNewer, normalizeVersionStr } from "@/components/TamagotchiPet";
 
 export interface TelemetryPoint {
   ts: number;
@@ -16,6 +16,7 @@ function SparklineChart({
   title,
   unit,
   values,
+  avgValues,
   stroke,
   fill,
   maxHint,
@@ -24,6 +25,7 @@ function SparklineChart({
   title: string;
   unit: string;
   values: number[];
+  avgValues?: number[];
   stroke: string;
   fill: string;
   maxHint?: number;
@@ -31,7 +33,8 @@ function SparklineChart({
 }) {
   const safeVals = values.length > 0 ? values : [0];
   const latest = safeVals[safeVals.length - 1];
-  const avg = safeVals.reduce((a, b) => a + b, 0) / safeVals.length;
+  const avgSrc = avgValues && avgValues.length > 0 ? avgValues : safeVals;
+  const avg = avgSrc.reduce((a, b) => a + b, 0) / avgSrc.length;
   const maxVal = Math.max(maxHint ?? 1, ...safeVals);
   const w = 240;
   const h = 48;
@@ -87,9 +90,10 @@ export function ServerMonitorModal({
 
   const normClient = normalizeVersionStr(clientVersion);
   const normServer = normalizeVersionStr(serverMetrics?.version);
-  const updateAvailable = Boolean(normServer && normClient && normServer !== normClient);
+  const updateAvailable = isServerVersionNewer(normServer, normClient);
 
   const pingSeries = telemetryHistory.map((p) => p.pingMs);
+  const connectedPings = telemetryHistory.filter((p) => p.available > 0).map((p) => p.pingMs);
   const availSeries = telemetryHistory.map((p) => p.available);
   const lossSeries = telemetryHistory.map((p) => p.packetLossPct);
   const uptimePct =
@@ -143,6 +147,7 @@ export function ServerMonitorModal({
             title="Пинг (RTT)"
             unit="ms"
             values={pingSeries.length ? pingSeries : [pingMs]}
+            avgValues={connectedPings.length ? connectedPings : undefined}
             stroke="#34d399"
             fill="rgba(52, 211, 153, 0.14)"
             maxHint={120}

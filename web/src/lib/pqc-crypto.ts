@@ -32,16 +32,25 @@ function pad256(data: Uint8Array): Uint8Array {
 }
 
 function unpad256(padded: Uint8Array): Uint8Array {
-  if (padded.length < 4) throw new Error("invalid padded block");
+  if (padded.length < 256 || padded.length % 256 !== 0) throw new Error("invalid padded block");
   const len = new DataView(padded.buffer, padded.byteOffset, 4).getUint32(0, false);
   if (len < 0 || 4 + len > padded.length) throw new Error("invalid padded block length");
   return padded.slice(4, 4 + len);
 }
 
-/** Generate a FIPS 203 ML-KEM-1024 keypair (publicKey: 1568 bytes, secretKey: 3168 bytes). */
-export function generateMLKEM1024Keypair(): { publicKey: Uint8Array; secretKey: Uint8Array } {
-  const { publicKey, secretKey } = ml_kem1024.keygen();
-  return { publicKey, secretKey };
+/**
+ * Generate a FIPS 203 ML-KEM-1024 keypair from a 64-byte seed (interop-compatible with Go crypto/mlkem).
+ * Returns { seed64: 64B, publicKey: 1568B, secretKey: 3168B }.
+ */
+export function generateMLKEM1024Keypair(
+  seed64?: Uint8Array,
+): { seed64: Uint8Array; publicKey: Uint8Array; secretKey: Uint8Array } {
+  const seed = seed64 ? new Uint8Array(seed64) : randomBytes(64);
+  if (seed.length !== 64) {
+    throw new Error("ML-KEM-1024 FIPS 203 seed must be exactly 64 bytes.");
+  }
+  const { publicKey, secretKey } = ml_kem1024.keygen(seed);
+  return { seed64: seed, publicKey, secretKey };
 }
 
 /** Hybrid Post-Quantum KEM room-key wrapping: X25519 + ML-KEM-1024 -> HKDF-SHA-384 -> AES-256-GCM. */
@@ -86,12 +95,15 @@ export async function sealRoomKeyHybridV2(
   });
 }
 
-/** Unseal a hybrid X25519 + ML-KEM-1024 room-key envelope. */
+/** Unseal a hybrid X25519 + ML-KEM-1024 room-key envelope. Accepts either a 64-byte FIPS 203 seed or a 3168-byte expanded secret key. */
 export async function unsealRoomKeyHybridV2(
   sealedJson: string,
   identityPriv32: Uint8Array,
-  mlkemSecretKey: Uint8Array,
+  mlkemKeyOrSeed: Uint8Array,
 ): Promise<Uint8Array> {
+  if (identityPriv32.length !== 32) {
+    throw new Error("Invalid X25519 identity private key length.");
+  }
   const parsed = JSON.parse(sealedJson) as {
     v?: number;
     alg?: string;
@@ -107,12 +119,21 @@ export async function unsealRoomKeyHybridV2(
   const kemCT = b64uDecode(parsed.kem_ct);
   const nonce = b64uDecode(parsed.n);
   const ct = b64uDecode(parsed.c);
-  if (epkBytes.length !== 32 || nonce.length !== AES_GCM_NONCE_SIZE) {
+  if (epkBytes.length !== 32 || kemCT.length !== 1568 || nonce.length !== AES_GCM_NONCE_SIZE) {
     throw new Error("Invalid hybrid v2 sealed room key parameters.");
   }
 
+  let expandedSecretKey: Uint8Array;
+  if (mlkemKeyOrSeed.length === 64) {
+    expandedSecretKey = ml_kem1024.keygen(mlkemKeyOrSeed).secretKey;
+  } else if (mlkemKeyOrSeed.length === 3168) {
+    expandedSecretKey = mlkemKeyOrSeed;
+  } else {
+    throw new Error("Invalid ML-KEM-1024 secret key or seed length.");
+  }
+
   const x25519SS = x25519.getSharedSecret(identityPriv32, epkBytes);
-  const mlkemSS = ml_kem1024.decapsulate(kemCT, mlkemSecretKey);
+  const mlkemSS = ml_kem1024.decapsulate(kemCT, expandedSecretKey);
 
   const kemCTHash = sha384(kemCT);
   const salt = new Uint8Array(epkBytes.length + kemCTHash.length);
@@ -137,20 +158,24 @@ export async function unsealRoomKeyHybridV2(
   return roomKey;
 }
 
-/** Auto-dispatches v1 X25519 or v2 Hybrid X25519+ML-KEM-1024 room-key envelopes. */
+/** Auto-dispatches v1 X25519 or v2 Hybrid X25519+ML-KEM-1024 room-key envelopes. Fails closed on unknown versions. */
 export async function unsealRoomKeyAny(
   sealedJson: string,
   bundle: UserKeyBundle,
-  mlkemSecretKey?: Uint8Array,
+  mlkemKeyOrSeed?: Uint8Array,
 ): Promise<Uint8Array> {
   const probe = JSON.parse(sealedJson) as { v?: number };
+  if (probe.v === undefined || probe.v === 1) {
+    return unsealRoomKey(sealedJson, bundle);
+  }
   if (probe.v === 2) {
-    if (!mlkemSecretKey) {
+    const keyMaterial = mlkemKeyOrSeed ?? (bundle.mlkem_seed ? b64uDecode(bundle.mlkem_seed) : undefined);
+    if (!keyMaterial) {
       throw new Error("ML-KEM-1024 private key is required to unseal hybrid v2 room key.");
     }
-    return unsealRoomKeyHybridV2(sealedJson, b64uDecode(bundle.identity_seed), mlkemSecretKey);
+    return unsealRoomKeyHybridV2(sealedJson, b64uDecode(bundle.identity_seed), keyMaterial);
   }
-  return unsealRoomKey(sealedJson, bundle);
+  throw new Error(`Unsupported sealed room key version: ${String(probe.v)}`);
 }
 
 /** CNSA 2.0-aligned AES-256-GCM + HKDF-SHA-384 message encryption (12-byte nonce, hc_msg03:1). */

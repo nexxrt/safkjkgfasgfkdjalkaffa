@@ -424,18 +424,24 @@ export default function HyperCordPage() {
   }, [deferredSearchQuery, searchMatches, searchQuery]);
 
   const telemetryLatestRef = useRef({ pingMs: 0, wsConnected: false, packetLossPct: 0 });
+  const telemetryHasConnectedRef = useRef(false);
+  if (wsConnected) telemetryHasConnectedRef.current = true;
   telemetryLatestRef.current = {
     pingMs: wsConn.pingMs,
     wsConnected,
     packetLossPct: call.packetLossPct,
   };
+  const sessionUserId = auth.session?.userId ?? null;
   useEffect(() => {
-    if (!auth.session) {
+    if (!sessionUserId) {
+      telemetryHasConnectedRef.current = false;
       setTelemetryHistory([]);
       return;
     }
     const sample = () => {
       const cur = telemetryLatestRef.current;
+      // Do not log a false outage sample before the initial WebSocket connection completes.
+      if (!cur.wsConnected && !telemetryHasConnectedRef.current) return;
       const point: TelemetryPoint = {
         ts: Date.now(),
         pingMs: cur.wsConnected ? cur.pingMs : 0,
@@ -447,7 +453,7 @@ export default function HyperCordPage() {
     sample();
     const timer = setInterval(sample, 5000);
     return () => clearInterval(timer);
-  }, [auth.session]);
+  }, [sessionUserId]);
 
   if (!auth.session) {
     return (
@@ -455,6 +461,7 @@ export default function HyperCordPage() {
         error={auth.authError}
         pendingTotp={auth.pendingTotp}
         onLogin={auth.handleLogin}
+        onPasskeyLogin={auth.handlePasskeyLogin}
         onStartRegister={auth.handleStartRegister}
         onStartSetup={auth.handleStartSetup}
         onVerifyTotp={auth.handleVerifyTotp}
@@ -969,6 +976,7 @@ export default function HyperCordPage() {
           screenStream={call.screenStream}
           camOn={call.camOn}
           micOn={call.micOn}
+          pttActive={call.pttActive}
           localStream={call.localStream}
           clientSettings={clientSettings}
           showStreamSettings={call.showStreamSettings}
@@ -1176,6 +1184,7 @@ export default function HyperCordPage() {
             editingMsg={chat.editingMsg}
             uploadingFile={chat.uploadingFile}
             uploadProgress={chat.activeUploadProgress}
+            onDismissUploadProgress={chat.dismissUploadProgress}
             silentSend={silentSend}
             onToggleSilentSend={() => setSilentSend((v) => !v)}
             onCancelReplyEdit={() => {
@@ -1494,6 +1503,7 @@ export default function HyperCordPage() {
           });
           auth.persistSession({ ...session, bundle: nextBundle });
         }}
+        onSavePqcSeed={auth.handleSavePqcSeed}
         onLogout={async () => {
           setShowSettings(false);
           try {
@@ -1733,6 +1743,10 @@ export default function HyperCordPage() {
       <KanbanBoardModal
         isOpen={showKanban}
         token={session.token}
+        selfUserId={session.userId}
+        selfRole={session.role}
+        currentRoomKey={auth.currentRoomKey}
+        roomKeysByEpoch={session.bundle.room_keys}
         members={chat.members}
         syncNonce={kanbanSyncNonce}
         focusTaskId={kanbanFocusTaskId}

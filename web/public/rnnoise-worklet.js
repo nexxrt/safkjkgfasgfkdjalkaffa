@@ -64,16 +64,19 @@ class HyperCordNoiseSuppressorProcessor extends AudioWorkletProcessor {
     }
 
     const alpha = targetGain > this.gain ? 0.25 : 0.06;
+    const startGain = this.gain;
+    let endGain = startGain;
     for (let ch = 0; ch < chCount; ch++) {
       const src = input[ch];
       const dst = output[ch];
-      let g = this.gain;
+      let g = startGain;
       for (let i = 0; i < frameLen; i++) {
         g += (targetGain - g) * alpha;
         dst[i] = src[i] * g;
       }
-      if (ch === 0) this.gain = g;
+      if (ch === 0) endGain = g;
     }
+    this.gain = endGain;
     return true;
   }
 }

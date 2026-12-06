@@ -12,9 +12,9 @@ import {
   randomBytes,
   safeUUID,
   sealRoomKey,
-  unsealRoomKey,
   type UserKeyBundle,
 } from "@/lib/crypto";
+import { unsealRoomKeyAny } from "@/lib/pqc-crypto";
 import { getAndroidBridge } from "@/lib/sound";
 import { clearDecryptedImageCache } from "@/lib/decrypted-image-cache";
 import { clearSessionClientStorage } from "@/lib/session-cleanup";
@@ -196,7 +196,7 @@ export function useAuthSession({
         const ep = String(k.epoch);
         if (!nextBundle.room_keys[ep]) {
           try {
-            const rk = unsealRoomKey(k.encrypted_room_key, nextBundle);
+            const rk = await unsealRoomKeyAny(k.encrypted_room_key, nextBundle);
             nextBundle.room_keys[ep] = b64uEncode(rk);
             changed = true;
           } catch {}
@@ -434,6 +434,101 @@ export function useAuthSession({
     [apiFetch, getTabDeviceId, persistSession],
   );
 
+  const handleSavePqcSeed = useCallback(
+    async (seed64: Uint8Array) => {
+      const sess = sessionRef.current;
+      if (!sess) throw new Error("Нет активной сессии для сохранения PQC-ключа.");
+      const nextBundle: UserKeyBundle = {
+        ...sess.bundle,
+        mlkem_seed: b64uEncode(seed64),
+      };
+      const updated: SessionData = { ...sess, bundle: nextBundle };
+      if (sess.kekB64) {
+        const encB = encryptBundle(nextBundle, b64uDecode(sess.kekB64));
+        await apiFetch(
+          "/api/users/me/bundle",
+          {
+            method: "PUT",
+            body: JSON.stringify({ enc_key_bundle: encB, bundle_version: sess.bundleVersion || 1 }),
+          },
+          sess.token,
+        );
+      }
+      persistSession(updated);
+    },
+    [apiFetch, persistSession],
+  );
+
+  const handlePasskeyLogin = useCallback(
+    async (username: string) => {
+      setAuthError(null);
+      if (typeof window === "undefined" || !window.PublicKeyCredential || !navigator.credentials) {
+        const msg = "WebAuthn / Passkeys не поддерживаются этим браузером.";
+        setAuthError(msg);
+        throw new Error(msg);
+      }
+      try {
+        const cleanUser = username.trim();
+        if (!cleanUser) throw new Error("Введите имя пользователя для входа по Passkey.");
+        const begin = await apiFetch(
+          "/api/auth/passkeys/login/begin",
+          { method: "POST", body: JSON.stringify({ username: cleanUser }) },
+          "",
+        );
+        const allowCredentials = Array.isArray(begin.allowCredentials)
+          ? (begin.allowCredentials as Array<{ id: string; type?: string }>).map((c) => ({
+              type: "public-key" as const,
+              id: b64uDecode(c.id) as unknown as BufferSource,
+            }))
+          : undefined;
+        const assertion = (await navigator.credentials.get({
+          publicKey: {
+            challenge: b64uDecode(String(begin.challenge || "")) as unknown as BufferSource,
+            rpId: typeof begin.rpId === "string" ? begin.rpId : undefined,
+            allowCredentials,
+            userVerification: "required",
+            timeout: Number(begin.timeout || 120000),
+          },
+        })) as PublicKeyCredential | null;
+        if (!assertion) throw new Error("Вход через Passkey отменён.");
+        const resp = assertion.response as AuthenticatorAssertionResponse;
+        const deviceId = getTabDeviceId();
+        const res = await apiFetch(
+          "/api/auth/passkeys/login/finish",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              challenge: begin.challenge,
+              cred_id: assertion.id,
+              device_id: deviceId,
+              device_name: "Web Browser (Passkey)",
+              client_data_json: b64uEncode(new Uint8Array(resp.clientDataJSON)),
+              authenticator_data: b64uEncode(new Uint8Array(resp.authenticatorData)),
+              signature: b64uEncode(new Uint8Array(resp.signature)),
+            }),
+          },
+          "",
+        );
+        const bundle = decryptLegacyLoginBundle(res.enc_key_bundle, res.sync_key as string | undefined);
+        persistSession({
+          token: res.session_token,
+          userId: res.user_id,
+          username: res.username,
+          role: res.role,
+          deviceId: res.device_id,
+          kekB64: String(res.sync_key || ""),
+          bundleVersion: Number(res.bundle_version || 1),
+          bundle,
+        });
+      } catch (e) {
+        const msg = (e as Error).message || "Не удалось войти по Passkey.";
+        setAuthError(msg);
+        throw e;
+      }
+    },
+    [apiFetch, getTabDeviceId, persistSession],
+  );
+
   return {
     session,
     sessionRef,
@@ -456,5 +551,7 @@ export function useAuthSession({
     handleStartRegister,
     handleVerifyTotp,
     handleLogin,
+    handlePasskeyLogin,
+    handleSavePqcSeed,
   };
 }

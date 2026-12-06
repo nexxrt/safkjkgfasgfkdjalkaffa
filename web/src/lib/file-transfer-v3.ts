@@ -1,7 +1,14 @@
+import { encryptAeadBytes } from "./crypto";
+import { createFileAeadWorkerSession } from "./file-aead-worker-client";
 import {
+  FILE_V2_AEAD_OVERHEAD_BYTES,
+  FILE_V2_MAX_ENCRYPTED_CHUNK_BYTES,
   FILE_V2_PLAIN_CHUNK_BYTES,
+  fileV2ChunkAad,
   fileV2ChunkCount,
-  uploadFileV2Chunks,
+  fileV2PlainChunkSize,
+  validateFileV2Metadata,
+  type FileTransferV2Metadata,
 } from "./file-transfer-v2";
 
 export interface FileTransferProgress {
@@ -40,33 +47,77 @@ export async function uploadFileV3Resumable(
   sendChunk: (chunkIndex: number, packet: Uint8Array) => Promise<void>,
   onProgress?: (loadedBytes: number, totalBytes: number, chunkIndex: number, chunkCount: number) => void,
 ): Promise<void> {
+  if (fileKey.length !== 32) {
+    throw new Error("File encryption key must be 32 bytes.");
+  }
   const totalBytes = file.size;
   const chunkCount = fileV2ChunkCount(totalBytes);
+  const metadata: FileTransferV2Metadata = {
+    fileId,
+    fileSize: totalBytes,
+    chunkCount,
+    chunkSize: FILE_V2_PLAIN_CHUNK_BYTES,
+  };
+  validateFileV2Metadata(metadata);
+
   let completedBytes = 0;
+  let completedChunks = 0;
 
   for (const idx of receivedChunks) {
-    if (idx >= 0 && idx < chunkCount) {
-      const start = idx * FILE_V2_PLAIN_CHUNK_BYTES;
-      const end = Math.min(totalBytes, start + FILE_V2_PLAIN_CHUNK_BYTES);
-      completedBytes += Math.max(0, end - start);
+    if (Number.isInteger(idx) && idx >= 0 && idx < chunkCount) {
+      completedBytes += fileV2PlainChunkSize(totalBytes, idx);
+      completedChunks += 1;
     }
   }
   if (completedBytes > 0) {
-    onProgress?.(completedBytes, totalBytes, receivedChunks.size, chunkCount);
+    onProgress?.(completedBytes, totalBytes, completedChunks, chunkCount);
   }
 
-  await uploadFileV2Chunks(file, fileKey, fileId, async (chunkIndex, packet) => {
-    const start = chunkIndex * FILE_V2_PLAIN_CHUNK_BYTES;
-    const end = Math.min(totalBytes, start + FILE_V2_PLAIN_CHUNK_BYTES);
-    const plainChunkLen = Math.max(0, end - start);
-
-    if (receivedChunks.has(chunkIndex)) {
-      return;
+  const worker = await createFileAeadWorkerSession(fileKey);
+  try {
+    for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex++) {
+      if (receivedChunks.has(chunkIndex)) {
+        // Skip reading and encrypting already-received chunks on resume!
+        continue;
+      }
+      const plainSize = fileV2PlainChunkSize(totalBytes, chunkIndex);
+      const start = chunkIndex * FILE_V2_PLAIN_CHUNK_BYTES;
+      const plain = new Uint8Array(await file.slice(start, start + plainSize).arrayBuffer());
+      if (plain.length !== plainSize) {
+        plain.fill(0);
+        throw new Error("Source file changed while it was being encrypted.");
+      }
+      const aad = fileV2ChunkAad(metadata, chunkIndex);
+      let packet: Uint8Array;
+      if (worker) {
+        packet = await worker.encrypt(plain, aad);
+      } else {
+        try {
+          packet = encryptAeadBytes(fileKey, plain, aad);
+        } finally {
+          plain.fill(0);
+          aad.fill(0);
+        }
+      }
+      if (
+        packet.length !== plainSize + FILE_V2_AEAD_OVERHEAD_BYTES ||
+        packet.length > FILE_V2_MAX_ENCRYPTED_CHUNK_BYTES
+      ) {
+        packet.fill(0);
+        throw new Error("Encrypted file chunk has an invalid size.");
+      }
+      try {
+        await sendChunk(chunkIndex, packet);
+      } finally {
+        packet.fill(0);
+      }
+      completedBytes = Math.min(totalBytes, completedBytes + plainSize);
+      completedChunks += 1;
+      onProgress?.(completedBytes, totalBytes, completedChunks, chunkCount);
     }
-    await sendChunk(chunkIndex, packet);
-    completedBytes = Math.min(totalBytes, completedBytes + plainChunkLen);
-    onProgress?.(completedBytes, totalBytes, chunkIndex + 1, chunkCount);
-  });
+  } finally {
+    await worker?.close();
+  }
 }
 
 /**
@@ -139,7 +190,7 @@ export async function prepareImageAttachment(
       const ctx = canvas.getContext("2d");
       if (!ctx) return { file, width: origW, height: origH, compressed: false };
       ctx.drawImage(img, 0, 0, targetW, targetH);
-      const outMime = file.type === "image/png" ? "image/webp" : "image/jpeg";
+      const outMime = file.type === "image/png" || file.type === "image/webp" ? "image/webp" : "image/jpeg";
       const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, outMime, quality));
       if (!blob || blob.size >= file.size) {
         return { file, width: origW, height: origH, compressed: false };
