@@ -90,6 +90,7 @@ export interface UseWebSocketConnectionParams {
   handleIncomingTyping: (channelId: string, userId: string, active: boolean) => void;
   clearPeerTyping: (channelId: string, userId: string) => void;
   handleIncomingCallSignal: (payload: Record<string, unknown>, sess: SessionData) => void;
+  handleIncomingSfuEvent?: (eventType: string, payload: Record<string, unknown>) => void;
   setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
   setMembers: React.Dispatch<React.SetStateAction<Member[]>>;
   setHasMoreByChannel: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
@@ -145,6 +146,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     handleIncomingTyping,
     clearPeerTyping,
     handleIncomingCallSignal,
+    handleIncomingSfuEvent,
     setMessages,
     setMembers,
     setHasMoreByChannel,
@@ -342,6 +344,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     decodeWireMessage,
     flushOutbox,
     handleIncomingCallSignal,
+    handleIncomingSfuEvent,
     handleIncomingTyping,
     loadChannelMessages,
     markMessageDelivered,
@@ -360,6 +363,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     decodeWireMessage,
     flushOutbox,
     handleIncomingCallSignal,
+    handleIncomingSfuEvent,
     handleIncomingTyping,
     loadChannelMessages,
     markMessageDelivered,
@@ -638,6 +642,13 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
             }
             case "kanban.updated":
               setKanbanSyncNonce((n) => n + 1);
+              break;
+            case "sfu.answer":
+            case "sfu.offer":
+            case "sfu.ice":
+            case "sfu.peer_left":
+            case "sfu.error":
+              wsHandlersRef.current.handleIncomingSfuEvent?.(env.t, p);
               break;
             case "msg.edit": {
               const id = String(p.message_id || "");

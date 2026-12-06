@@ -71,6 +71,6 @@
 - [x] Phase 1: MCP UX v2, WS bots, slash-commands, and `handlers.go` refactor
 - [x] Phase 2: Security hardening, PQC/CNSA crypto, Passkeys, Safety Numbers, Tamagotchi charts/hard-hat/SSH counter
 - [x] Phase 3: Chat features, viewport read receipts, file progress, E2EE search, Kanban extensions, File v3
-- [ ] Phase 4: Next-gen calls (RNNoise, PTT, Media E2EE) & embedded Go-SFU
+- [x] Phase 4: Next-gen calls (RNNoise, PTT, Media E2EE) & embedded Go-SFU
 - [ ] Phase 5: Windows, Android, Rust Linux Desktop (Tauri v2), and PWA
 - [ ] Phase 6: CI/CD cleanup, Linux & MCP releases, one-line installers, and docs sync

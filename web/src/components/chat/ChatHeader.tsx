@@ -1,7 +1,7 @@
 "use client";
 
 import React, { memo } from "react";
-import { AtSign, Bell, BellOff, ChevronDown, ChevronUp, FolderOpen, Hash, Menu, Music, Pin, Search, ShieldCheck, X } from "lucide-react";
+import { AtSign, Bell, BellOff, ChevronDown, ChevronUp, FolderOpen, Hash, Menu, Music, PhoneCall, Pin, Search, ShieldCheck, X } from "lucide-react";
 import type { ChannelNotifyMode } from "@/lib/channel-notifications";
 
 export interface ChatHeaderProps {
@@ -19,6 +19,8 @@ export interface ChatHeaderProps {
   onToggleMediaPlayer: () => void;
   onToggleFilesDrawer: () => void;
   onToggleEncryptedSearch?: () => void;
+  onJoinSfuCall?: () => void;
+  callActive?: boolean;
   onOpenPinnedModal: () => void;
   onSearchChange: (val: string) => void;
   onSearchPrev: () => void;
@@ -41,6 +43,8 @@ export const ChatHeader = memo(function ChatHeader({
   onToggleMediaPlayer,
   onToggleFilesDrawer,
   onToggleEncryptedSearch,
+  onJoinSfuCall,
+  callActive = false,
   onOpenPinnedModal,
   onSearchChange,
   onSearchPrev,
@@ -91,6 +95,18 @@ export const ChatHeader = memo(function ChatHeader({
         )}
       </div>
       <div className="relative flex shrink-0 items-center gap-2">
+        {onJoinSfuCall && !callActive && (
+          <button
+            type="button"
+            data-testid="join-sfu-room-btn"
+            onClick={onJoinSfuCall}
+            title="Групповой голосовой звонок (Go-SFU, до 10 участников)"
+            className="flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-emerald-300 transition hover:bg-emerald-600/20 hover:text-emerald-200"
+          >
+            <PhoneCall className="h-3.5 w-3.5" />
+            <span className="hidden lg:inline">Голос SFU</span>
+          </button>
+        )}
         {onToggleEncryptedSearch && (
           <button
             type="button"

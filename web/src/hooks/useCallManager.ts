@@ -23,6 +23,18 @@ import {
   mediaE2EEAgreementMatches,
   negotiateMediaE2EE,
 } from "@/lib/call-media-capabilities";
+import {
+  attachAudioWorkletNoiseSuppression,
+  type NoiseSuppressionPipeline,
+} from "@/lib/audio-noise-suppression";
+import {
+  PTT_RELEASE_DELAY_MS,
+  isEditableEventTarget,
+  matchesPttKey,
+  normalizePttKeyCode,
+} from "@/lib/push-to-talk";
+import { buildSfuRoomId, selectCallTopology, type CallTopology } from "@/lib/sfu-client";
+import { sendWsEvent } from "@/lib/ws-send";
 import { formatDuration, type SessionData } from "@/lib/app-types";
 import type { ClientSettings } from "@/components/SettingsModal";
 
@@ -156,6 +168,11 @@ export function useCallManager({
   const mediaE2EEForCallRef = useRef(false);
   const e2eeAttachedTargetsRef = useRef(new WeakSet<object>());
   const extraPeersRef = useRef<Map<string, { pc: RTCPeerConnection; callId: string; userId: string }>>(new Map());
+  const noisePipelineRef = useRef<NoiseSuppressionPipeline | null>(null);
+  const sfuRoomIdRef = useRef<string | null>(null);
+  const [callTopology, setCallTopology] = useState<CallTopology>("p2p-mesh");
+  const [pttActive, setPttActive] = useState(false);
+  const pttReleaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const signalQueueRef = useRef<Promise<void>>(Promise.resolve());
   const callBusyRef = useRef(false);
   const callGenRef = useRef(0);
@@ -448,6 +465,18 @@ export function useCallManager({
       callGenRef.current += 1;
       callBusyRef.current = false;
       soundManager.stopRingtone();
+      if (notify && sfuRoomIdRef.current) {
+        sendWsEvent(wsRef.current, "sfu.leave", { room_id: sfuRoomIdRef.current });
+      }
+      sfuRoomIdRef.current = null;
+      setCallTopology("p2p-mesh");
+      noisePipelineRef.current?.dispose();
+      noisePipelineRef.current = null;
+      if (pttReleaseTimerRef.current) {
+        clearTimeout(pttReleaseTimerRef.current);
+        pttReleaseTimerRef.current = null;
+      }
+      setPttActive(false);
       if (notify && callIdRef.current) {
         sendEncryptedSignal({ kind: "call.hangup" });
         if (clientSettingsRef.current.callSounds) soundManager.playCallEnd();
@@ -928,10 +957,21 @@ export function useCallManager({
       };
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
+        const rawStream = await navigator.mediaDevices.getUserMedia({
           audio: audioConstraint,
           video: wantVideo ? makeVideoConstraint(cs.cameraResolution, requestedFps) : false,
         });
+        let stream = rawStream;
+        if (wantAudio && cs.rnnoiseEnabled) {
+          noisePipelineRef.current?.dispose();
+          const pipeline = await attachAudioWorkletNoiseSuppression(rawStream, true);
+          noisePipelineRef.current = pipeline;
+          stream = pipeline.stream;
+        }
+        if (cs.pushToTalk) {
+          stream.getAudioTracks().forEach((t) => (t.enabled = false));
+          setMicOn(false);
+        }
         logAcquiredMedia(stream);
         return stream;
       } catch (primaryError) {
@@ -1949,8 +1989,198 @@ export function useCallManager({
     ],
   );
 
+  // Re-key active Media E2EE worker automatically when the room key epoch rotates during a call
+  useEffect(() => {
+    const worker = e2eeWorkerRef.current;
+    const rk = currentRoomKey?.key;
+    if (!worker || !mediaE2EEForCallRef.current || !rk || rk.byteLength !== 32) return;
+    const requestId = safeUUID();
+    mediaE2eeKeyRequestIdRef.current = requestId;
+    const mediaKey = deriveSubkey(rk, "hc_media_e2ee", MEDIA_E2EE_PROTOCOL_VERSION);
+    const keyBytes = Array.from(mediaKey);
+    mediaKey.fill(0);
+    worker.postMessage({ kind: "setKey", keyBytes, requestId });
+    keyBytes.fill(0);
+  }, [currentRoomKey?.epoch, currentRoomKey?.key]);
+
+  // Push-to-Talk (keyboard + desktop native global hotkey bridge)
+  useEffect(() => {
+    const applyPttPressed = (pressed: boolean) => {
+      if (pttReleaseTimerRef.current) {
+        clearTimeout(pttReleaseTimerRef.current);
+        pttReleaseTimerRef.current = null;
+      }
+      if (pressed) {
+        setPttActive(true);
+        setMicOn(true);
+        localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = true));
+      } else {
+        pttReleaseTimerRef.current = setTimeout(() => {
+          setPttActive(false);
+          setMicOn(false);
+          localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = false));
+        }, PTT_RELEASE_DELAY_MS);
+      }
+    };
+
+    const w = window as unknown as {
+      __hcNativePttState?: (pressed: boolean) => void;
+      __hcNativeToggleMic?: () => void;
+    };
+    w.__hcNativePttState = (pressed: boolean) => {
+      if (callStatusRef.current === "connected" && clientSettingsRef.current.pushToTalk) {
+        applyPttPressed(Boolean(pressed));
+      }
+    };
+    w.__hcNativeToggleMic = () => {
+      if (callStatusRef.current === "connected") {
+        const next = !micOnRef.current;
+        setMicOn(next);
+        localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = next));
+      }
+    };
+
+    if (callStatus !== "connected") {
+      return () => {
+        delete w.__hcNativePttState;
+        delete w.__hcNativeToggleMic;
+      };
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!clientSettingsRef.current.pushToTalk || e.repeat) return;
+      if (isEditableEventTarget(e.target)) return;
+      if (matchesPttKey(e, normalizePttKeyCode(clientSettingsRef.current.pttKey))) {
+        e.preventDefault();
+        applyPttPressed(true);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (!clientSettingsRef.current.pushToTalk) return;
+      if (matchesPttKey(e, normalizePttKeyCode(clientSettingsRef.current.pttKey))) {
+        applyPttPressed(false);
+      }
+    };
+    const onBlur = () => {
+      if (clientSettingsRef.current.pushToTalk) applyPttPressed(false);
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+      delete w.__hcNativePttState;
+      delete w.__hcNativeToggleMic;
+    };
+  }, [callStatus, clientSettingsRef, setMicOn]);
+
+  const joinSfuRoom = useCallback(
+    async (channelId: string, video = false) => {
+      if (callBusyRef.current) return;
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        setCallError("Нет соединения с сервером (WebSocket отключён).");
+        return;
+      }
+      const roomId = buildSfuRoomId(channelId);
+      callBusyRef.current = true;
+      mediaE2EEForCallRef.current = clientSettingsRef.current.mediaE2EE;
+      const gen = ++callGenRef.current;
+      sfuRoomIdRef.current = roomId;
+      setCallTopology("sfu");
+      setCallStatus("connected");
+      setCallConnectedAt(Date.now());
+      setMicOn(!clientSettingsRef.current.pushToTalk);
+      setCamOn(video);
+
+      try {
+        const pc = await initPeerConnection();
+        if (gen !== callGenRef.current) {
+          pc.close();
+          return;
+        }
+        pc.onicecandidate = (ev) => {
+          if (ev.candidate && sfuRoomIdRef.current) {
+            sendWsEvent(wsRef.current, "sfu.ice", {
+              room_id: sfuRoomIdRef.current,
+              candidate: ev.candidate.toJSON(),
+            });
+          }
+        };
+        const stream = await acquireLocalMedia(true, video);
+        if (gen !== callGenRef.current || sfuRoomIdRef.current !== roomId) {
+          stream?.getTracks().forEach((t) => t.stop());
+          pc.close();
+          return;
+        }
+        if (stream && stream.getTracks().length > 0) {
+          setLocalStream(stream);
+          for (const t of stream.getTracks()) {
+            const s = pc.addTrack(t, stream);
+            attachMediaE2EE(s, "encode");
+            if (t.kind === "video") camSenderRef.current = s;
+            await applySenderPreferences(pc, s, t.kind as "audio" | "video", false);
+          }
+        } else {
+          pc.addTransceiver("audio", { direction: "recvonly" });
+        }
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        sendWsEvent(wsRef.current, "sfu.join", { room_id: roomId, sdp: offer.sdp });
+      } catch (e) {
+        cleanupCall(true);
+        setCallError((e as Error).message || "Не удалось подключиться к SFU-комнате.");
+      } finally {
+        callBusyRef.current = false;
+      }
+    },
+    [
+      acquireLocalMedia,
+      applySenderPreferences,
+      attachMediaE2EE,
+      cleanupCall,
+      clientSettingsRef,
+      initPeerConnection,
+      setCallError,
+      setCamOn,
+      setMicOn,
+      wsRef,
+    ],
+  );
+
+  const handleIncomingSfuEvent = useCallback(
+    async (eventType: string, payload: Record<string, unknown>) => {
+      const pc = pcRef.current;
+      const roomId = String(payload.room_id || "");
+      if (!roomId || roomId !== sfuRoomIdRef.current) return;
+      try {
+        if (eventType === "sfu.answer" && pc && typeof payload.sdp === "string") {
+          await pc.setRemoteDescription({ type: "answer", sdp: payload.sdp });
+        } else if (eventType === "sfu.offer" && pc && typeof payload.sdp === "string") {
+          await pc.setRemoteDescription({ type: "offer", sdp: payload.sdp });
+          const ans = await pc.createAnswer();
+          await pc.setLocalDescription(ans);
+          sendWsEvent(wsRef.current, "sfu.answer", { room_id: roomId, sdp: ans.sdp });
+        } else if (eventType === "sfu.ice" && pc && payload.candidate && typeof payload.candidate === "object") {
+          await pc.addIceCandidate(payload.candidate as RTCIceCandidateInit);
+        } else if (eventType === "sfu.error") {
+          setCallError(`Ошибка SFU: ${String(payload.error || "unknown")}`);
+        }
+      } catch (err) {
+        logger.warn("RTC", `SFU event ${eventType} handling error`, err instanceof Error ? err.message : String(err));
+      }
+    },
+    [setCallError, wsRef],
+  );
+
   return {
     callStatus,
+    callTopology,
+    pttActive,
+    shouldUseSfu: (participantCount: number) =>
+      selectCallTopology(participantCount, clientSettingsRef.current.sfuEnabled !== false) === "sfu",
     callConnectedAt,
     iceState,
     callConnectionInfo: getCallConnectionInfo(iceState),
@@ -1988,6 +2218,8 @@ export function useCallManager({
     toggleScreenShare,
     applyLiveCallSettings,
     restartIce,
+    joinSfuRoom,
+    handleIncomingSfuEvent,
     handleIncomingCallSignal,
   };
 }

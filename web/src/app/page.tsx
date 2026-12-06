@@ -301,6 +301,7 @@ export default function HyperCordPage() {
     handleIncomingTyping: typing.handleIncomingTyping,
     clearPeerTyping: typing.clearPeerTyping,
     handleIncomingCallSignal: call.handleIncomingCallSignal,
+    handleIncomingSfuEvent: call.handleIncomingSfuEvent,
     setMessages: chat.setMessages,
     setMembers: chat.setMembers,
     setHasMoreByChannel: chat.setHasMoreByChannel,
@@ -820,6 +821,8 @@ export default function HyperCordPage() {
           onToggleMediaPlayer={() => setShowMediaPlayer((v) => !v)}
           onToggleFilesDrawer={() => setShowFilesDrawer((v) => !v)}
           onToggleEncryptedSearch={() => setShowEncryptedSearch((v) => !v)}
+          onJoinSfuCall={() => void call.joinSfuRoom(activeChannelId, false)}
+          callActive={call.callStatus !== "idle"}
           onOpenPinnedModal={() => setShowPinnedModal(true)}
           onSearchChange={(val) => {
             setSearchQuery(val);

@@ -17,7 +17,9 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
+	"github.com/pion/webrtc/v4"
 
+	"hypercord/server/internal/sfu"
 	"hypercord/server/internal/store"
 )
 
@@ -276,10 +278,11 @@ type Hub struct {
 	pendingSignalCount    int
 	pendingSignalBytes    int
 	lastMediaState        map[string]map[string]any
+	sfu                   *sfu.Manager
 }
 
 func NewHub(st *store.Store, log *slog.Logger) *Hub {
-	return &Hub{
+	h := &Hub{
 		clients:              make(map[string]*Client),
 		store:                st,
 		log:                  log,
@@ -289,6 +292,10 @@ func NewHub(st *store.Store, log *slog.Logger) *Hub {
 		pendingSignals:       make(map[string][]pendingSignal),
 		lastMediaState:       make(map[string]map[string]any),
 	}
+	h.sfu = sfu.NewManager(func(deviceID, eventType string, payload map[string]any) {
+		h.SendToDevice(deviceID, eventType, payload)
+	}, log, nil)
+	return h
 }
 
 func (h *Hub) GetMediaState(channelID string) map[string]any {
@@ -842,6 +849,9 @@ func (h *Hub) unregister(c *Client) {
 	}
 	h.mu.Unlock()
 	_ = c.Conn.Close(websocket.StatusNormalClosure, "bye")
+	if h.sfu != nil {
+		h.sfu.RemoveDevice(c.DeviceID)
+	}
 	h.broadcastPresence(c.UserID, c.DeviceID, false)
 }
 
@@ -1843,6 +1853,71 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		h.BroadcastAdminEvent("room.key_needed", map[string]any{
 			"user_id": c.UserID,
 		}, c.DeviceID)
+
+	case "sfu.join":
+		if c.isMCPClient() || h.sfu == nil {
+			return
+		}
+		var p struct {
+			RoomID string `json:"room_id"`
+			SDP    string `json:"sdp"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil || p.RoomID == "" || p.SDP == "" {
+			return
+		}
+		answerSDP, peerCount, err := h.sfu.Join(p.RoomID, c.UserID, c.DeviceID, p.SDP)
+		if err != nil {
+			h.SendToDevice(c.DeviceID, "sfu.error", map[string]any{
+				"room_id": p.RoomID,
+				"error":   err.Error(),
+			})
+			return
+		}
+		h.SendToDevice(c.DeviceID, "sfu.answer", map[string]any{
+			"room_id":    p.RoomID,
+			"sdp":        answerSDP,
+			"type":       "answer",
+			"peer_count": peerCount,
+		})
+
+	case "sfu.answer":
+		if c.isMCPClient() || h.sfu == nil {
+			return
+		}
+		var p struct {
+			RoomID string `json:"room_id"`
+			SDP    string `json:"sdp"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil || p.RoomID == "" || p.SDP == "" {
+			return
+		}
+		_ = h.sfu.HandleAnswer(p.RoomID, c.DeviceID, p.SDP)
+
+	case "sfu.ice":
+		if c.isMCPClient() || h.sfu == nil {
+			return
+		}
+		var p struct {
+			RoomID    string                  `json:"room_id"`
+			Candidate webrtc.ICECandidateInit `json:"candidate"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil || p.RoomID == "" || p.Candidate.Candidate == "" {
+			return
+		}
+		_ = h.sfu.AddICECandidate(p.RoomID, c.DeviceID, p.Candidate)
+
+	case "sfu.leave":
+		if c.isMCPClient() || h.sfu == nil {
+			return
+		}
+		var p struct {
+			RoomID string `json:"room_id"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err == nil && p.RoomID != "" {
+			h.sfu.Leave(p.RoomID, c.DeviceID)
+		} else {
+			h.sfu.RemoveDevice(c.DeviceID)
+		}
 	}
 }
 
