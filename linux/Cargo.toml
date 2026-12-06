@@ -1,6 +1,7 @@
 [package]
 name = "hypercord-linux"
-version = "1.5.0"
+# Private desktop wrapper crate; canonical product version is read from ../VERSION in build.rs and mirrored in tauri.conf.json.
+version = "0.1.0"
 edition = "2021"
 description = "HyperCord Linux Desktop Client (Rust / Tauri v2 / WebKitGTK)"
 license = "MIT"

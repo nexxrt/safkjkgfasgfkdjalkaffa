@@ -196,7 +196,7 @@ fn run_cli_helper() {
     }
     println!(
         "HyperCord Linux v{} (server: {}). Build with `--features tauri-gui` on Linux for the WebKitGTK desktop UI.",
-        env!("CARGO_PKG_VERSION"),
+        env!("HYPERCORD_VERSION"),
         cfg.server_url
     );
 }
