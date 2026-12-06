@@ -483,19 +483,29 @@ func (b *bridge) rewriteToolsList(rawResp []byte) ([]byte, bool) {
 		}
 		switch name {
 		case "chat_send_message":
-			tool["description"] = "Send an end-to-end encrypted message into a channel (pass plain 'text' and optional 'channel' name/ID; encrypted locally)"
+			tool["description"] = "Send an end-to-end encrypted message into a channel (pass plain 'text' and optional 'channel' name/ID; room key & epoch are managed automatically)"
 			schema["required"] = []string{"text"}
 			props["text"] = map[string]any{"type": "string", "description": "Plaintext message (encrypted locally with Zero-Knowledge E2EE)"}
 			props["channel"] = map[string]any{"type": "string", "description": "Channel name (e.g. '#general') or channel_id"}
+			delete(props, "ciphertext")
+			delete(props, "nonce")
+			delete(props, "key_epoch")
+			delete(props, "sender_device_id")
 		case "bots_send_message":
-			tool["description"] = "Send an end-to-end encrypted message on behalf of a chatbot (pass 'bot_id', 'text', and optional 'channel'; encrypted locally)"
+			tool["description"] = "Send an end-to-end encrypted message on behalf of a chatbot (pass 'bot_id', 'text', and optional 'channel'; room key & epoch are managed automatically)"
 			schema["required"] = []string{"bot_id", "text"}
 			props["text"] = map[string]any{"type": "string", "description": "Plaintext message (encrypted locally with Zero-Knowledge E2EE)"}
 			props["channel"] = map[string]any{"type": "string", "description": "Channel name (e.g. '#general') or channel_id"}
+			delete(props, "ciphertext")
+			delete(props, "nonce")
+			delete(props, "key_epoch")
+			delete(props, "sender_device_id")
 		case "chat_edit_message":
-			tool["description"] = "Edit an existing E2EE message (pass 'message_id' and new 'text'; re-encrypted locally using original epoch/AAD)"
+			tool["description"] = "Edit an existing E2EE message (pass 'message_id' and new 'text'; re-encrypted locally using original epoch/AAD automatically)"
 			schema["required"] = []string{"message_id", "text"}
 			props["text"] = map[string]any{"type": "string", "description": "Updated plaintext message (encrypted locally with Zero-Knowledge E2EE)"}
+			delete(props, "ciphertext")
+			delete(props, "nonce")
 		}
 	}
 	out, err := json.Marshal(rpcResp)

@@ -18,12 +18,15 @@ import (
 	"hypercord/server/internal/auth"
 	"hypercord/server/internal/config"
 	"hypercord/server/internal/mcp"
+	"hypercord/server/internal/modules"
 	"hypercord/server/internal/store"
 	"hypercord/server/internal/ws"
+
+	"github.com/pion/webrtc/v4"
 )
 
 // BuildVersion is overridden at build time via -ldflags "-X hypercord/server/internal/api.BuildVersion=..."
-var BuildVersion = "1.6.0"
+var BuildVersion = "2.0.0"
 
 type Server struct {
 	cfg                  config.Config
@@ -31,6 +34,7 @@ type Server struct {
 	auth                 *auth.Manager
 	hub                  *ws.Hub
 	mcp                  *mcp.Server
+	modules              *modules.Registry
 	log                  *slog.Logger
 	externalFetchSem     chan struct{}
 	captchaHTTPClient    *http.Client
@@ -50,7 +54,48 @@ func NewServer(cfg config.Config, st *store.Store, am *auth.Manager, hub *ws.Hub
 		sharedMediaUploadSem: make(chan struct{}, maxConcurrentSharedMediaUploads),
 	}
 	s.mcp = mcp.NewServer(cfg, st, am, hub, log, s.originAllowed)
+	s.initModules()
+	s.configureSFUICE()
 	return s
+}
+
+func (s *Server) configureSFUICE() {
+	if s.hub == nil {
+		return
+	}
+	isLocalHost := s.cfg.TurnHost == "" || s.cfg.TurnHost == "localhost" || s.cfg.TurnHost == "127.0.0.1"
+	if isLocalHost {
+		s.hub.SetSFUICEServers([]webrtc.ICEServer{
+			{URLs: []string{"stun:stun.l.google.com:19302"}},
+		})
+		return
+	}
+	servers := []webrtc.ICEServer{
+		{URLs: []string{"stun:stun.l.google.com:19302", "stun:" + s.cfg.TurnHost + ":" + strconvItoa(s.cfg.TurnPort)}},
+	}
+	s.hub.SetSFUICEServers(servers)
+}
+
+func strconvItoa(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
 }
 
 func (s *Server) acquireExternalFetch() bool {
@@ -99,8 +144,25 @@ func (s *Server) Routes() http.Handler {
 
 	mux.HandleFunc("GET /api/channels", s.requireAuth(s.handleListChannels))
 	mux.HandleFunc("POST /api/channels", s.requireAuth(s.handleCreateChannel))
+	mux.HandleFunc("POST /api/channels/dm", s.requireAuth(s.handleCreateDMChannel))
 	mux.HandleFunc("PATCH /api/channels/{id}", s.requireAuth(s.handleUpdateChannel))
 	mux.HandleFunc("DELETE /api/channels/{id}", s.requireAuth(s.handleDeleteChannel))
+	mux.HandleFunc("GET /api/voice/rooms", s.requireAuth(s.handleListVoiceRooms))
+
+	// Modular Architecture Core <-> Modules API (v2.0)
+	mux.HandleFunc("GET /api/modules", s.requireAuth(s.handleListModules))
+	mux.HandleFunc("POST /api/modules", s.requireAuth(s.handleInstallModule))
+	mux.HandleFunc("GET /api/modules/{id}", s.requireAuth(s.handleGetModule))
+	mux.HandleFunc("PUT /api/modules/{id}", s.requireAuth(s.handleUpdateModule))
+	mux.HandleFunc("PATCH /api/modules/{id}/state", s.requireAuth(s.handleSetModuleState))
+	mux.HandleFunc("PUT /api/modules/{id}/settings", s.requireAuth(s.handleUpdateModuleSettings))
+	mux.HandleFunc("DELETE /api/modules/{id}", s.requireAuth(s.handleUninstallModule))
+	mux.HandleFunc("GET /api/modules/{id}/kv", s.requireAuth(s.handleListModuleKV))
+	mux.HandleFunc("GET /api/modules/{id}/kv/{key}", s.requireAuth(s.handleGetModuleKV))
+	mux.HandleFunc("PUT /api/modules/{id}/kv/{key}", s.requireAuth(s.handleSetModuleKV))
+	mux.HandleFunc("DELETE /api/modules/{id}/kv/{key}", s.requireAuth(s.handleDeleteModuleKV))
+	mux.HandleFunc("POST /api/modules/{id}/actions/{action}", s.requireAuth(s.handleInvokeModuleAction))
+	mux.HandleFunc("POST /api/modules/{id}/events", s.requireAuth(s.handleEmitModuleEvent))
 	mux.HandleFunc("POST /api/admin/users/{id}/reset-totp", s.requireAuth(s.handleAdminResetTotp))
 	mux.HandleFunc("POST /api/users/me/totp/setup", s.requireAuth(s.handleSetupMyTotp))
 	mux.HandleFunc("POST /api/users/me/totp/confirm", s.requireAuth(s.handleConfirmMyTotp))
@@ -123,22 +185,22 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/soundpad", s.requireAuth(s.handleUploadSoundpad))
 	mux.HandleFunc("GET /api/soundpad/{id}", s.requireAuth(s.handleDownloadSoundpad))
 	mux.HandleFunc("DELETE /api/soundpad/{id}", s.requireAuth(s.handleDeleteSoundpad))
-	mux.HandleFunc("GET /api/whiteboard", s.requireAuth(s.handleGetWhiteboard))
-	mux.HandleFunc("GET /api/kanban", s.requireAuth(s.handleListKanban))
-	mux.HandleFunc("GET /api/kanban/{id}", s.requireAuth(s.handleGetKanban))
-	mux.HandleFunc("POST /api/kanban", s.requireAuth(s.handleCreateKanban))
-	mux.HandleFunc("PATCH /api/kanban/{id}", s.requireAuth(s.handleUpdateKanban))
-	mux.HandleFunc("DELETE /api/kanban/{id}", s.requireAuth(s.handleDeleteKanban))
-	mux.HandleFunc("GET /api/kanban/{id}/comments", s.requireAuth(s.handleListKanbanComments))
-	mux.HandleFunc("POST /api/kanban/{id}/comments", s.requireAuth(s.handleCreateKanbanComment))
-	mux.HandleFunc("DELETE /api/kanban/{id}/comments/{comment_id}", s.requireAuth(s.handleDeleteKanbanComment))
+	mux.HandleFunc("GET /api/whiteboard", s.requireAuth(s.requireModuleEnabled(modules.BuiltinWhiteboardID, s.handleGetWhiteboard)))
+	mux.HandleFunc("GET /api/kanban", s.requireAuth(s.requireModuleEnabled(modules.BuiltinKanbanID, s.handleListKanban)))
+	mux.HandleFunc("GET /api/kanban/{id}", s.requireAuth(s.requireModuleEnabled(modules.BuiltinKanbanID, s.handleGetKanban)))
+	mux.HandleFunc("POST /api/kanban", s.requireAuth(s.requireModuleEnabled(modules.BuiltinKanbanID, s.handleCreateKanban)))
+	mux.HandleFunc("PATCH /api/kanban/{id}", s.requireAuth(s.requireModuleEnabled(modules.BuiltinKanbanID, s.handleUpdateKanban)))
+	mux.HandleFunc("DELETE /api/kanban/{id}", s.requireAuth(s.requireModuleEnabled(modules.BuiltinKanbanID, s.handleDeleteKanban)))
+	mux.HandleFunc("GET /api/kanban/{id}/comments", s.requireAuth(s.requireModuleEnabled(modules.BuiltinKanbanID, s.handleListKanbanComments)))
+	mux.HandleFunc("POST /api/kanban/{id}/comments", s.requireAuth(s.requireModuleEnabled(modules.BuiltinKanbanID, s.handleCreateKanbanComment)))
+	mux.HandleFunc("DELETE /api/kanban/{id}/comments/{comment_id}", s.requireAuth(s.requireModuleEnabled(modules.BuiltinKanbanID, s.handleDeleteKanbanComment)))
 	mux.HandleFunc("GET /api/messages/{id}/poll-votes", s.requireAuth(s.handleListPollVotes))
 	mux.HandleFunc("POST /api/messages/{id}/poll-votes", s.requireAuth(s.handleTogglePollVote))
-	mux.HandleFunc("GET /api/admin/mcp-keys", s.requireAuth(s.handleListMCPKeys))
-	mux.HandleFunc("POST /api/admin/mcp-keys", s.requireAuth(s.handleCreateMCPKey))
-	mux.HandleFunc("POST /api/admin/mcp-keys/{id}/room-keys", s.requireAuth(s.handleGrantMCPKeyRoomKeys))
-	mux.HandleFunc("DELETE /api/admin/mcp-keys/{id}", s.requireAuth(s.handleRevokeMCPKey))
-	mux.HandleFunc("POST /api/mcp/ws-ticket", s.handleCreateMCPWebSocketTicket)
+	mux.HandleFunc("GET /api/admin/mcp-keys", s.requireAuth(s.requireModuleEnabled(modules.BuiltinMCPID, s.handleListMCPKeys)))
+	mux.HandleFunc("POST /api/admin/mcp-keys", s.requireAuth(s.requireModuleEnabled(modules.BuiltinMCPID, s.handleCreateMCPKey)))
+	mux.HandleFunc("POST /api/admin/mcp-keys/{id}/room-keys", s.requireAuth(s.requireModuleEnabled(modules.BuiltinMCPID, s.handleGrantMCPKeyRoomKeys)))
+	mux.HandleFunc("DELETE /api/admin/mcp-keys/{id}", s.requireAuth(s.requireModuleEnabled(modules.BuiltinMCPID, s.handleRevokeMCPKey)))
+	mux.HandleFunc("POST /api/mcp/ws-ticket", s.requireModuleEnabled(modules.BuiltinMCPID, s.handleCreateMCPWebSocketTicket))
 	mux.HandleFunc("GET /api/admin/audit-logs", s.requireAuth(s.handleListAuditLogs))
 	mux.HandleFunc("GET /api/admin/metrics/prometheus", s.requireAuth(s.handlePrometheusMetrics))
 	mux.HandleFunc("GET /api/users/me/totp/recovery-codes", s.requireAuth(s.handleGetTOTPRecoveryCodesStatus))
@@ -150,15 +212,15 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/auth/passkeys/{id}", s.requireAuth(s.handleDeletePasskey))
 	mux.HandleFunc("POST /api/auth/passkeys/login/begin", s.handlePasskeyLoginBegin)
 	mux.HandleFunc("POST /api/auth/passkeys/login/finish", s.handlePasskeyLoginFinish)
-	mux.HandleFunc("GET /api/bots", s.requireAuth(s.handleListBots))
-	mux.HandleFunc("POST /api/bots", s.requireAuth(s.handleCreateBot))
-	mux.HandleFunc("GET /api/bots/{id}", s.requireAuth(s.handleGetBot))
-	mux.HandleFunc("PATCH /api/bots/{id}", s.requireAuth(s.handleUpdateBot))
-	mux.HandleFunc("POST /api/bots/{id}/rotate-key", s.requireAuth(s.handleRotateBotKey))
-	mux.HandleFunc("DELETE /api/bots/{id}", s.requireAuth(s.handleDeleteBot))
-	mux.HandleFunc("POST /mcp", s.mcp.ServeHTTP)
-	mux.HandleFunc("GET /mcp", s.mcp.ServeHTTP)
-	mux.HandleFunc("DELETE /mcp", s.mcp.ServeHTTP)
+	mux.HandleFunc("GET /api/bots", s.requireAuth(s.requireModuleEnabled(modules.BuiltinMCPID, s.handleListBots)))
+	mux.HandleFunc("POST /api/bots", s.requireAuth(s.requireModuleEnabled(modules.BuiltinMCPID, s.handleCreateBot)))
+	mux.HandleFunc("GET /api/bots/{id}", s.requireAuth(s.requireModuleEnabled(modules.BuiltinMCPID, s.handleGetBot)))
+	mux.HandleFunc("PATCH /api/bots/{id}", s.requireAuth(s.requireModuleEnabled(modules.BuiltinMCPID, s.handleUpdateBot)))
+	mux.HandleFunc("POST /api/bots/{id}/rotate-key", s.requireAuth(s.requireModuleEnabled(modules.BuiltinMCPID, s.handleRotateBotKey)))
+	mux.HandleFunc("DELETE /api/bots/{id}", s.requireAuth(s.requireModuleEnabled(modules.BuiltinMCPID, s.handleDeleteBot)))
+	mux.HandleFunc("POST /mcp", s.requireModuleEnabled(modules.BuiltinMCPID, s.mcp.ServeHTTP))
+	mux.HandleFunc("GET /mcp", s.requireModuleEnabled(modules.BuiltinMCPID, s.mcp.ServeHTTP))
+	mux.HandleFunc("DELETE /mcp", s.requireModuleEnabled(modules.BuiltinMCPID, s.mcp.ServeHTTP))
 	mux.HandleFunc("GET /api/media/state", s.requireAuth(s.handleGetMediaState))
 	mux.HandleFunc("POST /api/media/upload", s.requireAuth(s.handleUploadSharedMedia))
 	mux.HandleFunc("GET /api/media/{id}", s.requireAuth(s.handleDownloadSharedMedia))

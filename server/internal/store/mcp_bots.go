@@ -139,9 +139,11 @@ func (s *Store) CreateChannelWithACL(c Channel) error {
 	if err != nil {
 		return err
 	}
+	kind := normalizeChannelKind(c.Kind)
+	maxP := normalizeMaxParticipants(kind, c.MaxParticipants)
 	if _, err := tx.Exec(
-		`INSERT INTO channels (channel_id, name, created_by, created_at, allowed_users) VALUES (?, ?, ?, ?, ?)`,
-		c.ChannelID, c.Name, c.CreatedBy, c.CreatedAt, string(b),
+		`INSERT INTO channels (channel_id, name, kind, max_participants, dm_peer_key, created_by, created_at, allowed_users) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.ChannelID, c.Name, kind, maxP, c.DMPeerKey, c.CreatedBy, c.CreatedAt, string(b),
 	); err != nil {
 		return err
 	}
@@ -153,15 +155,17 @@ func (s *Store) GetChannel(channelID string) (Channel, error) {
 	var c Channel
 	var rawAllowed string
 	err := s.DB.QueryRow(
-		`SELECT channel_id, name, created_by, created_at, allowed_users FROM channels WHERE channel_id = ?`,
+		`SELECT channel_id, name, COALESCE(kind, 'text'), COALESCE(max_participants, 10), COALESCE(dm_peer_key, ''), created_by, created_at, allowed_users FROM channels WHERE channel_id = ?`,
 		channelID,
-	).Scan(&c.ChannelID, &c.Name, &c.CreatedBy, &c.CreatedAt, &rawAllowed)
+	).Scan(&c.ChannelID, &c.Name, &c.Kind, &c.MaxParticipants, &c.DMPeerKey, &c.CreatedBy, &c.CreatedAt, &rawAllowed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return c, ErrNotFound
 	}
 	if err != nil {
 		return c, err
 	}
+	c.Kind = normalizeChannelKind(c.Kind)
+	c.MaxParticipants = normalizeMaxParticipants(c.Kind, c.MaxParticipants)
 	c.AllowedUsers, err = decodeChannelAllowedUsers(rawAllowed)
 	return c, err
 }
@@ -182,7 +186,7 @@ func (s *Store) GetChannelByNameOrID(ref string) (Channel, error) {
 	if ch, err := s.GetChannel(cleanName); err == nil {
 		return ch, nil
 	}
-	rows, err := s.DB.Query(`SELECT channel_id, name, created_by, created_at, allowed_users FROM channels`)
+	rows, err := s.DB.Query(`SELECT channel_id, name, COALESCE(kind, 'text'), COALESCE(max_participants, 10), COALESCE(dm_peer_key, ''), created_by, created_at, allowed_users FROM channels`)
 	if err != nil {
 		return Channel{}, err
 	}
@@ -190,10 +194,12 @@ func (s *Store) GetChannelByNameOrID(ref string) (Channel, error) {
 	for rows.Next() {
 		var c Channel
 		var rawAllowed string
-		if err := rows.Scan(&c.ChannelID, &c.Name, &c.CreatedBy, &c.CreatedAt, &rawAllowed); err != nil {
+		if err := rows.Scan(&c.ChannelID, &c.Name, &c.Kind, &c.MaxParticipants, &c.DMPeerKey, &c.CreatedBy, &c.CreatedAt, &rawAllowed); err != nil {
 			return Channel{}, err
 		}
 		if strings.EqualFold(strings.TrimSpace(c.Name), cleanName) {
+			c.Kind = normalizeChannelKind(c.Kind)
+			c.MaxParticipants = normalizeMaxParticipants(c.Kind, c.MaxParticipants)
 			c.AllowedUsers, err = decodeChannelAllowedUsers(rawAllowed)
 			return c, err
 		}

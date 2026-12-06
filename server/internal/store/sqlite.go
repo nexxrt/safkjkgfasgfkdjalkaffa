@@ -77,11 +77,14 @@ type RoomKey struct {
 }
 
 type Channel struct {
-	ChannelID    string   `json:"channel_id"`
-	Name         string   `json:"name"`
-	CreatedBy    string   `json:"created_by"`
-	CreatedAt    int64    `json:"created_at"`
-	AllowedUsers []string `json:"allowed_users"`
+	ChannelID       string   `json:"channel_id"`
+	Name            string   `json:"name"`
+	Kind            string   `json:"kind"`
+	MaxParticipants int      `json:"max_participants,omitempty"`
+	DMPeerKey       string   `json:"-"`
+	CreatedBy       string   `json:"created_by"`
+	CreatedAt       int64    `json:"created_at"`
+	AllowedUsers    []string `json:"allowed_users"`
 }
 
 type Reaction struct {
@@ -449,6 +452,29 @@ CREATE TABLE IF NOT EXISTS server_counters (
   val        INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS modules (
+  module_id     TEXT PRIMARY KEY,
+  kind          TEXT NOT NULL,
+  version       TEXT NOT NULL,
+  builtin       INTEGER NOT NULL DEFAULT 0,
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  manifest_json TEXT NOT NULL,
+  settings_json TEXT NOT NULL DEFAULT '{}',
+  installed_by  TEXT NOT NULL DEFAULT '',
+  installed_at  INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS module_kv (
+  module_id  TEXT NOT NULL REFERENCES modules(module_id) ON DELETE CASCADE,
+  scope      TEXT NOT NULL DEFAULT 'global',
+  key        TEXT NOT NULL,
+  value_json TEXT NOT NULL,
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (module_id, scope, key)
+);
 `
 	if _, err := s.DB.Exec(schema); err != nil {
 		return err
@@ -478,6 +504,9 @@ CREATE TABLE IF NOT EXISTS server_counters (
 		{"users", "is_bot", "INTEGER NOT NULL DEFAULT 0"},
 		{"users", "pqc_kem_pubkey", "BLOB"},
 		{"channels", "allowed_users", "TEXT NOT NULL DEFAULT '[]'"},
+		{"channels", "kind", "TEXT NOT NULL DEFAULT 'text'"},
+		{"channels", "max_participants", "INTEGER NOT NULL DEFAULT 10"},
+		{"channels", "dm_peer_key", "TEXT NOT NULL DEFAULT ''"},
 		{"whiteboard_elements", "board_id", "TEXT NOT NULL DEFAULT 'default'"},
 		{"kanban_tasks", "updated_by", "TEXT NOT NULL DEFAULT ''"},
 		{"kanban_tasks", "due_at", "INTEGER"},
@@ -493,8 +522,15 @@ CREATE TABLE IF NOT EXISTS server_counters (
 			return fmt.Errorf("migrate %s.%s: %w", migration.table, migration.column, err)
 		}
 	}
-	if _, err := s.DB.Exec(`INSERT OR IGNORE INTO channels (channel_id, name, created_by, created_at) VALUES ('general', 'общий', 'system', ?)`, time.Now().Unix()); err != nil {
+	now := time.Now().Unix()
+	if _, err := s.DB.Exec(`INSERT OR IGNORE INTO channels (channel_id, name, kind, max_participants, created_by, created_at) VALUES ('general', 'общий', 'text', 10, 'system', ?)`, now); err != nil {
 		return fmt.Errorf("ensure default channel: %w", err)
+	}
+	var voiceCount int
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM channels WHERE kind = 'voice'`).Scan(&voiceCount); err == nil && voiceCount == 0 {
+		if _, err := s.DB.Exec(`INSERT OR IGNORE INTO channels (channel_id, name, kind, max_participants, created_by, created_at) VALUES ('voice-general', 'Гостиная', 'voice', 10, 'system', ?)`, now); err != nil {
+			return fmt.Errorf("ensure default voice channel: %w", err)
+		}
 	}
 	return nil
 }
@@ -1110,9 +1146,37 @@ func decodeChannelAllowedUsers(raw string) ([]string, error) {
 	return users, nil
 }
 
+func normalizeChannelKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "voice":
+		return "voice"
+	case "dm":
+		return "dm"
+	default:
+		return "text"
+	}
+}
+
+func normalizeMaxParticipants(kind string, max int) int {
+	if kind == "dm" {
+		return 2
+	}
+	if max <= 0 {
+		return 10
+	}
+	if max > 10 {
+		return 10
+	}
+	if kind == "voice" && max < 2 {
+		return 2
+	}
+	return max
+}
+
 func channelAccessAllowed(queryer messageQueryExecutor, channelID, userID, role string) (bool, error) {
 	var raw sql.NullString
-	err := queryer.QueryRow(`SELECT allowed_users FROM channels WHERE channel_id = ?`, channelID).Scan(&raw)
+	var kind string
+	err := queryer.QueryRow(`SELECT allowed_users, COALESCE(kind, 'text') FROM channels WHERE channel_id = ?`, channelID).Scan(&raw, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, ErrNotFound
 	}
@@ -1125,6 +1189,15 @@ func channelAccessAllowed(queryer messageQueryExecutor, channelID, userID, role 
 	allowedUsers, err := decodeChannelAllowedUsers(raw.String)
 	if err != nil {
 		return false, err
+	}
+	// Private DMs are strictly restricted to their two participants (never visible to third-party admins).
+	if kind == "dm" {
+		for _, allowedUserID := range allowedUsers {
+			if allowedUserID == userID {
+				return true, nil
+			}
+		}
+		return false, nil
 	}
 	if role == "admin" || len(allowedUsers) == 0 {
 		return true, nil
@@ -1236,7 +1309,7 @@ func findExactMessageRetryWith(queryer messageQueryExecutor, m Message) (int64, 
 }
 
 func listChannelsWith(queryer messageQueryExecutor) ([]Channel, error) {
-	rows, err := queryer.Query(`SELECT channel_id, name, created_by, created_at, allowed_users FROM channels ORDER BY created_at ASC`)
+	rows, err := queryer.Query(`SELECT channel_id, name, COALESCE(kind, 'text'), COALESCE(max_participants, 10), COALESCE(dm_peer_key, ''), created_by, created_at, allowed_users FROM channels ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1245,9 +1318,11 @@ func listChannelsWith(queryer messageQueryExecutor) ([]Channel, error) {
 	for rows.Next() {
 		var c Channel
 		var allowedRaw string
-		if err := rows.Scan(&c.ChannelID, &c.Name, &c.CreatedBy, &c.CreatedAt, &allowedRaw); err != nil {
+		if err := rows.Scan(&c.ChannelID, &c.Name, &c.Kind, &c.MaxParticipants, &c.DMPeerKey, &c.CreatedBy, &c.CreatedAt, &allowedRaw); err != nil {
 			return nil, err
 		}
+		c.Kind = normalizeChannelKind(c.Kind)
+		c.MaxParticipants = normalizeMaxParticipants(c.Kind, c.MaxParticipants)
 		c.AllowedUsers, err = decodeChannelAllowedUsers(allowedRaw)
 		if err != nil {
 			return nil, fmt.Errorf("channel %s: %w", c.ChannelID, err)
@@ -1364,6 +1439,15 @@ func listAccessibleChannelsWith(queryer messageQueryExecutor, userID, role strin
 	}
 	out := make([]Channel, 0, len(channels))
 	for _, channel := range channels {
+		if channel.Kind == "dm" {
+			for _, allowedUserID := range channel.AllowedUsers {
+				if allowedUserID == userID {
+					out = append(out, channel)
+					break
+				}
+			}
+			continue
+		}
 		if role == "admin" || len(channel.AllowedUsers) == 0 {
 			out = append(out, channel)
 			continue
@@ -1570,9 +1654,11 @@ func (s *Store) UpsertReceiptForUser(messageID, userID, role string, deliveredAt
 }
 
 func (s *Store) CreateChannel(c Channel) error {
+	kind := normalizeChannelKind(c.Kind)
+	maxP := normalizeMaxParticipants(kind, c.MaxParticipants)
 	_, err := s.DB.Exec(
-		`INSERT INTO channels (channel_id, name, created_by, created_at) VALUES (?, ?, ?, ?)`,
-		c.ChannelID, c.Name, c.CreatedBy, c.CreatedAt,
+		`INSERT INTO channels (channel_id, name, kind, max_participants, dm_peer_key, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		c.ChannelID, c.Name, kind, maxP, c.DMPeerKey, c.CreatedBy, c.CreatedAt,
 	)
 	return err
 }
