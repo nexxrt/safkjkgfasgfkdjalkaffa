@@ -353,6 +353,24 @@ export default function HyperCordPage() {
     }
   }, [activeChannelId, auth.sessionRef]);
 
+  // Register static-only PWA Service Worker + Android Share Sheet text handoff
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if ("serviceWorker" in navigator && window.isSecureContext) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+    const w = window as unknown as { __hcNativeShareText?: (text: string) => void };
+    w.__hcNativeShareText = (sharedText: string) => {
+      if (typeof sharedText === "string" && sharedText.trim()) {
+        composerRef.current?.appendText(sharedText);
+        composerRef.current?.focus();
+      }
+    };
+    return () => {
+      delete w.__hcNativeShareText;
+    };
+  }, []);
+
   // Global keyboard shortcuts: Ctrl+K quick switcher, Esc closes lightbox/quick switcher
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

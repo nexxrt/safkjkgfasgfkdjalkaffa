@@ -28,22 +28,27 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.google.firebase.installations.FirebaseInstallations
 import com.google.firebase.messaging.FirebaseMessaging
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
     companion object {
-        private const val START_URL = "https://hc.nexxrt.com"
         @Volatile
         var isScreenVisible = false
     }
 
     private lateinit var webView: WebView
     @Volatile
+    private var configuredServerUrl: String = AndroidUrlPolicy.DEFAULT_SERVER_URL
+    @Volatile
     private var isTrustedAppPage = false
     @Volatile
     private var nativeDownloadToken: String? = null
     @Volatile
     private var inCallActive = false
+    @Volatile
+    private var pendingSharedText: String? = null
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermission: PermissionRequest? = null
 
@@ -80,9 +85,13 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         isScreenVisible = true
+        CallNotificationService.dismiss(this)
         NotificationHelper.ensureChannels(this)
+        configuredServerUrl = loadConfiguredServerUrl()
+        captureShareIntent(intent)
         requestInitialPermissions()
         refreshFcmToken()
+        refreshInstallationId()
 
         webView = WebView(this)
         setContentView(webView)
@@ -106,13 +115,13 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 // JavascriptInterface calls run on a background thread. Keep this state
                 // updated on the WebView thread instead of reading WebView.url in the bridge.
-                isTrustedAppPage = AndroidUrlPolicy.isTrustedAppPage(url)
+                isTrustedAppPage = AndroidUrlPolicy.isTrustedAppPage(url, configuredServerUrl)
                 nativeDownloadToken = null
                 super.onPageStarted(view, url, favicon)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
-                val trusted = AndroidUrlPolicy.isTrustedAppPage(url)
+                val trusted = AndroidUrlPolicy.isTrustedAppPage(url, configuredServerUrl)
                 isTrustedAppPage = trusted
                 if (trusted && view != null) {
                     val token = AndroidDownloadPolicy.newCapabilityToken()
@@ -124,6 +133,7 @@ class MainActivity : AppCompatActivity() {
                         "Object.defineProperty(window, '__hcNativeDownloadToken', { value: '$token', configurable: false, writable: false });",
                         null,
                     )
+                    deliverPendingSharedText(view)
                 } else {
                     nativeDownloadToken = null
                 }
@@ -132,7 +142,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString() ?: return false
-                if (AndroidUrlPolicy.isAllowedInWebView(url)) {
+                if (AndroidUrlPolicy.isAllowedInWebView(url, configuredServerUrl)) {
                     return false
                 }
                 if (AndroidUrlPolicy.isSafeExternalUrl(url)) {
@@ -210,7 +220,56 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        webView.loadUrl(START_URL)
+        webView.loadUrl(configuredServerUrl)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        CallNotificationService.dismiss(this)
+        captureShareIntent(intent)
+        if (isTrustedAppPage && ::webView.isInitialized) {
+            deliverPendingSharedText(webView)
+        }
+    }
+
+    private fun loadConfiguredServerUrl(): String {
+        val saved = getSharedPreferences(HyperCordFirebaseService.PREFS, Context.MODE_PRIVATE)
+            .getString(HyperCordFirebaseService.KEY_SERVER_URL, null)
+        return AndroidUrlPolicy.normalizeServerUrl(saved) ?: AndroidUrlPolicy.DEFAULT_SERVER_URL
+    }
+
+    private fun captureShareIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        if (intent.type?.startsWith("text/") == true) {
+            val shared = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+            if (!shared.isNullOrEmpty()) {
+                pendingSharedText = shared.take(8000)
+            }
+        }
+    }
+
+    private fun deliverPendingSharedText(view: WebView) {
+        val text = pendingSharedText ?: return
+        pendingSharedText = null
+        val quoted = JSONObject.quote(text)
+        view.evaluateJavascript(
+            "window.__hcNativeShareText && window.__hcNativeShareText($quoted);",
+            null,
+        )
+    }
+
+    private fun refreshInstallationId() {
+        runCatching {
+            FirebaseInstallations.getInstance().id.addOnSuccessListener { fid ->
+                if (!fid.isNullOrBlank()) {
+                    getSharedPreferences(HyperCordFirebaseService.PREFS, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString(HyperCordFirebaseService.KEY_INSTALLATION_ID, fid)
+                        .apply()
+                }
+            }
+        }
     }
 
     private fun refreshFcmToken() {
@@ -305,6 +364,56 @@ class MainActivity : AppCompatActivity() {
         fun getFcmToken(): String? {
             return getSharedPreferences(HyperCordFirebaseService.PREFS, Context.MODE_PRIVATE)
                 .getString(HyperCordFirebaseService.KEY_FCM_TOKEN, null)
+        }
+
+        @JavascriptInterface
+        fun getInstallationId(): String? {
+            return getSharedPreferences(HyperCordFirebaseService.PREFS, Context.MODE_PRIVATE)
+                .getString(HyperCordFirebaseService.KEY_INSTALLATION_ID, null)
+        }
+
+        @JavascriptInterface
+        fun getServerUrl(): String {
+            return configuredServerUrl
+        }
+
+        @JavascriptInterface
+        fun setServerUrl(capabilityToken: String?, url: String?): Boolean {
+            if (!isTrustedAppPage || !AndroidDownloadPolicy.matchesCapabilityToken(nativeDownloadToken, capabilityToken)) {
+                return false
+            }
+            val normalized = AndroidUrlPolicy.normalizeServerUrl(url) ?: return false
+            configuredServerUrl = normalized
+            getSharedPreferences(HyperCordFirebaseService.PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(HyperCordFirebaseService.KEY_SERVER_URL, normalized)
+                .apply()
+            runOnUiThread { webView.loadUrl(normalized) }
+            return true
+        }
+
+        @JavascriptInterface
+        fun saveKek(capabilityToken: String?, kekB64: String?): Boolean {
+            if (!isTrustedAppPage || !AndroidDownloadPolicy.matchesCapabilityToken(nativeDownloadToken, capabilityToken)) {
+                return false
+            }
+            return AndroidKeystoreVault.saveKek(this@MainActivity, kekB64 ?: "")
+        }
+
+        @JavascriptInterface
+        fun loadKek(capabilityToken: String?): String? {
+            if (!isTrustedAppPage || !AndroidDownloadPolicy.matchesCapabilityToken(nativeDownloadToken, capabilityToken)) {
+                return null
+            }
+            return AndroidKeystoreVault.loadKek(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun clearKek(capabilityToken: String?) {
+            if (!isTrustedAppPage || !AndroidDownloadPolicy.matchesCapabilityToken(nativeDownloadToken, capabilityToken)) {
+                return
+            }
+            AndroidKeystoreVault.clearKek(this@MainActivity)
         }
 
         @JavascriptInterface

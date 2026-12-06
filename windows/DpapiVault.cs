@@ -1,0 +1,179 @@
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace HyperCord;
+
+/// <summary>
+/// Windows DPAPI (CryptProtectData / CryptUnprotectData) vault for locally sealing the user's E2EE KEK
+/// bound to the current Windows user account without third-party dependencies.
+/// </summary>
+internal static class DpapiVault
+{
+    private const uint CryptProtectUiForbidden = 0x1;
+    private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("HyperCord-Windows-DPAPI-KEK-v1");
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DataBlob
+    {
+        public int cbData;
+        public IntPtr pbData;
+    }
+
+    [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptProtectData(
+        ref DataBlob pDataIn,
+        string? szDataDescr,
+        ref DataBlob pOptionalEntropy,
+        IntPtr pvReserved,
+        IntPtr pPromptStruct,
+        uint dwFlags,
+        out DataBlob pDataOut);
+
+    [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptUnprotectData(
+        ref DataBlob pDataIn,
+        IntPtr ppszDataDescr,
+        ref DataBlob pOptionalEntropy,
+        IntPtr pvReserved,
+        IntPtr pPromptStruct,
+        uint dwFlags,
+        out DataBlob pDataOut);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    private static string VaultFilePath(string originKey)
+    {
+        var safeHost = new string(Array.FindAll(originKey.ToCharArray(), c => char.IsLetterOrDigit(c) || c == '-' || c == '_'));
+        if (string.IsNullOrEmpty(safeHost)) safeHost = "default";
+        var dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "HyperCord",
+            "Vault");
+        Directory.CreateDirectory(dir);
+        return Path.Combine(dir, $"kek_{safeHost}.dpapi");
+    }
+
+    internal static bool SaveSecret(string originKey, string plainText)
+    {
+        if (string.IsNullOrEmpty(plainText) || plainText.Length > 256) return false;
+        var plainBytes = Encoding.UTF8.GetBytes(plainText);
+        try
+        {
+            var protectedBytes = Protect(plainBytes);
+            if (protectedBytes is null) return false;
+            File.WriteAllBytes(VaultFilePath(originKey), protectedBytes);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            Array.Clear(plainBytes);
+        }
+    }
+
+    internal static string? LoadSecret(string originKey)
+    {
+        try
+        {
+            var path = VaultFilePath(originKey);
+            if (!File.Exists(path)) return null;
+            var protectedBytes = File.ReadAllBytes(path);
+            var plainBytes = Unprotect(protectedBytes);
+            if (plainBytes is null) return null;
+            try
+            {
+                return Encoding.UTF8.GetString(plainBytes);
+            }
+            finally
+            {
+                Array.Clear(plainBytes);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static void ClearSecret(string originKey)
+    {
+        try
+        {
+            var path = VaultFilePath(originKey);
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch
+        {
+            // Ignore cleanup failure
+        }
+    }
+
+    private static byte[]? Protect(byte[] data)
+    {
+        var inBlob = ToBlob(data);
+        var entBlob = ToBlob(Entropy);
+        var outBlob = new DataBlob();
+        try
+        {
+            if (!CryptProtectData(ref inBlob, "HyperCord KEK", ref entBlob, IntPtr.Zero, IntPtr.Zero, CryptProtectUiForbidden, out outBlob))
+            {
+                return null;
+            }
+            var result = new byte[outBlob.cbData];
+            Marshal.Copy(outBlob.pbData, result, 0, outBlob.cbData);
+            return result;
+        }
+        finally
+        {
+            FreeBlob(inBlob);
+            FreeBlob(entBlob);
+            if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
+        }
+    }
+
+    private static byte[]? Unprotect(byte[] data)
+    {
+        var inBlob = ToBlob(data);
+        var entBlob = ToBlob(Entropy);
+        var outBlob = new DataBlob();
+        try
+        {
+            if (!CryptUnprotectData(ref inBlob, IntPtr.Zero, ref entBlob, IntPtr.Zero, IntPtr.Zero, CryptProtectUiForbidden, out outBlob))
+            {
+                return null;
+            }
+            var result = new byte[outBlob.cbData];
+            Marshal.Copy(outBlob.pbData, result, 0, outBlob.cbData);
+            return result;
+        }
+        finally
+        {
+            FreeBlob(inBlob);
+            FreeBlob(entBlob);
+            if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
+        }
+    }
+
+    private static DataBlob ToBlob(byte[] bytes)
+    {
+        var ptr = Marshal.AllocHGlobal(bytes.Length);
+        Marshal.Copy(bytes, 0, ptr, bytes.Length);
+        return new DataBlob { cbData = bytes.Length, pbData = ptr };
+    }
+
+    private static void FreeBlob(DataBlob blob)
+    {
+        if (blob.pbData != IntPtr.Zero)
+        {
+            Marshal.FreeHGlobal(blob.pbData);
+        }
+    }
+}

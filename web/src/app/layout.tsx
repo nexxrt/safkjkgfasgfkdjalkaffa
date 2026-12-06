@@ -4,6 +4,7 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "HyperCord",
   description: "Приватный E2EE мессенджер",
+  manifest: "/manifest.webmanifest",
   icons: {
     icon: "/favicon.svg",
   },

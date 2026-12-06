@@ -326,8 +326,9 @@ func (s *Server) handleRegisterPushToken(w http.ResponseWriter, r *http.Request)
 	userID, _ := r.Context().Value(ctxUserID).(string)
 	deviceID, _ := r.Context().Value(ctxDeviceID).(string)
 	var req struct {
-		FCMToken string `json:"fcm_token"`
-		Platform string `json:"platform"`
+		FCMToken       string `json:"fcm_token"`
+		Platform       string `json:"platform"`
+		InstallationID string `json:"installation_id"`
 	}
 	if err := decodeJSONBody(w, r, &req, 16*1024); err != nil || strings.TrimSpace(req.FCMToken) == "" {
 		if err != nil {
@@ -337,7 +338,12 @@ func (s *Server) handleRegisterPushToken(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
-	if err := s.store.UpsertPushToken(deviceID, userID, strings.TrimSpace(req.FCMToken), strings.TrimSpace(req.Platform)); err != nil {
+	instID := strings.TrimSpace(req.InstallationID)
+	if len(instID) > 128 {
+		writeErr(w, http.StatusBadRequest, "invalid installation_id")
+		return
+	}
+	if err := s.store.UpsertPushTokenWithInstallation(deviceID, userID, strings.TrimSpace(req.FCMToken), strings.TrimSpace(req.Platform), instID); err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to save push token")
 		return
 	}

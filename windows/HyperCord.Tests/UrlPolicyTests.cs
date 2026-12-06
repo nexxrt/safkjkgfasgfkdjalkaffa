@@ -72,4 +72,30 @@ public sealed class UrlPolicyTests
     {
         Assert.False(UrlPolicy.IsSafeExternalUrl(url));
     }
+
+    [Fact]
+    public void SupportsConfiguredStagingAndCustomHttpsOriginsStrictly()
+    {
+        Assert.True(UrlPolicy.IsTrustedAppOrigin("https://gazenwagen.nexxrt.com/chat", UrlPolicy.StagingServerUrl));
+        Assert.False(UrlPolicy.IsTrustedAppOrigin("https://hc.nexxrt.com", UrlPolicy.StagingServerUrl));
+        Assert.True(UrlPolicy.TryNormalizeServerUrl("https://custom.example:8443/path", out var custom));
+        Assert.Equal("https://custom.example:8443/", custom!.ToString());
+        Assert.True(UrlPolicy.IsTrustedAppOrigin("https://custom.example:8443/app", custom.ToString()));
+        Assert.False(UrlPolicy.IsTrustedAppOrigin("https://custom.example/app", custom.ToString()));
+        Assert.False(UrlPolicy.TryNormalizeServerUrl("http://insecure.example", out _));
+        Assert.False(UrlPolicy.TryNormalizeServerUrl("https://user:pass@custom.example", out _));
+        Assert.False(UrlPolicy.TryNormalizeServerUrl("https://custom.example.", out _));
+    }
+
+    [Fact]
+    public void VerifiesSha256SumsForReleaseUpdates()
+    {
+        var hash = new string('a', 64);
+        var sums = $"{hash}  HyperCord-win-x64.exe\n{new string('b', 64)} *HyperCord-linux.AppImage\n";
+        Assert.True(UrlPolicy.VerifySha256Sums(sums, "HyperCord-win-x64.exe", hash.ToUpperInvariant()));
+        Assert.True(UrlPolicy.VerifySha256Sums(sums, "HyperCord-linux.AppImage", new string('b', 64)));
+        Assert.False(UrlPolicy.VerifySha256Sums(sums, "HyperCord-win-x64.exe", new string('c', 64)));
+        Assert.False(UrlPolicy.VerifySha256Sums(sums, "missing.exe", hash));
+        Assert.False(UrlPolicy.VerifySha256Sums(sums, "HyperCord-win-x64.exe", "not-a-hash"));
+    }
 }

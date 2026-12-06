@@ -486,6 +486,7 @@ CREATE TABLE IF NOT EXISTS server_counters (
 		{"kanban_tasks", "attachments_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"mcp_api_keys", "e2ee_pubkey", "BLOB"},
 		{"bots", "has_client_e2ee_key", "INTEGER NOT NULL DEFAULT 0"},
+		{"push_tokens", "installation_id", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, migration := range migrations {
 		if err := s.ensureColumn(migration.table, migration.column, migration.definition); err != nil {
@@ -2421,18 +2422,27 @@ type PushToken struct {
 }
 
 func (s *Store) UpsertPushToken(deviceID, userID, fcmToken, platform string) error {
+	return s.UpsertPushTokenWithInstallation(deviceID, userID, fcmToken, platform, "")
+}
+
+func (s *Store) UpsertPushTokenWithInstallation(deviceID, userID, fcmToken, platform, installationID string) error {
 	if platform == "" {
 		platform = "android"
 	}
+	if installationID != "" {
+		// Remove stale push registrations for the same Firebase installation ID on re-login/re-install
+		_, _ = s.DB.Exec(`DELETE FROM push_tokens WHERE installation_id = ? AND device_id != ?`, installationID, deviceID)
+	}
 	_, err := s.DB.Exec(
-		`INSERT INTO push_tokens (device_id, user_id, fcm_token, platform, updated_at)
-		 VALUES (?, ?, ?, ?, ?)
+		`INSERT INTO push_tokens (device_id, user_id, fcm_token, platform, installation_id, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(device_id) DO UPDATE SET
 		   user_id = excluded.user_id,
 		   fcm_token = excluded.fcm_token,
 		   platform = excluded.platform,
+		   installation_id = excluded.installation_id,
 		   updated_at = excluded.updated_at`,
-		deviceID, userID, fcmToken, platform, time.Now().Unix(),
+		deviceID, userID, fcmToken, platform, installationID, time.Now().Unix(),
 	)
 	return err
 }

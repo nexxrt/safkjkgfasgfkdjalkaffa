@@ -145,6 +145,12 @@ export interface HyperCordAndroidBridge {
   clearSession?: () => void;
   setCallNotifyMode?: (mode: string) => void;
   getFcmToken?: () => string | null;
+  getInstallationId?: () => string | null;
+  getServerUrl?: () => string | null;
+  setServerUrl?: (capabilityToken: string, url: string) => boolean;
+  saveKek?: (capabilityToken: string, kekB64: string) => boolean;
+  loadKek?: (capabilityToken: string) => string | null;
+  clearKek?: (capabilityToken: string) => void;
 }
 
 export function getAndroidBridge(): HyperCordAndroidBridge | null {

@@ -199,8 +199,10 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
   useEffect(() => {
     if (!wsConnected || !session) return;
     const registerFcm = async () => {
-      const tok = getAndroidBridge()?.getFcmToken?.();
+      const bridge = getAndroidBridge();
+      const tok = bridge?.getFcmToken?.();
       if (!tok) return false;
+      const installationId = bridge?.getInstallationId?.() || "";
       try {
         const res = await fetch("/api/push/register", {
           method: "POST",
@@ -208,7 +210,11 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
             "Content-Type": "application/json",
             Authorization: `Bearer ${session.token}`,
           },
-          body: JSON.stringify({ fcm_token: tok, platform: "android" }),
+          body: JSON.stringify({
+            fcm_token: tok,
+            platform: "android",
+            ...(installationId ? { installation_id: installationId } : {}),
+          }),
         });
         return res.ok;
       } catch {
