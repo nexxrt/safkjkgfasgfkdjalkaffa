@@ -67,6 +67,7 @@ deploy/image.env
 
 # Rust (Linux Desktop)
 linux/target/
+linux/gen/
 
 # Local agent session state; never commit workspace-specific orchestration context.
 .agent/

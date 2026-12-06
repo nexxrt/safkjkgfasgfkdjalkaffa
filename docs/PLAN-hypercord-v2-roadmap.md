@@ -74,3 +74,12 @@
 - [x] Phase 4: Next-gen calls (RNNoise, PTT, Media E2EE) & embedded Go-SFU
 - [x] Phase 5: Windows, Android, Rust Linux Desktop (Tauri v2), and PWA
 - [x] Phase 6: CI/CD cleanup, Linux & MCP releases, one-line installers, and docs sync
+
+## Verification Summary (2026-12-06)
+- **Go backend & E2E:** `gofmt -l .` clean, `go vet ./...` clean, `go test -race -count=1 ./cmd/... ./internal/... ./e2e` — all 14 packages PASS; `cmd/server`, `cmd/mcp`, `cmd/kanban-bot` build cleanly.
+- **Web client:** `npm audit --audit-level=high` (0 vulnerabilities), `npm run typecheck` PASS, `npm test` PASS (37/37 Vitest files / 158 tests + 14/14 Node Media E2EE security tests), `npm run build` PASS.
+- **Windows desktop (.NET 10):** locked restore, Release build (0 warnings), `dotnet test` PASS (34/34), self-contained `win-x64` publish PASS.
+- **Linux desktop (Rust / Tauri v2):** `cargo test --locked` (6/6 PASS), `cargo check --features tauri-gui --locked` (0 warnings), `cargo test --features tauri-gui --locked` (6/6 PASS).
+- **Installers & CI metadata:** `scripts/version.py check` PASS (`1.5.0`), `bash -n` PASS on `scripts/install-server.sh` & `scripts/install-client.sh`, PowerShell AST parse PASS on `scripts/install-client.ps1`, Python CI test suite 67/68 PASS on Windows NTFS (1 pre-existing NTFS POSIX `+x` check on untouched `scripts/tests/e2e/release-image-promotion.sh`).
+- **Kanban:** All 4 remote Kanban tasks moved from `todo` → `review`.
+- **Requires Linux CI runner to complete final verification:** Docker multi-arch build/compose/Trivy/ShellCheck container, Android strict Gradle verification (`verification-metadata.xml` Linux `aapt2`), Linux WebKitGTK `--features tauri-gui` link, and Firefox nightly WebRTC/E2EE suite.

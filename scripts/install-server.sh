@@ -30,8 +30,9 @@ fi
 
 if [[ -z "$TAG" ]]; then
   log "Resolving latest stable release from GitHub API..."
-  TAG="$(curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  release_json="$(curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/${REPO}/releases/latest")"
+  TAG="$(printf '%s\n' "$release_json" \
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | awk 'NR==1 { print }')"
   [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Could not determine latest stable release tag (got: '${TAG}'). Set HYPERCORD_VERSION=vX.Y.Z."
 fi
 
@@ -47,31 +48,45 @@ DOMAIN="$(printf '%s' "$DOMAIN" | tr -d '[:space:]')"
 [[ -n "$DOMAIN" ]] || die "HYPERCORD_DOMAIN must not be empty."
 
 log "Preparing installation directory: ${INSTALL_DIR} (release ${TAG})"
-mkdir -p "${INSTALL_DIR}/deploy"
+mkdir -p "${INSTALL_DIR}/deploy/coturn"
 chmod 750 "${INSTALL_DIR}"
 
 RAW_BASE="https://raw.githubusercontent.com/${REPO}/${TAG}"
-for rel in deploy/docker-compose.yml deploy/Caddyfile deploy/turnserver.conf .env.example; do
+for rel in deploy/docker-compose.yml deploy/Caddyfile deploy/coturn/turnserver.conf .env.example; do
   log "Fetching ${rel}..."
   curl --proto '=https' --tlsv1.2 -fsSL "${RAW_BASE}/${rel}" -o "${INSTALL_DIR}/${rel}"
 done
 
+if [[ ! -f "${INSTALL_DIR}/firebase-sa.json" ]]; then
+  printf '{}\n' > "${INSTALL_DIR}/firebase-sa.json"
+  chmod 600 "${INSTALL_DIR}/firebase-sa.json"
+fi
+
 if [[ ! -f "${INSTALL_DIR}/.env" ]]; then
+  SETUP_TOKEN="$(openssl rand -hex 24)"
   TURN_SECRET="$(openssl rand -hex 32)"
   cat > "${INSTALL_DIR}/.env" <<EOF
 DOMAIN=${DOMAIN}
+SETUP_TOKEN=${SETUP_TOKEN}
+MAX_USERS=10
+MAX_BOTS=10
+MCP_ENABLED=true
+HTTP_ADDR=:8080
+DATA_DIR=/data
+TURN_REALM=${DOMAIN}
 TURN_HOST=${DOMAIN}
 TURN_SECRET=${TURN_SECRET}
 TURN_PORT=3478
 TURN_TLS_PORT=5349
-MAX_USERS=25
-MAX_FILE_BYTES=268435456
-STORAGE_QUOTA_BYTES=10737418240
+TURN_TTL_HOURS=12
+STORAGE_QUOTA_GB=20
+MAX_FILE_GB=4
 FILE_TTL_DAYS=30
-MCP_ENABLED=true
+MESSAGE_RETENTION_DAYS=0
+LOG_LEVEL=info
 EOF
   chmod 600 "${INSTALL_DIR}/.env"
-  log "Generated fresh ${INSTALL_DIR}/.env (chmod 600)."
+  log "Generated fresh ${INSTALL_DIR}/.env (chmod 600). Read SETUP_TOKEN there for first-time admin registration."
 else
   log "Preserving existing ${INSTALL_DIR}/.env (never overwriting secrets)."
 fi
@@ -107,14 +122,14 @@ docker compose \
   up -d --remove-orphans
 
 log "Waiting for local health check..."
-for _ in $(seq 1 20); do
+for ((attempt = 1; attempt <= 20; attempt++)); do
   if docker compose \
     --env-file "${INSTALL_DIR}/.env" \
     --env-file "${INSTALL_DIR}/deploy/image.env" \
     -p deploy \
     --project-directory "${INSTALL_DIR}/deploy" \
     -f "${INSTALL_DIR}/deploy/docker-compose.yml" \
-    exec -T hypercord wget -q -O - http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
+    exec -T server wget -q -O /dev/null http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
     log "HyperCord server ${TAG} is running and healthy at https://${DOMAIN}"
     exit 0
   fi
