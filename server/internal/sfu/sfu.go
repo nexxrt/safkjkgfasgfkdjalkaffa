@@ -1,7 +1,9 @@
 package sfu
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -22,6 +24,7 @@ const (
 	rtpForwardBufSize      = 4096
 	pliRateLimitInterval   = 500 * time.Millisecond
 	iceFailEvictionGrace   = 8 * time.Second
+	peerTelemetryInterval  = 2 * time.Second
 )
 
 var (
@@ -55,7 +58,21 @@ type peerSession struct {
 	pendingICE         []webrtc.ICECandidateInit
 	needsRenegotiation bool
 	failTimer          *time.Timer
+	iceState           string
+	connState          string
+	selectedPair       string
+	rxPackets          atomic.Uint64
+	rxBytes            atomic.Uint64
+	doneCh             chan struct{}
+	doneClosed         bool
 	closed             bool
+}
+
+func (p *peerSession) closeDoneLocked() {
+	if !p.doneClosed && p.doneCh != nil {
+		p.doneClosed = true
+		close(p.doneCh)
+	}
 }
 
 type publishedTrack struct {
@@ -81,19 +98,29 @@ type room struct {
 // packets, preserving client-side WebRTC Encoded Transform (Insertable Streams)
 // Media E2EE v4 without server access to plaintext audio/video.
 type Manager struct {
-	mu            sync.Mutex
-	rooms         map[string]*room
-	byDevice      map[string]string // deviceID -> roomID
-	signal        SignalFunc
-	onPeerRemoved func(roomID, deviceID, reason string)
-	log           *slog.Logger
-	ice           []webrtc.ICEServer
-	iceProvider   func() []webrtc.ICEServer
-	api           *webrtc.API
+	mu             sync.Mutex
+	rooms          map[string]*room
+	byDevice       map[string]string // deviceID -> roomID
+	signal         SignalFunc
+	onPeerRemoved  func(roomID, deviceID, reason string)
+	log            *slog.Logger
+	ice            []webrtc.ICEServer
+	iceProvider    func() []webrtc.ICEServer
+	api            *webrtc.API
+	directMux      bool
+	directPublicIP string
 
 	forwardedPackets atomic.Uint64
 	forwardedBytes   atomic.Uint64
 	plisForwarded    atomic.Uint64
+}
+
+// DirectMuxActive reports whether the SFU is running with a direct single-port public
+// UDP mux (ICEUDPMux + 1:1 public IPv4), eliminating the need for server-side TURN relays.
+func (m *Manager) DirectMuxActive() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.directMux
 }
 
 // SetOnPeerRemoved registers a callback invoked when the SFU evicts a peer due to transport failure/close.
@@ -112,31 +139,61 @@ func NewManager(signal SignalFunc, log *slog.Logger, iceServers []webrtc.ICEServ
 			{URLs: []string{"stun:stun.l.google.com:19302"}},
 		}
 	}
+	api, directMux, pubIP := buildDefaultWebRTCAPI(log)
 	return &Manager{
-		rooms:    make(map[string]*room),
-		byDevice: make(map[string]string),
-		signal:   signal,
-		log:      log,
-		ice:      iceServers,
-		api:      buildDefaultWebRTCAPI(log),
+		rooms:          make(map[string]*room),
+		byDevice:       make(map[string]string),
+		signal:         signal,
+		log:            log,
+		ice:            iceServers,
+		api:            api,
+		directMux:      directMux,
+		directPublicIP: pubIP,
 	}
 }
 
-func buildDefaultWebRTCAPI(log *slog.Logger) *webrtc.API {
+func buildDefaultWebRTCAPI(log *slog.Logger) (*webrtc.API, bool, string) {
 	se := webrtc.SettingEngine{}
 	// Prefer IPv4 UDP+TCP so IPv4-only Docker bridges never stall on unreachable link-local IPv6 candidates.
 	se.SetNetworkTypes([]webrtc.NetworkType{
 		webrtc.NetworkTypeUDP4,
 		webrtc.NetworkTypeTCP4,
 	})
-	if muxPort, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("SFU_UDP_PORT"))); muxPort > 0 && muxPort <= 65535 {
+	// Keep NAT bindings warm every 2s and give transient drops 6s/20s before failing ICE.
+	se.SetICETimeouts(6*time.Second, 20*time.Second, 2*time.Second)
+
+	udpMuxBound := false
+	muxPort, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("SFU_UDP_PORT")))
+	if muxPort > 0 && muxPort <= 65535 {
 		if udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: muxPort}); err == nil {
 			se.SetICEUDPMux(webrtc.NewICEUDPMux(nil, udpConn))
+			udpMuxBound = true
 			if log != nil {
 				log.Info("sfu single-port ICEUDPMux enabled", "udp_port", muxPort)
 			}
 		} else if log != nil {
 			log.Warn("sfu failed to bind SFU_UDP_PORT; falling back to ephemeral/TURN", "udp_port", muxPort, "err", err)
+		}
+
+		// Optional direct ICETCPMux for clients behind strict UDP-blocking firewalls.
+		tcpRaw := strings.TrimSpace(os.Getenv("SFU_TCP_PORT"))
+		tcpPort := muxPort
+		if tcpRaw != "" {
+			if parsed, err := strconv.Atoi(tcpRaw); err == nil {
+				tcpPort = parsed
+			}
+		}
+		tcpDisabled := strings.EqualFold(strings.TrimSpace(os.Getenv("SFU_TCP_MUX")), "false") ||
+			strings.TrimSpace(os.Getenv("SFU_TCP_MUX")) == "0"
+		if !tcpDisabled && tcpPort > 0 && tcpPort <= 65535 {
+			if tcpLn, err := net.ListenTCP("tcp4", &net.TCPAddr{Port: tcpPort}); err == nil {
+				se.SetICETCPMux(webrtc.NewICETCPMux(nil, tcpLn, 8))
+				if log != nil {
+					log.Info("sfu single-port ICETCPMux enabled", "tcp_port", tcpPort)
+				}
+			} else if log != nil {
+				log.Warn("sfu failed to bind SFU_TCP_PORT; continuing with UDP mux only", "tcp_port", tcpPort, "err", err)
+			}
 		}
 	} else {
 		minPort, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("SFU_UDP_MIN_PORT")))
@@ -147,10 +204,51 @@ func buildDefaultWebRTCAPI(log *slog.Logger) *webrtc.API {
 			}
 		}
 	}
-	if natIP := strings.TrimSpace(os.Getenv("SFU_NAT_1TO1_IP")); natIP != "" {
-		se.SetNAT1To1IPs([]string{natIP}, webrtc.ICECandidateTypeHost)
+
+	directMuxActive := false
+	resolvedPublicIP := ""
+	natEnv := strings.TrimSpace(os.Getenv("SFU_NAT_1TO1_IP"))
+	switch strings.ToLower(natEnv) {
+	case "none", "off", "false":
+		// Explicitly disabled.
+	case "", "auto":
+		if udpMuxBound {
+			stunAddrs := make([]string, 0, 3)
+			if th := strings.TrimSpace(os.Getenv("TURN_HOST")); th != "" && th != "localhost" && th != "127.0.0.1" {
+				tp := strings.TrimSpace(os.Getenv("TURN_PORT"))
+				if tp == "" {
+					tp = "3478"
+				}
+				stunAddrs = append(stunAddrs, net.JoinHostPort(th, tp))
+			}
+			stunAddrs = append(stunAddrs, "stun.l.google.com:19302", "stun.cloudflare.com:3478")
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			pubIP, err := DiscoverPublicIPv4(ctx, stunAddrs)
+			cancel()
+			if err == nil && pubIP != "" {
+				se.SetNAT1To1IPs([]string{pubIP}, webrtc.ICECandidateTypeHost)
+				directMuxActive = true
+				resolvedPublicIP = pubIP
+				if log != nil {
+					log.Info("sfu auto-discovered public IPv4 for direct ICEUDPMux", "public_ip", pubIP, "udp_port", muxPort)
+				}
+			} else if log != nil {
+				log.Warn("sfu public IPv4 auto-discovery failed; falling back to STUN/TURN", "err", err)
+			}
+		}
+	default:
+		if parsed := net.ParseIP(natEnv); parsed != nil && parsed.To4() != nil {
+			se.SetNAT1To1IPs([]string{parsed.To4().String()}, webrtc.ICECandidateTypeHost)
+			resolvedPublicIP = parsed.To4().String()
+			directMuxActive = udpMuxBound
+			if log != nil {
+				log.Info("sfu configured explicit SFU_NAT_1TO1_IP", "public_ip", resolvedPublicIP, "direct_mux", directMuxActive)
+			}
+		} else if log != nil {
+			log.Warn("sfu ignoring invalid SFU_NAT_1TO1_IP", "value", natEnv)
+		}
 	}
-	return webrtc.NewAPI(webrtc.WithSettingEngine(se))
+	return webrtc.NewAPI(webrtc.WithSettingEngine(se)), directMuxActive, resolvedPublicIP
 }
 
 // SetICEServers updates ICE/STUN/TURN configuration for newly created SFU PeerConnections.
@@ -273,6 +371,9 @@ func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPe
 		pc:          pc,
 		senders:     make(map[string]*webrtc.RTPSender),
 		iceBuffered: true,
+		iceState:    "new",
+		connState:   "new",
+		doneCh:      make(chan struct{}),
 	}
 
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
@@ -299,31 +400,58 @@ func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPe
 	})
 
 	pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
-		m.log.Info("sfu ice connection state", "room_id", roomID, "device_id", deviceID, "state", state.String())
+		pairStr := ""
+		if state == webrtc.ICEConnectionStateConnected || state == webrtc.ICEConnectionStateCompleted {
+			if sctp := pc.SCTP(); sctp != nil {
+				if tr := sctp.Transport(); tr != nil {
+					if iceTr := tr.ICETransport(); iceTr != nil {
+						if pair, err := iceTr.GetSelectedCandidatePair(); err == nil && pair != nil && pair.Local != nil && pair.Remote != nil {
+							pairStr = fmt.Sprintf("%s/%s <-> %s/%s",
+								pair.Local.Typ.String(), pair.Local.Protocol.String(),
+								pair.Remote.Typ.String(), pair.Remote.Protocol.String())
+						}
+					}
+				}
+			}
+		}
+		peer.mu.Lock()
+		peer.iceState = state.String()
+		if pairStr != "" {
+			peer.selectedPair = pairStr
+		}
+		peer.mu.Unlock()
+		if pairStr != "" {
+			m.log.Info("sfu ice connection state", "room_id", roomID, "device_id", deviceID, "state", state.String(), "pair", pairStr, "direct_mux", m.DirectMuxActive())
+		} else {
+			m.log.Info("sfu ice connection state", "room_id", roomID, "device_id", deviceID, "state", state.String())
+		}
+		m.sendPeerTelemetry(roomID, peer)
 	})
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		m.log.Info("sfu peer connection state", "room_id", roomID, "device_id", deviceID, "state", state.String())
+		peer.mu.Lock()
+		peer.connState = state.String()
 		switch state {
 		case webrtc.PeerConnectionStateConnected, webrtc.PeerConnectionStateConnecting:
-			peer.mu.Lock()
 			if peer.failTimer != nil {
 				peer.failTimer.Stop()
 				peer.failTimer = nil
 			}
-			peer.mu.Unlock()
 		case webrtc.PeerConnectionStateFailed:
 			// Give client ICE restart a bounded grace window before evicting so sfu.offer restart succeeds cleanly.
-			peer.mu.Lock()
 			if !peer.closed && peer.failTimer == nil {
 				peer.failTimer = time.AfterFunc(iceFailEvictionGrace, func() {
 					m.evictTransportFailure(roomID, deviceID, peer, "ice_failed")
 				})
 			}
-			peer.mu.Unlock()
 		case webrtc.PeerConnectionStateClosed:
+			peer.mu.Unlock()
 			go m.evictTransportFailure(roomID, deviceID, peer, "connection_closed")
+			return
 		}
+		peer.mu.Unlock()
+		m.sendPeerTelemetry(roomID, peer)
 	})
 
 	pc.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
@@ -398,7 +526,63 @@ func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPe
 	peerCount := len(rm.peers)
 	m.mu.Unlock()
 
+	go m.peerTelemetryLoop(roomID, peer)
+
 	return answer.SDP, peerCount, nil
+}
+
+func (m *Manager) sendPeerTelemetry(roomID string, peer *peerSession) {
+	if m.signal == nil || peer == nil {
+		return
+	}
+	peer.mu.Lock()
+	if peer.closed || peer.iceBuffered {
+		peer.mu.Unlock()
+		return
+	}
+	iceState := peer.iceState
+	connState := peer.connState
+	selectedPair := peer.selectedPair
+	devID := peer.deviceID
+	sendersCount := len(peer.senders)
+	peer.mu.Unlock()
+
+	m.mu.Lock()
+	activePeers := 0
+	activeTracks := 0
+	if rm, ok := m.rooms[roomID]; ok {
+		activePeers = len(rm.peers)
+		activeTracks = len(rm.tracks)
+	}
+	directMux := m.directMux
+	m.mu.Unlock()
+
+	m.signal(devID, "sfu.telemetry", map[string]any{
+		"room_id":           roomID,
+		"ice_state":         iceState,
+		"conn_state":        connState,
+		"selected_pair":     selectedPair,
+		"direct_mux":        directMux,
+		"rx_packets":        peer.rxPackets.Load(),
+		"rx_bytes":          peer.rxBytes.Load(),
+		"forwarded_packets": m.forwardedPackets.Load(),
+		"senders_count":     sendersCount,
+		"active_peers":      activePeers,
+		"active_tracks":     activeTracks,
+	})
+}
+
+func (m *Manager) peerTelemetryLoop(roomID string, peer *peerSession) {
+	ticker := time.NewTicker(peerTelemetryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-peer.doneCh:
+			return
+		case <-ticker.C:
+			m.sendPeerTelemetry(roomID, peer)
+		}
+	}
 }
 
 // OnJoinAnswerSent flushes any buffered server ICE candidates and triggers a single
@@ -500,6 +684,11 @@ func (m *Manager) HandleOffer(roomID, deviceID, offerSDP string) (string, error)
 	defer peer.mu.Unlock()
 	if peer.closed || peer.pc == nil {
 		return "", ErrPeerMissing
+	}
+	// Cancel any pending ICE failure eviction while the client is actively renegotiating / restarting ICE.
+	if peer.failTimer != nil {
+		peer.failTimer.Stop()
+		peer.failTimer = nil
 	}
 	if peer.pc.SignalingState() == webrtc.SignalingStateHaveLocalOffer {
 		// Client offer takes precedence during glare; mark renegotiation needed so any
@@ -657,6 +846,8 @@ func (m *Manager) handleRemoteTrack(roomID string, publisher *peerSession, remot
 			m.log.Debug("sfu track write ended", "room_id", roomID, "track_id", trackID, "err", writeErr)
 			break
 		}
+		publisher.rxPackets.Add(1)
+		publisher.rxBytes.Add(uint64(n))
 		m.forwardedPackets.Add(1)
 		m.forwardedBytes.Add(uint64(n))
 	}
@@ -888,6 +1079,7 @@ func (m *Manager) leaveIfSame(roomID, deviceID string, expected *peerSession) bo
 
 	peer.mu.Lock()
 	peer.closed = true
+	peer.closeDoneLocked()
 	if peer.failTimer != nil {
 		peer.failTimer.Stop()
 		peer.failTimer = nil
@@ -1015,6 +1207,7 @@ func (m *Manager) CloseAll() {
 		for _, peer := range rm.peers {
 			peer.mu.Lock()
 			peer.closed = true
+			peer.closeDoneLocked()
 			if peer.failTimer != nil {
 				peer.failTimer.Stop()
 				peer.failTimer = nil

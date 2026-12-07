@@ -1,9 +1,13 @@
 package api
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -72,5 +76,63 @@ func TestBuildSFUICEServersProvidesFreshTurnCredentialsForPublicHost(t *testing.
 	localServers := localSrv.buildSFUICEServers()
 	if len(localServers) != 1 {
 		t.Fatalf("expected localhost to use STUN-only, got %+v", localServers)
+	}
+}
+
+func TestHandleTurnGuardsTTLAndOptionalTLSPort(t *testing.T) {
+	turnFixture := "test-turn-secret-001"
+	srvNoTLS := &Server{
+		cfg: config.Config{
+			TurnHost:     "turn.example.com",
+			TurnPort:     3478,
+			TurnTLSPort:  0,
+			TurnSecret:   turnFixture,
+			TurnTTLHours: 0, // must default to 12h instead of immediate expiry
+		},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/turn", nil)
+	req = req.WithContext(context.WithValue(req.Context(), ctxUserID, "user-1"))
+	rec := httptest.NewRecorder()
+	srvNoTLS.handleTurn(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	var body struct {
+		Username   string   `json:"username"`
+		Credential string   `json:"credential"`
+		TTL        int      `json:"ttl"`
+		URIs       []string `json:"uris"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode turn response: %v", err)
+	}
+	if body.TTL != 12*3600 {
+		t.Fatalf("expected fallback ttl 43200, got %d", body.TTL)
+	}
+	joined := strings.Join(body.URIs, ",")
+	if strings.Contains(joined, "turns:") {
+		t.Fatalf("expected turns: URI omitted when TurnTLSPort=0, got %v", body.URIs)
+	}
+	if !strings.Contains(joined, "turn:turn.example.com:3478?transport=udp") ||
+		!strings.Contains(joined, "turn:turn.example.com:3478?transport=tcp") {
+		t.Fatalf("expected udp+tcp turn URIs, got %v", body.URIs)
+	}
+
+	srvTLS := &Server{
+		cfg: config.Config{
+			TurnHost:     "turn.example.com",
+			TurnPort:     3478,
+			TurnTLSPort:  5349,
+			TurnSecret:   turnFixture,
+			TurnTTLHours: 6,
+		},
+	}
+	recTLS := httptest.NewRecorder()
+	srvTLS.handleTurn(recTLS, req)
+	if err := json.Unmarshal(recTLS.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode tls turn response: %v", err)
+	}
+	if !strings.Contains(strings.Join(body.URIs, ","), "turns:turn.example.com:5349?transport=tcp") {
+		t.Fatalf("expected turns: URI when TurnTLSPort=5349, got %v", body.URIs)
 	}
 }

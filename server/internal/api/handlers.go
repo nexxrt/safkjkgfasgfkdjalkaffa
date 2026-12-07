@@ -71,6 +71,14 @@ func NewServer(cfg config.Config, st *store.Store, am *auth.Manager, hub *ws.Hub
 }
 
 func (s *Server) buildSFUICEServers() []webrtc.ICEServer {
+	// When direct public ICEUDPMux/ICETCPMux is active on the VPS, the SFU already advertises
+	// reachable public host candidates and must NOT hairpin through local Docker->coturn TURN relays
+	// (clients behind strict NAT relay their own side via /api/turn -> SFU public mux port).
+	if s.hub != nil && s.hub.SFUDirectMuxActive() && !s.cfg.SFUForceTurn {
+		return []webrtc.ICEServer{
+			{URLs: []string{"stun:stun.l.google.com:19302"}},
+		}
+	}
 	turnHost := strings.TrimSpace(s.cfg.SFUTurnHost)
 	if turnHost == "" {
 		turnHost = strings.TrimSpace(s.cfg.TurnHost)

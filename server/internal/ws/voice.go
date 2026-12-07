@@ -65,6 +65,13 @@ func (h *Hub) SFUMetrics() sfu.MetricsSnapshot {
 	return h.sfu.Metrics()
 }
 
+func (h *Hub) SFUDirectMuxActive() bool {
+	if h.sfu == nil {
+		return false
+	}
+	return h.sfu.DirectMuxActive()
+}
+
 func (h *Hub) CloseSFU() {
 	if h.sfu != nil {
 		h.sfu.CloseAll()

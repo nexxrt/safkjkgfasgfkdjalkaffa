@@ -37,12 +37,18 @@ services:
       - DATA_DIR=/data
       - WEB_DIR=/app/web/out
       - FIREBASE_CREDENTIALS_FILE=/app/firebase-sa.json
+      - SFU_UDP_PORT=${SFU_UDP_PORT:-50000}
+      - SFU_TCP_PORT=${SFU_TCP_PORT:-50000}
+      - SFU_NAT_1TO1_IP=${SFU_NAT_1TO1_IP:-auto}
     volumes:
       - app_data:/data
       - ../firebase-sa.json:/app/firebase-sa.json:ro
       - ${SSH_HOST_LOG_DIR:-/var/log}:/host-log:ro
     expose:
       - "8080"
+    ports:
+      - "${SFU_UDP_PORT:-50000}:${SFU_UDP_PORT:-50000}/udp"
+      - "${SFU_TCP_PORT:-50000}:${SFU_TCP_PORT:-50000}/tcp"
     stop_grace_period: 15s
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
