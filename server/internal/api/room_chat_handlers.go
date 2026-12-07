@@ -292,6 +292,31 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleListFileMessages(w http.ResponseWriter, r *http.Request) {
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	role, _ := r.Context().Value(ctxRole).(string)
+	channelID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 400 {
+		limit = 250
+	}
+	msgs, err := s.store.ListFileMessagesForUser(userID, role, channelID, limit)
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrChannelAccessDenied) {
+		writeErr(w, http.StatusNotFound, "channel not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	if msgs == nil {
+		msgs = []store.Message{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages": msgs,
+	})
+}
+
 func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request) {
 	role, _ := r.Context().Value(ctxRole).(string)
 	userID, _ := r.Context().Value(ctxUserID).(string)

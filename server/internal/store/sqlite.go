@@ -110,6 +110,7 @@ type Message struct {
 	EditedAt       *int64      `json:"edited_at,omitempty"`
 	Deleted        bool        `json:"deleted"`
 	Pinned         bool        `json:"pinned"`
+	HasFile        bool        `json:"has_file,omitempty"`
 	ExpiresAt      *int64      `json:"expires_at,omitempty"`
 	Reactions      []Reaction  `json:"reactions,omitempty"`
 	TodoChecks     []TodoCheck `json:"todo_checks,omitempty"`
@@ -495,6 +496,7 @@ CREATE TABLE IF NOT EXISTS module_secrets (
 	}{
 		{"messages", "channel_id", "TEXT NOT NULL DEFAULT 'general'"},
 		{"messages", "pinned", "INTEGER NOT NULL DEFAULT 0"},
+		{"messages", "has_file", "INTEGER NOT NULL DEFAULT 0"},
 		{"users", "totp_secret", "TEXT NOT NULL DEFAULT ''"},
 		{"users", "totp_verified", "INTEGER NOT NULL DEFAULT 0"},
 		{"users", "totp_last_step", "INTEGER NOT NULL DEFAULT 0"},
@@ -530,6 +532,9 @@ CREATE TABLE IF NOT EXISTS module_secrets (
 		if err := s.ensureColumn(migration.table, migration.column, migration.definition); err != nil {
 			return fmt.Errorf("migrate %s.%s: %w", migration.table, migration.column, err)
 		}
+	}
+	if _, err := s.DB.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_has_file_seq ON messages(has_file, seq DESC)`); err != nil {
+		return fmt.Errorf("create has_file index: %w", err)
 	}
 	now := time.Now().Unix()
 	if _, err := s.DB.Exec(`INSERT OR IGNORE INTO channels (channel_id, name, kind, max_participants, created_by, created_at) VALUES ('general', 'общий', 'text', 10, 'system', ?)`, now); err != nil {
@@ -1257,10 +1262,14 @@ func insertMessageWith(queryer messageQueryExecutor, m Message) (seq int64, inse
 	if m.ChannelID == "" {
 		m.ChannelID = "general"
 	}
+	hasFileInt := 0
+	if m.HasFile {
+		hasFileInt = 1
+	}
 	res, insertErr := queryer.Exec(
-		`INSERT INTO messages (message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, deleted, pinned, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
-		m.MessageID, m.ChannelID, m.SenderUserID, m.SenderDeviceID, m.KeyEpoch, m.Ciphertext, m.Nonce, m.CreatedAt, m.ExpiresAt,
+		`INSERT INTO messages (message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, deleted, pinned, has_file, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+		m.MessageID, m.ChannelID, m.SenderUserID, m.SenderDeviceID, m.KeyEpoch, m.Ciphertext, m.Nonce, m.CreatedAt, hasFileInt, m.ExpiresAt,
 	)
 	if insertErr == nil {
 		seq, insertErr = res.LastInsertId()
@@ -1810,6 +1819,118 @@ func (s *Store) ListMessagesAfterForUser(userID, role string, afterSeq int64, li
 		return nil, err
 	}
 	return messages, nil
+}
+
+// ListFileMessagesForUser returns encrypted file-bearing messages across all channels/DMs
+// accessible to the user (or one specific accessible channel when channelID != "").
+// It combines all indexed has_file=1 rows with a bounded recent-message scan so pre-v2.2
+// encrypted attachments are also discoverable client-side without storing filenames on server.
+func (s *Store) ListFileMessagesForUser(userID, role, channelID string, limit int) ([]Message, error) {
+	if limit <= 0 || limit > 400 {
+		limit = 200
+	}
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var channelIDs []string
+	if strings.TrimSpace(channelID) != "" {
+		allowed, err := channelAccessAllowed(tx, channelID, userID, role)
+		if err != nil {
+			return nil, err
+		}
+		if !allowed {
+			return nil, ErrChannelAccessDenied
+		}
+		channelIDs = []string{channelID}
+	} else {
+		channelIDs, err = listAccessibleChannelIDsWith(tx, userID, role)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(channelIDs) == 0 {
+		return []Message{}, nil
+	}
+	if len(channelIDs) > 1000 {
+		return nil, fmt.Errorf("too many accessible channels")
+	}
+
+	placeholders := make([]string, len(channelIDs))
+	inArgs := make([]any, 0, len(channelIDs)+1)
+	for i, cid := range channelIDs {
+		placeholders[i] = "?"
+		inArgs = append(inArgs, cid)
+	}
+	inClause := strings.Join(placeholders, ",")
+
+	scanQuery := func(whereExtra string, rowLimit int) ([]Message, error) {
+		args := make([]any, 0, len(inArgs)+1)
+		args = append(args, inArgs...)
+		args = append(args, rowLimit)
+		q := `SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, has_file, expires_at
+			FROM messages WHERE deleted = 0 AND channel_id IN (` + inClause + `)` + whereExtra + ` ORDER BY seq DESC LIMIT ?`
+		rows, err := tx.Query(q, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var list []Message
+		for rows.Next() {
+			var m Message
+			var editedAt, expiresAt sql.NullInt64
+			var deleted, pinned, hasFile int
+			if err := rows.Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &editedAt, &deleted, &pinned, &hasFile, &expiresAt); err != nil {
+				return nil, err
+			}
+			if editedAt.Valid {
+				v := editedAt.Int64
+				m.EditedAt = &v
+			}
+			if expiresAt.Valid {
+				v := expiresAt.Int64
+				m.ExpiresAt = &v
+			}
+			m.Deleted = deleted != 0
+			m.Pinned = pinned != 0
+			m.HasFile = hasFile != 0
+			list = append(list, m)
+		}
+		return list, rows.Err()
+	}
+
+	flagged, err := scanQuery(` AND has_file = 1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	recentFallback, err := scanQuery(` AND has_file = 0`, limit)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	seen := make(map[int64]bool, len(flagged)+len(recentFallback))
+	out := make([]Message, 0, len(flagged)+len(recentFallback))
+	for _, m := range flagged {
+		if !seen[m.Seq] {
+			seen[m.Seq] = true
+			out = append(out, m)
+		}
+	}
+	for _, m := range recentFallback {
+		if len(out) >= limit {
+			break
+		}
+		if !seen[m.Seq] {
+			seen[m.Seq] = true
+			out = append(out, m)
+		}
+	}
+	return out, nil
 }
 
 // ListMessagesAfterChannelForUser pages forward history after checking channel

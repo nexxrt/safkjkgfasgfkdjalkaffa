@@ -166,6 +166,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/users/{id}", s.requireAuth(s.handleDeleteUser))
 
 	mux.HandleFunc("GET /api/messages", s.requireAuth(s.handleListMessages))
+	mux.HandleFunc("GET /api/messages/files", s.requireAuth(s.handleListFileMessages))
 	mux.HandleFunc("GET /api/link-preview", s.requireAuth(s.handleLinkPreview))
 	mux.HandleFunc("GET /api/giphy", s.requireAuth(s.handleGiphy))
 

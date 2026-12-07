@@ -720,6 +720,10 @@ func (h *Hub) notifyOfflineCall(ctx context.Context, fromUserID, toUserID, callI
 	if toUserID == "" || callID == "" || h.isUserLiveOnline(toUserID) {
 		return
 	}
+	// Strict DND: never send offline FCM call push notifications while recipient is in "dnd" status.
+	if h.store != nil && h.store.GetUserPresenceStatus(toUserID) == "dnd" {
+		return
+	}
 	if ctx.Err() != nil {
 		return
 	}
@@ -1359,6 +1363,7 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			Nonce      string `json:"nonce"`
 			ExpiresAt  *int64 `json:"expires_at,omitempty"`
 			Silent     bool   `json:"silent,omitempty"`
+			HasFile    bool   `json:"has_file,omitempty"`
 		}
 		requestID := env.ID
 		if !validWSID(requestID) {
@@ -1389,6 +1394,7 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			Ciphertext:     p.Ciphertext,
 			Nonce:          p.Nonce,
 			CreatedAt:      now,
+			HasFile:        p.HasFile,
 			ExpiresAt:      p.ExpiresAt,
 		}
 		liveRole, active := h.liveClientRole(c)
@@ -1991,6 +1997,13 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		}
 		if err := json.Unmarshal(env.Payload, &p); err == nil && p.Status != "" {
 			if p.Status == "idle" && h.hasOtherActiveClient(c.UserID, c.DeviceID) {
+				// Keep the requesting tab synchronized with actual server status instead of desyncing.
+				if h.store != nil {
+					h.SendToDevice(c.DeviceID, "presence.status", map[string]any{
+						"user_id": c.UserID,
+						"status":  h.store.GetUserPresenceStatus(c.UserID),
+					})
+				}
 				return
 			}
 			_ = h.store.SetUserPresenceStatus(c.UserID, p.Status)
@@ -2221,10 +2234,11 @@ func (h *Hub) canAccessSFURoom(c *Client, roomID string) bool {
 func (h *Hub) sendPresenceSnapshot(c *Client) {
 	h.mu.RLock()
 	type item struct {
-		UserID   string `json:"user_id"`
-		DeviceID string `json:"device_id"`
-		Online   bool   `json:"online"`
-		Platform string `json:"platform"`
+		UserID         string `json:"user_id"`
+		DeviceID       string `json:"device_id"`
+		Online         bool   `json:"online"`
+		Platform       string `json:"platform"`
+		PresenceStatus string `json:"presence_status,omitempty"`
 	}
 	var online []item
 	for _, cl := range h.clients {
@@ -2244,7 +2258,18 @@ func (h *Hub) sendPresenceSnapshot(c *Client) {
 	}
 	h.mu.RUnlock()
 
-	raw, _ := json.Marshal(map[string]any{"devices": online})
+	selfStatus := "online"
+	if h.store != nil {
+		selfStatus = h.store.GetUserPresenceStatus(c.UserID)
+		for i := range online {
+			online[i].PresenceStatus = h.store.GetUserPresenceStatus(online[i].UserID)
+		}
+	}
+
+	raw, _ := json.Marshal(map[string]any{
+		"devices":     online,
+		"self_status": selfStatus,
+	})
 	h.sendRaw(c, Envelope{
 		Type:    "presence.snapshot",
 		TS:      time.Now().Unix(),
