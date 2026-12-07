@@ -11,7 +11,7 @@
 
 ---
 
-## PR 1 — `fix/v2-security-acl-modules` (`ARCH-06`, `ARCH-07`, `ARCH-11` + `HC-23…31, 33…36, 39…50`)
+## PR 1 — `fix/v2-security-acl-hardening` (MERGED — PR #55 @ `c34e45c`) (`ARCH-06`, `ARCH-07`, `ARCH-11` + `HC-23…31, 33…36, 39…50`)
 - [x] `HC-23`: Enforce caller ACL on module KV/actions/events; non-admin only accesses own `user:<selfID>` KV scope; enforce `kv_namespaces` allowlist; disallow arbitrary scopes.
 - [x] `HC-24` (`ARCH-11`): Atomic SQLite transaction for module KV key cap (256) + aggregate 1 MiB byte quota (accounting for update delta); fail-closed on DB errors.
 - [x] `HC-25`: Correct SemVer prerelease precedence & caret `^0.x` / `^0.0.x` upper bounds.
@@ -39,7 +39,18 @@
 - [x] `HC-50` (`ARCH-07`): Dedicated `module_secrets` table & `PublicState` redaction — exclude secret settings and `WebhookURL` from `GET /api/modules*` and `module.updated` WS broadcasts; admin-only `/admin` and `/secrets` endpoints.
 
 ## PR 2 — `fix/v2-voice-audio-e2ee-chat` (`HC-01…04, 10, 12, 13`, `ARCH-09`)
-- [ ] Pending (after PR 1 merges).
+- [x] `HC-01`: Fix 4 root causes of voice silence:
+  - Dynamic HMAC-SHA1 coturn TURN UDP+TCP credentials provider (`SetICEServersProvider`) for embedded Go-SFU inside Docker bridge NAT (`server/internal/sfu/sfu.go`, `server/internal/ws/voice.go`, `server/internal/api/handlers.go`, `sfu_ice_test.go`).
+  - Eliminate Media E2EE v4 dynamic voice key clobber in `useCallManager.ts` (`workerKeyInitializedRef` + `activeVoiceMediaKeyRef`), plus prevent `pc.ontrack` stream object churn on `onunmute`.
+  - Upgrade `RemoteAudioElement` (remove `display: none`, track `"playing" | "blocked" | "paused"`, add synchronous user-gesture `#call-unlock-audio` button, force `StreamVideo` default `muted={true}`).
+  - Add real WebRTC `outbound-rtp`/`inbound-rtp` `CallAudioDiagnostics` bar (`#call-audio-diagnostic`) & truthful `stageLabel` (`Вызов…`/`Подключение…`/`Переподключение…`/`Нет связи (ICE)`/`На связи`).
+  - Verified with live 2-browser headless Edge FFT `AnalyserNode` E2E: bidirectional 440 Hz / 880 Hz audible tones (`445 Hz` / `879 Hz`, RMS `0.283`) in plain SFU, Mute/Unmute, Deafen/Undeafen, SFU + Media E2EE v4 post-grace (`6.5s+`), and Direct P2P.
+- [x] `HC-02`: Check `supportsWebRTCEncodedTransform()` consistently across offer/start/join/accept; track `rejectedCallIdsRef`; clear stale `callError` on new compatible call; cancel unanswered incoming P2P call without tearing down active voice room.
+- [x] `HC-03` (`ARCH-09`): Shared `formatMessagePreview(message, members)` and `resolveCallPeerDisplayName(peerId, members)` eliminating raw `📞CALL:::` strings and raw UUID leaks across feed, pins, search, quotes, composer banners, and delete confirm; restore rich `ChatMessageBody` interactive cards (polls, todos, Kanban cards) + preserve file captions.
+- [x] `HC-04`: Graphite `#delete-confirm-dialog` (Cancel/Escape preserves message; Confirm deletes) and honest `copyToClipboard` feedback (`"Скопировано"` only on `true`; selectable `#copy-fallback-dialog` on failure).
+- [x] `HC-10`: Pure per-channel `draftsByChannel` + `quietByChannel` state (`composer-channel-state.ts`), pre-edit draft restoration on Cancel/Escape/channel switch, coarse-pointer/IME/Shift+Enter send guards, and `#silent-send` blur on click.
+- [x] `HC-12`: Real group voice room direct P2P file transfer (`ensureGroupP2PFileChannel` / `file.p2p.*` E2EE signal routed by `to_device_id` without disturbing Go-SFU PC), participant selector (`#transfer-recipient`), abort on peer leave, and verified 64 KiB binary E2E SHA-256 match.
+- [x] `HC-13`: Decouple voice room chevron collapse/expand (`expandedVoiceIds`) from joined state; row click joins & expands once without duplicate join; chevron collapses/expands cleanly while joined.
 
 ## PR 3 — `feat/v2-ui-v14-resizable-parity` (`HC-05…09, 11, 14, 16…22`, `ARCH-10`)
 - [ ] Pending (after PR 2 merges).
