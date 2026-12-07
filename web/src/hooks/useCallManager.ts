@@ -30,9 +30,11 @@ import { getCallConnectionInfo } from "@/lib/call-diagnostics";
 import { MediaTrackReplacementError, replaceMediaTrackAcrossPeerConnections } from "@/lib/media-track-replacement";
 import {
   MEDIA_E2EE_PROTOCOL_VERSION,
+  describeMediaE2EERejection,
   getMediaE2EEVideoCodecPreferences,
   mediaE2EEAgreementMatches,
   negotiateMediaE2EE,
+  supportsWebRTCEncodedTransform,
 } from "@/lib/call-media-capabilities";
 import {
   attachAudioWorkletNoiseSuppression,
@@ -73,6 +75,26 @@ export interface StreamStatsState {
   inCodec: string;
   encoder: string;
 }
+
+export interface CallAudioDiagnostics {
+  localAudioTrack: "none" | "muted" | "live";
+  outboundAudioPackets: number;
+  inboundAudioPackets: number;
+  inboundAudioBytes: number;
+  remoteAudioLevel: number;
+  remoteTrackCount: number;
+  e2eeDecryptFailures: number;
+}
+
+export const EMPTY_AUDIO_DIAGNOSTICS: CallAudioDiagnostics = {
+  localAudioTrack: "none",
+  outboundAudioPackets: 0,
+  inboundAudioPackets: 0,
+  inboundAudioBytes: 0,
+  remoteAudioLevel: 0,
+  remoteTrackCount: 0,
+  e2eeDecryptFailures: 0,
+};
 
 export interface UseCallManagerParams {
   sessionRef: React.MutableRefObject<SessionData | null>;
@@ -138,6 +160,7 @@ export function useCallManager({
     encoder: "",
   });
   const [packetLossPct, setPacketLossPct] = useState<number>(0);
+  const [audioDiagnostics, setAudioDiagnostics] = useState<CallAudioDiagnostics>(EMPTY_AUDIO_DIAGNOSTICS);
   const [floatingCall, setFloatingCall] = useState(false);
   const [floatingPos, setFloatingPos] = useState<{ x: number; y: number }>({ x: 24, y: 24 });
   const [mediaE2eeActive, setMediaE2eeActive] = useState(false);
@@ -200,6 +223,13 @@ export function useCallManager({
   const deafenedRef = useRef(false);
   const localSpeakingRef = useRef(false);
   const voiceKeyEpochRef = useRef(0);
+  const activeVoiceMediaKeyRef = useRef<{ epoch: number; key: Uint8Array } | null>(null);
+  const workerKeyInitializedRef = useRef(false);
+  const e2eeDecryptFailuresRef = useRef(0);
+  const rejectedCallIdsRef = useRef<Set<string>>(new Set());
+  const fileP2PPcRef = useRef<RTCPeerConnection | null>(null);
+  const fileP2PTargetRef = useRef<{ callId: string; userId: string; deviceId: string } | null>(null);
+  const fileP2PPendingIceRef = useRef<Record<string, RTCIceCandidateInit[]>>({});
   const voiceMemberDevicesRef = useRef<Set<string>>(new Set());
   const voiceNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [pttActive, setPttActive] = useState(false);
@@ -378,6 +408,7 @@ export function useCallManager({
   useEffect(() => {
     if (callStatus !== "connected") {
       prevRtpRef.current = null;
+      setAudioDiagnostics(EMPTY_AUDIO_DIAGNOSTICS);
       setStreamStats({
         outFps: 0,
         inFps: 0,
@@ -401,6 +432,10 @@ export function useCallManager({
         let inFrames = 0;
         let outBytes = 0;
         let inBytes = 0;
+        let outAudioPkts = 0;
+        let inAudioPkts = 0;
+        let inAudioBytes = 0;
+        let maxRemoteAudioLevel = 0;
         let outFpsFallback = 0;
         let inFpsFallback = 0;
         let outRes = "";
@@ -418,7 +453,15 @@ export function useCallManager({
             lostTotal += Math.max(0, Number(rep.packetsLost || 0));
             rxTotal += Math.max(0, Number(rep.packetsReceived || 0));
           }
-          if (rep.type === "outbound-rtp" && rep.kind === "video") {
+          if (rep.type === "outbound-rtp" && rep.kind === "audio") {
+            outAudioPkts += Math.max(0, Number(rep.packetsSent || 0));
+          } else if (rep.type === "inbound-rtp" && rep.kind === "audio") {
+            inAudioPkts += Math.max(0, Number(rep.packetsReceived || 0));
+            inAudioBytes += Math.max(0, Number(rep.bytesReceived || 0));
+            if (typeof rep.audioLevel === "number" && rep.audioLevel > maxRemoteAudioLevel) {
+              maxRemoteAudioLevel = rep.audioLevel;
+            }
+          } else if (rep.type === "outbound-rtp" && rep.kind === "video") {
             const mediaSrc = rep.mediaSourceId ? stats.get(rep.mediaSourceId) : null;
             const isScr = !scrTrackId || !mediaSrc || mediaSrc.trackIdentifier === scrTrackId;
             if (isScr) {
@@ -450,6 +493,27 @@ export function useCallManager({
           }
         });
 
+        const localAudioTracks = localStreamRef.current?.getAudioTracks() || [];
+        const liveLocalAudio = localAudioTracks.find((t) => t.readyState === "live");
+        const localAudioState: CallAudioDiagnostics["localAudioTrack"] = !liveLocalAudio
+          ? "none"
+          : liveLocalAudio.enabled && !liveLocalAudio.muted
+            ? "live"
+            : "muted";
+        const remoteAudioTracks = remoteStreamsRef.current.reduce(
+          (acc, rs) => acc + rs.stream.getAudioTracks().filter((t) => t.readyState === "live").length,
+          0,
+        );
+        setAudioDiagnostics({
+          localAudioTrack: localAudioState,
+          outboundAudioPackets: outAudioPkts,
+          inboundAudioPackets: inAudioPkts,
+          inboundAudioBytes: inAudioBytes,
+          remoteAudioLevel: maxRemoteAudioLevel,
+          remoteTrackCount: remoteAudioTracks,
+          e2eeDecryptFailures: e2eeDecryptFailuresRef.current,
+        });
+
         const now = performance.now();
         let outFps = outFpsFallback;
         let inFps = inFpsFallback;
@@ -478,7 +542,12 @@ export function useCallManager({
   }, [callStatus]);
 
   const sendEncryptedSignal = useCallback(
-    (payload: Record<string, unknown>, explicitCallId?: string, explicitToUserId?: string) => {
+    (
+      payload: Record<string, unknown>,
+      explicitCallId?: string,
+      explicitToUserId?: string,
+      explicitToDeviceId?: string,
+    ) => {
       const sess = sessionRef.current;
       const ws = wsRef.current;
       const cid = explicitCallId || callIdRef.current;
@@ -502,7 +571,7 @@ export function useCallManager({
           t: "signal",
           ts: Math.floor(Date.now() / 1000),
           payload: {
-            ...(targetUid ? { to_user_id: targetUid } : {}),
+            ...(explicitToDeviceId ? { to_device_id: explicitToDeviceId } : targetUid ? { to_user_id: targetUid } : {}),
             call_id: cid,
             seq: sigSeqRef.current,
             blob,
@@ -546,6 +615,29 @@ export function useCallManager({
       setActiveVoiceChannelId(null);
       voiceMemberDevicesRef.current = new Set();
       voiceKeyEpochRef.current = 0;
+      if (activeVoiceMediaKeyRef.current) {
+        activeVoiceMediaKeyRef.current.key.fill(0);
+        activeVoiceMediaKeyRef.current = null;
+      }
+      workerKeyInitializedRef.current = false;
+      e2eeDecryptFailuresRef.current = 0;
+      setAudioDiagnostics(EMPTY_AUDIO_DIAGNOSTICS);
+      if (fileP2PPcRef.current) {
+        try {
+          if (notify && fileP2PTargetRef.current) {
+            sendEncryptedSignal(
+              { kind: "file.p2p.close" },
+              fileP2PTargetRef.current.callId,
+              fileP2PTargetRef.current.userId,
+              fileP2PTargetRef.current.deviceId,
+            );
+          }
+          fileP2PPcRef.current.close();
+        } catch {}
+        fileP2PPcRef.current = null;
+      }
+      fileP2PTargetRef.current = null;
+      fileP2PPendingIceRef.current = {};
       localSpeakingRef.current = false;
       deafenedRef.current = false;
       setDeafenedState(false);
@@ -688,7 +780,10 @@ export function useCallManager({
         }
         if (message.kind === "firstFrameTransformed") {
           if (message.operation === "encode") mediaE2eeEncodeFrameReadyRef.current = true;
-          if (message.operation === "decode") mediaE2eeDecodeFrameReadyRef.current = true;
+          if (message.operation === "decode") {
+            mediaE2eeDecodeFrameReadyRef.current = true;
+            e2eeDecryptFailuresRef.current = 0;
+          }
           if (
             mediaE2eeKeyReadyRef.current &&
             mediaE2eeEncodeFrameReadyRef.current &&
@@ -705,6 +800,9 @@ export function useCallManager({
           code: message.code,
           fatal: message.fatal === true,
         });
+        if (message.operation === "decode") {
+          e2eeDecryptFailuresRef.current += 1;
+        }
         if (
           !message.fatal &&
           (message.code === "media_key_not_ready" ||
@@ -732,18 +830,28 @@ export function useCallManager({
         cleanupCall(true);
       };
       e2eeWorkerRef.current = worker;
+      workerKeyInitializedRef.current = false;
     }
 
     const worker = e2eeWorkerRef.current;
+    // HC-01 fix: never overwrite an already-initialized worker key (especially a dynamic
+    // voice-room E2EE key distributed via voice.key_dist) when subsequent tracks attach!
+    if (workerKeyInitializedRef.current) {
+      return worker;
+    }
     const requestId = safeUUID();
     mediaE2eeKeyRequestIdRef.current = requestId;
     mediaE2eeKeyReadyRef.current = false;
     setMediaE2eeActive(false);
-    const mediaKey = deriveSubkey(rk, "hc_media_e2ee", MEDIA_E2EE_PROTOCOL_VERSION);
+    const activeDyn = activeVoiceMediaKeyRef.current;
+    const mediaKey = activeDyn
+      ? deriveSubkey(activeDyn.key, "hc_voice_media_e2ee", MEDIA_E2EE_PROTOCOL_VERSION)
+      : deriveSubkey(rk, "hc_media_e2ee", MEDIA_E2EE_PROTOCOL_VERSION);
     const keyBytes = Array.from(mediaKey);
     mediaKey.fill(0);
     worker.postMessage({ kind: "setKey", keyBytes, requestId });
     keyBytes.fill(0);
+    workerKeyInitializedRef.current = true;
     return worker;
   }, [cleanupCall, currentRoomKey, setCallError]);
 
@@ -1231,12 +1339,27 @@ export function useCallManager({
         if (liveTracks.length === 0) {
           setRemoteStreams((prev) => prev.filter((s) => s.id !== rawStream.id));
         } else {
-          const fresh = new MediaStream(liveTracks);
-          setRemoteStreams((prev) =>
-            prev.some((s) => s.id === rawStream.id)
-              ? prev.map((s) => (s.id === rawStream.id ? { id: rawStream.id, stream: fresh } : s))
-              : [...prev, { id: rawStream.id, stream: fresh }],
-          );
+          const nextIdsKey = liveTracks
+            .map((t) => t.id)
+            .sort()
+            .join("|");
+          setRemoteStreams((prev) => {
+            const existing = prev.find((s) => s.id === rawStream.id);
+            if (existing) {
+              const prevIdsKey = existing.stream
+                .getTracks()
+                .filter((t) => t.readyState === "live")
+                .map((t) => t.id)
+                .sort()
+                .join("|");
+              // HC-01 fix: preserve stable MediaStream object when track membership is unchanged
+              // so onunmute never resets <audio>.srcObject mid-playback.
+              if (prevIdsKey === nextIdsKey) return prev;
+              const fresh = new MediaStream(liveTracks);
+              return prev.map((s) => (s.id === rawStream.id ? { id: rawStream.id, stream: fresh } : s));
+            }
+            return [...prev, { id: rawStream.id, stream: new MediaStream(liveTracks) }];
+          });
         }
       };
       syncStream();
@@ -1261,18 +1384,27 @@ export function useCallManager({
     async (video: boolean) => {
       const call = incomingCallRef.current;
       if (!call || callBusyRef.current) return;
+      if (rejectedCallIdsRef.current.has(call.callId)) {
+        soundManager.stopRingtone();
+        setIncomingCall(null);
+        return;
+      }
+      void soundManager.unlockAudioContext();
       const incomingMediaNegotiation = negotiateMediaE2EE(
         clientSettingsRef.current.mediaE2EE,
         call.mediaE2EE,
         call.mediaE2EEVersion,
+        supportsWebRTCEncodedTransform(),
       );
       if (!incomingMediaNegotiation.accepted) {
+        rejectedCallIdsRef.current.add(call.callId);
+        soundManager.stopRingtone();
         sendEncryptedSignal({ kind: "call.reject", reason: "media_e2ee_unsupported" }, call.callId, call.fromUserId);
         setIncomingCall(null);
-        setCallStatus("idle");
-        setCallError(
-          "Собеседник запросил дополнительное E2EE v4, но этот клиент не включил или не поддерживает совместимый режим.",
-        );
+        if (!activeVoiceChannelIdRef.current && !sfuRoomIdRef.current) {
+          setCallStatus("idle");
+        }
+        setCallError(describeMediaE2EERejection(incomingMediaNegotiation.reason));
         return;
       }
       // Single Active Voice Session Rule: accepting an incoming direct P2P call cleanly exits
@@ -1364,7 +1496,12 @@ export function useCallManager({
   const startCall = useCallback(
     async (targetUserId: string, video: boolean) => {
       setCallError(null);
+      void soundManager.unlockAudioContext();
       if (callBusyRef.current) return;
+      if (clientSettingsRef.current.mediaE2EE && !supportsWebRTCEncodedTransform()) {
+        setCallError("Media E2EE v4 включено в настройках, но этот браузер не поддерживает WebRTC Encoded Transform.");
+        return;
+      }
       if (incomingCallRef.current && incomingCallRef.current.fromUserId === targetUserId) {
         await acceptCall(video);
         return;
@@ -1896,6 +2033,152 @@ export function useCallManager({
     } catch {}
   }, [camOn, sendSdpRenegotiationOffer]);
 
+  const createDataOnlyPeerConnection = useCallback(async () => {
+    let iceServers: RTCIceServer[] = [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" },
+    ];
+    try {
+      const turn = (await apiFetch("/api/turn")) as { uris?: string[]; username?: string; credential?: string };
+      if (turn.uris?.length) {
+        iceServers = [
+          turn.username
+            ? { urls: turn.uris, username: turn.username, credential: turn.credential }
+            : { urls: turn.uris },
+          { urls: "stun:stun.l.google.com:19302" },
+        ];
+      }
+    } catch {}
+    return new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 2 });
+  }, [apiFetch]);
+
+  const closeGroupP2PFileChannel = useCallback(
+    (notify: boolean, reason?: string) => {
+      const target = fileP2PTargetRef.current;
+      if (notify && target) {
+        sendEncryptedSignal({ kind: "file.p2p.close" }, target.callId, target.userId, target.deviceId);
+      }
+      if (fileP2PPcRef.current) {
+        try {
+          fileP2PPcRef.current.close();
+        } catch {}
+        fileP2PPcRef.current = null;
+      }
+      fileP2PTargetRef.current = null;
+      fileP2PPendingIceRef.current = {};
+      resetP2POnCallCleanup();
+      if (reason) showVoiceNotice(reason);
+    },
+    [resetP2POnCallCleanup, sendEncryptedSignal, showVoiceNotice],
+  );
+
+  /**
+   * Establishes a direct peer-to-peer RTCDataChannel("files") with a specific participant
+   * in an active group voice room without disturbing the Go-SFU audio/video PeerConnection (HC-12).
+   */
+  const ensureGroupP2PFileChannel = useCallback(
+    async (targetUserId: string, targetDeviceId: string): Promise<boolean> => {
+      if (!targetUserId || !targetDeviceId) {
+        setCallError("Выберите участника для прямой P2P передачи файла.");
+        return false;
+      }
+      if (
+        fileDcRef.current?.readyState === "open" &&
+        fileP2PTargetRef.current?.deviceId === targetDeviceId
+      ) {
+        return true;
+      }
+      closeGroupP2PFileChannel(true);
+      const transferCallId = `filep2p-${safeUUID()}`;
+      const pc = await createDataOnlyPeerConnection();
+      fileP2PPcRef.current = pc;
+      fileP2PTargetRef.current = { callId: transferCallId, userId: targetUserId, deviceId: targetDeviceId };
+
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate && fileP2PTargetRef.current?.callId === transferCallId) {
+          sendEncryptedSignal(
+            {
+              kind: "file.p2p.ice",
+              candidate: ev.candidate.candidate,
+              sdpMid: ev.candidate.sdpMid,
+              sdpMLineIndex: ev.candidate.sdpMLineIndex,
+            },
+            transferCallId,
+            targetUserId,
+            targetDeviceId,
+          );
+        }
+      };
+      pc.onconnectionstatechange = () => {
+        if (
+          fileP2PPcRef.current === pc &&
+          (pc.connectionState === "failed" || pc.connectionState === "closed")
+        ) {
+          closeGroupP2PFileChannel(false);
+        }
+      };
+
+      const dc = pc.createDataChannel("files", { ordered: true });
+      fileDcRef.current = dc;
+      setupFileDataChannel(dc);
+
+      const openPromise = new Promise<boolean>((resolve) => {
+        if (dc.readyState === "open") {
+          resolve(true);
+          return;
+        }
+        const timer = window.setTimeout(() => resolve(false), 15_000);
+        const origOnOpen = dc.onopen;
+        dc.onopen = (ev) => {
+          window.clearTimeout(timer);
+          if (typeof origOnOpen === "function") origOnOpen.call(dc, ev);
+          resolve(true);
+        };
+        const origOnClose = dc.onclose;
+        dc.onclose = (ev) => {
+          window.clearTimeout(timer);
+          if (typeof origOnClose === "function") origOnClose.call(dc, ev);
+          resolve(false);
+        };
+      });
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      const sent = sendEncryptedSignal(
+        {
+          kind: "file.p2p.offer",
+          sdp: offer.sdp,
+          sdpType: offer.type,
+          voiceChannelId: activeVoiceChannelIdRef.current || "",
+        },
+        transferCallId,
+        targetUserId,
+        targetDeviceId,
+      );
+      if (!sent) {
+        closeGroupP2PFileChannel(false);
+        setCallError("Не удалось отправить P2P запрос на передачу файла.");
+        return false;
+      }
+
+      const opened = await openPromise;
+      if (!opened) {
+        closeGroupP2PFileChannel(true);
+        setCallError("Не удалось открыть прямой P2P канал с выбранным участником.");
+        return false;
+      }
+      return true;
+    },
+    [
+      closeGroupP2PFileChannel,
+      createDataOnlyPeerConnection,
+      fileDcRef,
+      sendEncryptedSignal,
+      setCallError,
+      setupFileDataChannel,
+    ],
+  );
+
   const handleIncomingCallSignal = useCallback(
     (p: Record<string, unknown>, sess: SessionData) => {
       const epochs = Object.keys(sess.bundle.room_keys).map(Number).sort((a, b) => b - a);
@@ -1922,6 +2205,88 @@ export function useCallManager({
 
       signalQueueRef.current = signalQueueRef.current.then(async () => {
         try {
+          if (decMsg.kind === "file.p2p.offer") {
+            // Direct ephemeral P2P DataChannel for file exchange inside a group voice room (HC-12).
+            const roomChan = String(decMsg.voiceChannelId || "");
+            if (roomChan && activeVoiceChannelIdRef.current && roomChan !== activeVoiceChannelIdRef.current) {
+              sendEncryptedSignal({ kind: "file.p2p.close" }, callId, fromUser, fromDev);
+              return;
+            }
+            if (fileP2PPcRef.current) {
+              try {
+                fileP2PPcRef.current.close();
+              } catch {}
+            }
+            const fpc = await createDataOnlyPeerConnection();
+            fileP2PPcRef.current = fpc;
+            fileP2PTargetRef.current = { callId, userId: fromUser, deviceId: fromDev };
+            fpc.onicecandidate = (ev) => {
+              if (ev.candidate && fileP2PTargetRef.current?.callId === callId) {
+                sendEncryptedSignal(
+                  {
+                    kind: "file.p2p.ice",
+                    candidate: ev.candidate.candidate,
+                    sdpMid: ev.candidate.sdpMid,
+                    sdpMLineIndex: ev.candidate.sdpMLineIndex,
+                  },
+                  callId,
+                  fromUser,
+                  fromDev,
+                );
+              }
+            };
+            fpc.ondatachannel = (ev) => {
+              if (ev.channel.label === "files") {
+                fileDcRef.current = ev.channel;
+                setupFileDataChannel(ev.channel);
+              }
+            };
+            await fpc.setRemoteDescription({ type: (decMsg.sdpType as RTCSdpType) || "offer", sdp: String(decMsg.sdp) });
+            const queued = fileP2PPendingIceRef.current[callId] || [];
+            delete fileP2PPendingIceRef.current[callId];
+            for (const c of queued) {
+              try {
+                await fpc.addIceCandidate(c);
+              } catch {}
+            }
+            const ans = await fpc.createAnswer();
+            await fpc.setLocalDescription(ans);
+            sendEncryptedSignal({ kind: "file.p2p.answer", sdp: ans.sdp, sdpType: ans.type }, callId, fromUser, fromDev);
+            return;
+          }
+          if (decMsg.kind === "file.p2p.answer" && fileP2PTargetRef.current?.callId === callId && fileP2PPcRef.current) {
+            await fileP2PPcRef.current.setRemoteDescription({
+              type: (decMsg.sdpType as RTCSdpType) || "answer",
+              sdp: String(decMsg.sdp),
+            });
+            const queued = fileP2PPendingIceRef.current[callId] || [];
+            delete fileP2PPendingIceRef.current[callId];
+            for (const c of queued) {
+              try {
+                await fileP2PPcRef.current.addIceCandidate(c);
+              } catch {}
+            }
+            return;
+          }
+          if (decMsg.kind === "file.p2p.ice") {
+            const cand: RTCIceCandidateInit = {
+              candidate: String(decMsg.candidate),
+              sdpMid: decMsg.sdpMid as string | null,
+              sdpMLineIndex: decMsg.sdpMLineIndex as number | null,
+            };
+            if (fileP2PTargetRef.current?.callId === callId && fileP2PPcRef.current?.remoteDescription) {
+              await fileP2PPcRef.current.addIceCandidate(cand);
+            } else {
+              if (!fileP2PPendingIceRef.current[callId]) fileP2PPendingIceRef.current[callId] = [];
+              fileP2PPendingIceRef.current[callId].push(cand);
+            }
+            return;
+          }
+          if (decMsg.kind === "file.p2p.close" && fileP2PTargetRef.current?.callId === callId) {
+            closeGroupP2PFileChannel(false);
+            return;
+          }
+
           if (decMsg.kind === "call.offer") {
             const offeredMediaE2EE = decMsg.mediaE2EE === true;
             const offeredMediaE2EEVersion = Number(decMsg.mediaE2EEVersion ?? 0);
@@ -1929,13 +2294,20 @@ export function useCallManager({
               clientSettingsRef.current.mediaE2EE,
               offeredMediaE2EE,
               offeredMediaE2EEVersion,
+              supportsWebRTCEncodedTransform(),
             );
             if (!mediaNegotiation.accepted) {
+              rejectedCallIdsRef.current.add(callId);
               sendEncryptedSignal({ kind: "call.reject", reason: "media_e2ee_unsupported" }, callId, fromUser);
-              if (!pcRef.current) {
-                setCallError(
-                  "Входящий звонок требует дополнительное E2EE v4, которое этот клиент не включил или не поддерживает.",
-                );
+              if (incomingCallRef.current?.callId === callId) {
+                soundManager.stopRingtone();
+                setIncomingCall(null);
+                if (!activeVoiceChannelIdRef.current && !sfuRoomIdRef.current) {
+                  setCallStatus("idle");
+                }
+              }
+              if (!pcRef.current || activeVoiceChannelIdRef.current) {
+                setCallError(describeMediaE2EERejection(mediaNegotiation.reason));
               }
               return;
             }
@@ -1962,6 +2334,9 @@ export function useCallManager({
               return;
             }
             if (!pcRef.current || inVoiceChannel) {
+              // HC-02 fix: clear any stale prior rejection error when presenting a compatible incoming call.
+              setCallError(null);
+              rejectedCallIdsRef.current.delete(callId);
               // Single Active Voice Session Rule: if currently in a voice room, show the incoming
               // direct P2P call notification & ringtone WITHOUT disconnecting from the voice room.
               if (!inVoiceChannel) setCallStatus("ringing");
@@ -2117,6 +2492,16 @@ export function useCallManager({
                 extra.pc.close();
               } catch {}
               extraPeersRef.current.delete(callId);
+            } else if (callId === incomingCallRef.current?.callId && callId !== callIdRef.current) {
+              // HC-02 fix: cancelling an unanswered incoming P2P call must only dismiss the
+              // incoming notification & ringtone — NEVER disconnect an active voice room!
+              rejectedCallIdsRef.current.add(callId);
+              soundManager.stopRingtone();
+              setIncomingCall(null);
+              delete pendingIceRef.current[callId];
+              if (!activeVoiceChannelIdRef.current && !sfuRoomIdRef.current) {
+                setCallStatus("idle");
+              }
             } else {
               cleanupCall(false);
             }
@@ -2129,11 +2514,15 @@ export function useCallManager({
       attachMediaE2EE,
       cleanupCall,
       clientSettingsRef,
+      closeGroupP2PFileChannel,
+      createDataOnlyPeerConnection,
+      fileDcRef,
       flushPendingIce,
       initPeerConnection,
       pruneInactiveRemoteStreams,
       sendEncryptedSignal,
       setCallError,
+      setupFileDataChannel,
     ],
   );
 
@@ -2270,9 +2659,19 @@ export function useCallManager({
     };
   }, [activeVoiceChannelId, localStream, syncVoiceState]);
 
-  const applyDynamicVoiceMediaKey = useCallback((rawKey: Uint8Array, revokeOldKeys: boolean) => {
+  const applyDynamicVoiceMediaKey = useCallback((rawKey: Uint8Array, revokeOldKeys: boolean, epoch = 0) => {
+    if (!mediaE2EEForCallRef.current || rawKey.byteLength !== 32) return;
+    // HC-01 fix: always persist a copy in activeVoiceMediaKeyRef so late worker init
+    // uses the active dynamic key and never reverts to static room key.
+    if (activeVoiceMediaKeyRef.current) {
+      activeVoiceMediaKeyRef.current.key.fill(0);
+    }
+    activeVoiceMediaKeyRef.current = {
+      epoch: epoch || voiceKeyEpochRef.current || 1,
+      key: new Uint8Array(rawKey),
+    };
     const worker = e2eeWorkerRef.current;
-    if (!worker || !mediaE2EEForCallRef.current || rawKey.byteLength !== 32) return;
+    if (!worker) return;
     const requestId = safeUUID();
     mediaE2eeKeyRequestIdRef.current = requestId;
     const mediaKey = deriveSubkey(rawKey, "hc_voice_media_e2ee", MEDIA_E2EE_PROTOCOL_VERSION);
@@ -2286,13 +2685,20 @@ export function useCallManager({
       revokeOldKeys,
     });
     keyBytes.fill(0);
+    workerKeyInitializedRef.current = true;
   }, []);
 
   const joinSfuRoom = useCallback(
     async (channelId: string, video = false, asVoiceChannel = false) => {
       if (callBusyRef.current) return;
+      void soundManager.unlockAudioContext();
+      setCallError(null);
       if (clientSettingsRef.current.sfuEnabled === false) {
         setCallError("SFU-режим отключён в настройках клиента.");
+        return;
+      }
+      if (clientSettingsRef.current.mediaE2EE && !supportsWebRTCEncodedTransform()) {
+        setCallError("Media E2EE v4 включено в настройках, но этот браузер не поддерживает WebRTC Encoded Transform.");
         return;
       }
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
@@ -2442,6 +2848,16 @@ export function useCallManager({
           return next;
         });
 
+        // HC-12: if the target recipient of an active group P2P file transfer left the voice room,
+        // abort cleanly and notify the sender/receiver.
+        if (
+          cid === activeVoiceChannelIdRef.current &&
+          fileP2PTargetRef.current &&
+          !parts.some((p) => p.device_id === fileP2PTargetRef.current?.deviceId)
+        ) {
+          closeGroupP2PFileChannel(false, "Участник покинул голосовую комнату — P2P передача файла остановлена.");
+        }
+
         // Dynamic Media E2EE v4 key rotation whenever membership changes in our active voice room.
         if (cid === activeVoiceChannelIdRef.current && mediaE2EEForCallRef.current) {
           const sess = sessionRef.current;
@@ -2462,7 +2878,7 @@ export function useCallManager({
             if (sortedDevs[0] === sess.deviceId) {
               const nextEpoch = ++voiceKeyEpochRef.current;
               const freshKey = randomBytes(32);
-              applyDynamicVoiceMediaKey(freshKey, removedAny);
+              applyDynamicVoiceMediaKey(freshKey, removedAny, nextEpoch);
               const membersList = membersRef?.current || [];
               for (const p of parts) {
                 if (p.device_id === sess.deviceId) continue;
@@ -2515,7 +2931,7 @@ export function useCallManager({
         try {
           const unsealed = unsealRoomKey(sealedKey, sess.bundle);
           voiceKeyEpochRef.current = epoch;
-          applyDynamicVoiceMediaKey(unsealed, revokeOld);
+          applyDynamicVoiceMediaKey(unsealed, revokeOld, epoch);
           unsealed.fill(0);
         } catch (err) {
           logger.warn("RTC", "Failed to unseal dynamic voice E2EE media key", String(err));
@@ -2540,7 +2956,16 @@ export function useCallManager({
         }
       }
     },
-    [applyDynamicVoiceMediaKey, cleanupCall, membersRef, sessionRef, setCallError, showVoiceNotice, wsRef],
+    [
+      applyDynamicVoiceMediaKey,
+      cleanupCall,
+      closeGroupP2PFileChannel,
+      membersRef,
+      sessionRef,
+      setCallError,
+      showVoiceNotice,
+      wsRef,
+    ],
   );
 
   const handleIncomingSfuEvent = useCallback(
@@ -2642,6 +3067,7 @@ export function useCallManager({
     setStreamAudioPrefs,
     streamStats,
     packetLossPct,
+    audioDiagnostics,
     floatingCall,
     setFloatingCall,
     floatingPos,
@@ -2676,5 +3102,7 @@ export function useCallManager({
     handleIncomingVoiceEvent,
     handleIncomingSfuEvent,
     handleIncomingCallSignal,
+    ensureGroupP2PFileChannel,
+    closeGroupP2PFileChannel,
   };
 }

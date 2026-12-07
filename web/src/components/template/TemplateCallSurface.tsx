@@ -4,14 +4,19 @@ import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Member } from "@/lib/chat-types";
 import type { Channel, VoiceParticipant } from "@/lib/app-types";
-import type { IncomingCallState, StreamStatsState } from "@/hooks/useCallManager";
+import type {
+  CallAudioDiagnostics,
+  IncomingCallState,
+  StreamStatsState,
+} from "@/hooks/useCallManager";
 import type { P2PTransferState } from "@/hooks/useP2PFileTransfer";
+import { soundManager } from "@/lib/sound";
 import { TemplateAvatar, memberDisplayName } from "./TemplateAvatar";
 import { TIcon } from "./TemplateIcons";
 
 function StreamVideo({
   stream,
-  muted = false,
+  muted = true,
   mirror = false,
   onClick,
 }: {
@@ -25,8 +30,9 @@ function StreamVideo({
     const el = ref.current;
     if (!el) return;
     if (el.srcObject !== stream) el.srcObject = stream;
+    el.muted = muted;
     el.play().catch(() => {});
-  }, [stream]);
+  }, [stream, muted]);
   return (
     <video
       ref={ref}
@@ -47,24 +53,69 @@ function StreamVideo({
 }
 
 function RemoteAudioElement({
+  streamId,
   stream,
   muted,
   volume,
+  registerElement,
+  onPlaybackState,
 }: {
+  streamId: string;
   stream: MediaStream;
   muted: boolean;
   volume: number;
+  registerElement: (id: string, el: HTMLAudioElement | null) => void;
+  onPlaybackState: (id: string, state: "playing" | "blocked" | "paused") => void;
 }) {
   const ref = useRef<HTMLAudioElement | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    registerElement(streamId, el);
+    return () => registerElement(streamId, null);
+  }, [registerElement, streamId]);
+
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
     if (el.srcObject !== stream) el.srcObject = stream;
     el.muted = muted;
     el.volume = Math.max(0, Math.min(1, volume));
-    el.play().catch(() => {});
-  }, [stream, muted, volume]);
-  return <audio ref={ref} autoPlay playsInline hidden />;
+    const onPlaying = () => onPlaybackState(streamId, "playing");
+    const onPause = () => {
+      if (!muted) onPlaybackState(streamId, "paused");
+    };
+    el.addEventListener("playing", onPlaying);
+    el.addEventListener("pause", onPause);
+
+    const attemptPlay = () => {
+      const p = el.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          onPlaybackState(streamId, "playing");
+        }).catch(() => {
+          onPlaybackState(streamId, "blocked");
+        });
+      }
+    };
+    attemptPlay();
+    stream.addEventListener("addtrack", attemptPlay);
+    return () => {
+      el.removeEventListener("playing", onPlaying);
+      el.removeEventListener("pause", onPause);
+      stream.removeEventListener("addtrack", attemptPlay);
+    };
+  }, [streamId, stream, muted, volume, onPlaybackState]);
+
+  return (
+    <audio
+      ref={ref}
+      autoPlay
+      playsInline
+      aria-hidden="true"
+      data-remote-audio={streamId}
+      style={{ position: "fixed", width: 0, height: 0, opacity: 0, pointerEvents: "none" }}
+    />
+  );
 }
 
 export interface TemplateCallSurfaceProps {
@@ -90,6 +141,7 @@ export interface TemplateCallSurfaceProps {
   streamAudioPrefs: Record<string, { volume: number; muted: boolean }>;
   streamStats: StreamStatsState;
   packetLossPct: number;
+  audioDiagnostics?: CallAudioDiagnostics;
   inlineDock: boolean;
   detached: boolean;
   onToggleDetached: () => void;
@@ -102,7 +154,8 @@ export interface TemplateCallSurfaceProps {
   onOpenStreamSettings: () => void;
   onFinish: () => void;
   onFullscreenStream: (stream: MediaStream) => void;
-  // Direct P2P file transfer
+  // Direct P2P file transfer (DM + explicit participant in group voice room)
+  p2pStatus?: string | null;
   p2pSendProgress: P2PTransferState | null;
   p2pRecvProgress: P2PTransferState | null;
   p2pPendingOffer?: { id: string; name: string; size: number } | null;
@@ -110,6 +163,7 @@ export interface TemplateCallSurfaceProps {
   onP2PDecision?: (accept: boolean) => void;
   onRemoveP2PFile?: (fileId: string) => void;
   onSendP2PFile: (file: File) => void;
+  onSendGroupP2PFile?: (targetUserId: string, targetDeviceId: string, file: File) => Promise<void>;
   onCancelP2P: () => void;
   // Incoming P2P call
   incomingCall: IncomingCallState | null;
@@ -140,6 +194,7 @@ export function TemplateCallSurface({
   streamAudioPrefs,
   streamStats,
   packetLossPct,
+  audioDiagnostics,
   inlineDock,
   detached,
   onToggleDetached,
@@ -152,6 +207,7 @@ export function TemplateCallSurface({
   onOpenStreamSettings,
   onFinish,
   onFullscreenStream,
+  p2pStatus = null,
   p2pSendProgress,
   p2pRecvProgress,
   p2pPendingOffer,
@@ -159,6 +215,7 @@ export function TemplateCallSurface({
   onP2PDecision,
   onRemoveP2PFile,
   onSendP2PFile,
+  onSendGroupP2PFile,
   onCancelP2P,
   incomingCall,
   onAcceptIncoming,
@@ -167,10 +224,50 @@ export function TemplateCallSurface({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [transferOpen, setTransferOpen] = useState(false);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [selectedRecipientDeviceId, setSelectedRecipientDeviceId] = useState<string>("");
+  const [sendingGroupFiles, setSendingGroupFiles] = useState(false);
+  const [playbackByStream, setPlaybackByStream] = useState<Record<string, "playing" | "blocked" | "paused">>({});
+  const audioElementsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   const [portalReady, setPortalReady] = useState(false);
   useEffect(() => {
     setPortalReady(true);
   }, []);
+
+  const registerAudioElement = React.useCallback((id: string, el: HTMLAudioElement | null) => {
+    if (el) audioElementsRef.current.set(id, el);
+    else audioElementsRef.current.delete(id);
+  }, []);
+
+  const handleAudioPlaybackState = React.useCallback(
+    (id: string, state: "playing" | "blocked" | "paused") => {
+      setPlaybackByStream((prev) => (prev[id] === state ? prev : { ...prev, [id]: state }));
+    },
+    [],
+  );
+
+  // Prune playback state for removed streams
+  useEffect(() => {
+    const activeIds = new Set(remoteStreams.map((r) => r.id));
+    setPlaybackByStream((prev) => {
+      let changed = false;
+      const next: Record<string, "playing" | "blocked" | "paused"> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (activeIds.has(k)) next[k] = v;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [remoteStreams]);
+
+  const handleUnlockAudio = () => {
+    void soundManager.unlockAudioContext();
+    audioElementsRef.current.forEach((el, id) => {
+      el.muted = deafened || Boolean(streamAudioPrefs[id]?.muted);
+      el.play()
+        .then(() => handleAudioPlaybackState(id, "playing"))
+        .catch(() => handleAudioPlaybackState(id, "blocked"));
+    });
+  };
   const pipDialogRef = useRef<HTMLDialogElement | null>(null);
   const transferDialogRef = useRef<HTMLDialogElement | null>(null);
   const transferInputRef = useRef<HTMLInputElement | null>(null);
@@ -308,9 +405,73 @@ export function TemplateCallSurface({
       ? "Вызов…"
       : iceState === "connected" || iceState === "completed"
         ? "На связи"
-        : iceState === "checking"
-          ? "Подключение…"
-          : "На связи";
+        : iceState === "disconnected"
+          ? "Переподключение…"
+          : iceState === "failed"
+            ? "Нет связи (ICE)"
+            : "Подключение…";
+
+  const otherVoiceParticipants = isVoiceRoom
+    ? voiceParticipants.filter((p) => !selfMember || p.user_id !== selfMember.user_id)
+    : [];
+
+  useEffect(() => {
+    if (!isVoiceRoom) return;
+    if (otherVoiceParticipants.length === 0) {
+      if (selectedRecipientDeviceId) setSelectedRecipientDeviceId("");
+      return;
+    }
+    if (!otherVoiceParticipants.some((p) => p.device_id === selectedRecipientDeviceId)) {
+      setSelectedRecipientDeviceId(otherVoiceParticipants[0].device_id);
+    }
+  }, [isVoiceRoom, otherVoiceParticipants, selectedRecipientDeviceId]);
+
+  const anyAudioBlocked =
+    !deafened &&
+    remoteStreams.length > 0 &&
+    Object.values(playbackByStream).some((st) => st === "blocked");
+
+  const remotePeersPresent = isVoiceRoom ? otherVoiceParticipants.length > 0 : callStatus === "connected";
+  const audioDiagnosticNotice: { kind: "blocked" | "warn" | "info"; text: string } | null = (() => {
+    if (callStatus !== "connected") return null;
+    if (anyAudioBlocked) {
+      return {
+        kind: "blocked",
+        text: "Браузер заблокировал воспроизведение звука собеседников.",
+      };
+    }
+    if (deafened) {
+      return { kind: "info", text: "Звук отключён вами (режим «Без звука»)." };
+    }
+    if (audioDiagnostics && audioDiagnostics.e2eeDecryptFailures > 0) {
+      return {
+        kind: "warn",
+        text: `Ошибки расшифровки Media E2EE (${audioDiagnostics.e2eeDecryptFailures}) — ожидание синхронизации ключа.`,
+      };
+    }
+    if (iceState === "disconnected" || iceState === "failed") {
+      return {
+        kind: "warn",
+        text:
+          iceState === "failed"
+            ? "Сетевое соединение ICE не установлено — звук недоступен."
+            : "Связь временно прервана — переподключение ICE…",
+      };
+    }
+    if (
+      remotePeersPresent &&
+      elapsedSec >= 4 &&
+      audioDiagnostics &&
+      audioDiagnostics.inboundAudioPackets === 0 &&
+      (iceState === "connected" || iceState === "completed")
+    ) {
+      return {
+        kind: "warn",
+        text: "Нет входящих аудиопакетов от собеседника (возможно, микрофон отключён или заблокирован RTP).",
+      };
+    }
+    return null;
+  })();
 
   const surfaceContent = (
     <section id="call-surface" className="modal">
@@ -541,21 +702,19 @@ export function TemplateCallSurface({
             <span>Экран</span>
           </button>
 
-          {!isVoiceRoom && (
-            <button
-              type="button"
-              className="call-action"
-              id="call-transfer"
-              aria-label="Передача файлов P2P"
-              title="Передача файлов P2P"
-              onClick={() => setTransferOpen(true)}
-            >
-              <span className="call-key">
-                <TIcon id="clip" />
-              </span>
-              <span>Файлы</span>
-            </button>
-          )}
+          <button
+            type="button"
+            className="call-action"
+            id="call-transfer"
+            aria-label="Передача файлов P2P"
+            title="Передача файлов P2P"
+            onClick={() => setTransferOpen(true)}
+          >
+            <span className="call-key">
+              <TIcon id="clip" />
+            </span>
+            <span>Файлы</span>
+          </button>
 
           <button
             type="button"
@@ -595,6 +754,44 @@ export function TemplateCallSurface({
             <span>{isVoiceRoom ? "Выйти" : "Завершить"}</span>
           </button>
         </div>
+        {audioDiagnosticNotice && (
+          <div
+            id="call-audio-diagnostic"
+            role="status"
+            aria-live="polite"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "8px",
+              padding: "6px 10px",
+              borderRadius: "8px",
+              fontSize: "12px",
+              background:
+                audioDiagnosticNotice.kind === "blocked" || audioDiagnosticNotice.kind === "warn"
+                  ? "rgba(220, 120, 60, 0.16)"
+                  : "rgba(255, 255, 255, 0.06)",
+              border:
+                audioDiagnosticNotice.kind === "blocked" || audioDiagnosticNotice.kind === "warn"
+                  ? "1px solid rgba(235, 160, 95, 0.35)"
+                  : "1px solid rgba(255, 255, 255, 0.08)",
+              color: "#f0f0f0",
+            }}
+          >
+            <span>{audioDiagnosticNotice.text}</span>
+            {audioDiagnosticNotice.kind === "blocked" && (
+              <button
+                type="button"
+                id="call-unlock-audio"
+                className="primary"
+                style={{ flexShrink: 0, padding: "4px 10px", fontSize: "12px" }}
+                onClick={handleUnlockAudio}
+              >
+                Включить звук
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       <footer className="modal-foot">
@@ -602,6 +799,9 @@ export function TemplateCallSurface({
           {mediaE2eeActive
             ? "Media E2EE v4 активно"
             : "DTLS-SRTP шифрование"}
+          {audioDiagnostics && audioDiagnostics.inboundAudioPackets > 0
+            ? ` · RTP ↑${audioDiagnostics.outboundAudioPackets}/↓${audioDiagnostics.inboundAudioPackets}`
+            : ""}
           {packetLossPct > 0 ? ` · потери ${packetLossPct}%` : ""}
         </p>
         <div className="actions">
@@ -713,6 +913,39 @@ export function TemplateCallSurface({
             </button>
           </header>
           <div className="modal-body transfer-body">
+            {isVoiceRoom ? (
+              <div style={{ marginBottom: "8px" }}>
+                <label className="field" style={{ gap: "4px" }}>
+                  <span>Получатель (прямой P2P одному участнику)</span>
+                  {otherVoiceParticipants.length === 0 ? (
+                    <p className="empty" style={{ margin: "2px 0 0" }}>
+                      В голосовой комнате пока нет других участников для отправки файла.
+                    </p>
+                  ) : (
+                    <select
+                      id="transfer-recipient"
+                      className="control-select"
+                      aria-label="Получатель P2P файла"
+                      value={selectedRecipientDeviceId}
+                      onChange={(e) => setSelectedRecipientDeviceId(e.target.value)}
+                    >
+                      {otherVoiceParticipants.map((p) => {
+                        const mem = members.find((m) => m.user_id === p.user_id);
+                        return (
+                          <option key={p.device_id} value={p.device_id}>
+                            {memberDisplayName(mem, p.user_id.slice(0, 8))}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  )}
+                </label>
+              </div>
+            ) : (
+              <p style={{ margin: "0 0 8px", fontSize: "12px", color: "var(--sub)" }}>
+                Получатель: <strong>{memberDisplayName(peerMember, "Собеседник")}</strong>
+              </p>
+            )}
             <input
               ref={transferInputRef}
               id="transfer-input"
@@ -758,7 +991,7 @@ export function TemplateCallSurface({
                 </div>
               ))}
               {selectedFiles.length === 0 && !p2pSendProgress && !p2pRecvProgress && !p2pPendingOffer && p2pReceivedFiles.length === 0 && (
-                <p className="empty">Выберите файлы для прямой отправки собеседнику.</p>
+                <p className="empty">Выберите файлы для прямой отправки выбранному участнику.</p>
               )}
             </div>
             {(p2pSendProgress || p2pRecvProgress) && (
@@ -774,6 +1007,11 @@ export function TemplateCallSurface({
                     : `Приём ${p2pRecvProgress?.name}: ${p2pRecvProgress?.pct}%`}
                 </p>
               </>
+            )}
+            {p2pStatus && !p2pSendProgress && !p2pRecvProgress && (
+              <p id="transfer-status" role="status" style={{ fontSize: "12px", color: "var(--sub)", margin: "6px 0 0" }}>
+                {p2pStatus}
+              </p>
             )}
           </div>
           <footer className="modal-foot">
@@ -796,13 +1034,31 @@ export function TemplateCallSurface({
                 type="button"
                 className="primary"
                 id="transfer-send"
-                disabled={selectedFiles.length === 0}
-                onClick={() => {
-                  for (const f of selectedFiles) onSendP2PFile(f);
+                disabled={
+                  sendingGroupFiles ||
+                  selectedFiles.length === 0 ||
+                  (isVoiceRoom && !otherVoiceParticipants.some((p) => p.device_id === selectedRecipientDeviceId))
+                }
+                onClick={async () => {
+                  const filesToSend = [...selectedFiles];
                   setSelectedFiles([]);
+                  if (isVoiceRoom) {
+                    const target = otherVoiceParticipants.find((p) => p.device_id === selectedRecipientDeviceId);
+                    if (!target || !onSendGroupP2PFile) return;
+                    setSendingGroupFiles(true);
+                    try {
+                      for (const f of filesToSend) {
+                        await onSendGroupP2PFile(target.user_id, target.device_id, f);
+                      }
+                    } finally {
+                      setSendingGroupFiles(false);
+                    }
+                  } else {
+                    for (const f of filesToSend) onSendP2PFile(f);
+                  }
                 }}
               >
-                Отправить
+                {sendingGroupFiles ? "Подключение…" : "Отправить"}
               </button>
             </div>
           </footer>
@@ -820,9 +1076,12 @@ export function TemplateCallSurface({
           return (
             <RemoteAudioElement
               key={`audio-${rs.id}`}
+              streamId={rs.id}
               stream={rs.stream}
               muted={deafened || Boolean(pref?.muted)}
               volume={pref?.volume ?? 1}
+              registerElement={registerAudioElement}
+              onPlaybackState={handleAudioPlaybackState}
             />
           );
         })}
