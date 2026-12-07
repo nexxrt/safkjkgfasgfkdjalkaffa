@@ -61,6 +61,10 @@ func (s *Server) handleGetKanban(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateKanban(w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(ctxUserID).(string)
+	if _, perms, ok := s.currentUserPermissions(r); !ok || !perms.CanManageKanban {
+		writeErr(w, http.StatusForbidden, "permission denied: can_manage_kanban")
+		return
+	}
 	var req struct {
 		Title       string                      `json:"title"`
 		Description string                      `json:"description"`
@@ -97,6 +101,10 @@ func (s *Server) handleCreateKanban(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateKanban(w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(ctxUserID).(string)
+	if _, perms, ok := s.currentUserPermissions(r); !ok || !perms.CanManageKanban {
+		writeErr(w, http.StatusForbidden, "permission denied: can_manage_kanban")
+		return
+	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	var req struct {
 		Title       *string                      `json:"title"`
@@ -137,6 +145,10 @@ func (s *Server) handleUpdateKanban(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteKanban(w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(ctxUserID).(string)
+	if _, perms, ok := s.currentUserPermissions(r); !ok || !perms.CanManageKanban {
+		writeErr(w, http.StatusForbidden, "permission denied: can_manage_kanban")
+		return
+	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	if err := s.kanban.DeleteTask(userID, id); err != nil {
 		writeKanbanServiceError(w, err)
@@ -157,6 +169,10 @@ func (s *Server) handleListKanbanComments(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleCreateKanbanComment(w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(ctxUserID).(string)
+	if _, perms, ok := s.currentUserPermissions(r); !ok || !perms.CanManageKanban {
+		writeErr(w, http.StatusForbidden, "permission denied: can_manage_kanban")
+		return
+	}
 	taskID := strings.TrimSpace(r.PathValue("id"))
 	var req struct {
 		Body string `json:"body"`

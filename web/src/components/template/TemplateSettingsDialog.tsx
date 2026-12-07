@@ -6,6 +6,7 @@ import type { ClientSettings } from "@/components/SettingsModal";
 import type { TelemetryPoint } from "@/components/ServerMonitorModal";
 import type { ServerMetricsState } from "@/hooks/useWebSocketConnection";
 import type { AdminChannelOption, AdminMemberOption } from "@/lib/mcp-admin";
+import type { UserPermissions } from "@/lib/chat-types";
 import { fetchActiveDevices, type ActiveDevice } from "@/lib/device-sessions";
 import { logger, type LogLevel } from "@/lib/logger";
 import { formatPttKeyLabel } from "@/lib/push-to-talk";
@@ -220,8 +221,11 @@ export function TemplateSettingsDialog({
   const [revokingId, setRevokingId] = useState("");
   const [reissuing, setReissuing] = useState(false);
 
-  // Admin MCP sub-tab (keys / bots / server files)
-  const [mcpSubTab, setMcpSubTab] = useState<"keys" | "bots" | "files">("keys");
+  // Admin MCP sub-tab (keys / bots / server files / user permissions)
+  const [mcpSubTab, setMcpSubTab] = useState<"keys" | "bots" | "files" | "users">("keys");
+  const [selectedPermUserId, setSelectedPermUserId] = useState<string>("");
+  const [permSaving, setPermSaving] = useState(false);
+  const [permStatusMsg, setPermStatusMsg] = useState<string | null>(null);
   const [serverFiles, setServerFiles] = useState<
     Array<{ blob_id: string; uploader_user_id: string; size: number; created_at: number }>
   >([]);
@@ -994,6 +998,15 @@ export function TemplateSettingsDialog({
                     >
                       Файлы сервера
                     </button>
+                    <button
+                      type="button"
+                      className="filter-pill"
+                      data-testid="admin-subtab-permissions"
+                      aria-pressed={mcpSubTab === "users"}
+                      onClick={() => setMcpSubTab("users")}
+                    >
+                      Права пользователей
+                    </button>
                   </div>
 
                   {mcpSubTab === "keys" && token && (
@@ -1061,6 +1074,147 @@ export function TemplateSettingsDialog({
                           </div>
                         ))
                       )}
+                    </div>
+                  )}
+
+                  {mcpSubTab === "users" && token && (
+                    <div className="settings-card" data-testid="admin-user-permissions-panel">
+                      <strong style={{ fontSize: "13px", display: "block", marginBottom: "8px" }}>
+                        Настройка прав пользователей
+                      </strong>
+                      {(() => {
+                        const humanMembers = members.filter((m) => !m.is_bot);
+                        const activeTarget =
+                          humanMembers.find((m) => m.user_id === selectedPermUserId) ||
+                          humanMembers.find((m) => m.user_id !== userId) ||
+                          humanMembers[0];
+                        if (!activeTarget) {
+                          return <p style={{ fontSize: "12px", opacity: 0.7 }}>Нет пользователей для настройки.</p>;
+                        }
+                        const isTargetAdmin = activeTarget.role === "admin";
+                        const perms: UserPermissions = activeTarget.permissions || {
+                          can_create_channels: isTargetAdmin,
+                          can_delete_any_messages: isTargetAdmin,
+                          can_edit_own_messages: true,
+                          can_delete_own_messages: true,
+                          can_pin_messages: true,
+                          can_upload_files: true,
+                          can_manage_kanban: true,
+                          can_use_whiteboard: true,
+                          can_use_voice: true,
+                          can_use_p2p_calls: true,
+                          can_trigger_fx: true,
+                          can_use_shared_media: true,
+                          can_install_client_plugins: true,
+                        };
+                        const PERM_ITEMS: Array<{ key: keyof UserPermissions; label: string; desc: string }> = [
+                          { key: "can_create_channels", label: "Создание каналов", desc: "Может создавать текстовые и голосовые каналы" },
+                          { key: "can_delete_any_messages", label: "Удаление чужих сообщений", desc: "Права модератора в доступных каналах" },
+                          { key: "can_edit_own_messages", label: "Редактирование своих сообщений", desc: "Изменение отправленных сообщений" },
+                          { key: "can_delete_own_messages", label: "Удаление своих сообщений", desc: "Удаление собственных сообщений" },
+                          { key: "can_pin_messages", label: "Закрепление сообщений", desc: "Закрепление и открепление в каналах" },
+                          { key: "can_upload_files", label: "Загрузка файлов", desc: "Отправка зашифрованных вложений на сервер" },
+                          { key: "can_manage_kanban", label: "Управление Kanban", desc: "Создание, редактирование и удаление задач" },
+                          { key: "can_use_whiteboard", label: "Интерактивная доска", desc: "Рисование и правка элементов доски" },
+                          { key: "can_use_voice", label: "Голосовые каналы (SFU)", desc: "Вход в голосовые комнаты (отзыв сразу отключает)" },
+                          { key: "can_use_p2p_calls", label: "Личные звонки P2P", desc: "Исходящие и входящие звонки 1-на-1" },
+                          { key: "can_trigger_fx", label: "Эффекты и Soundpad", desc: "Слэш-эффекты и воспроизведение/загрузка звуков" },
+                          { key: "can_use_shared_media", label: "Общий медиа-плеер", desc: "Загрузка и синхронизация видео/аудио" },
+                          { key: "can_install_client_plugins", label: "Локальные клиентские плагины", desc: "Установка личных client-плагинов на свой клиент" },
+                        ];
+                        const patchUserPerms = async (body: Record<string, unknown>) => {
+                          setPermSaving(true);
+                          setPermStatusMsg(null);
+                          try {
+                            const res = await fetch(
+                              `/api/admin/users/${encodeURIComponent(activeTarget.user_id)}/permissions`,
+                              {
+                                method: "PATCH",
+                                headers: {
+                                  Authorization: `Bearer ${token}`,
+                                  "Content-Type": "application/json",
+                                },
+                                body: JSON.stringify(body),
+                              },
+                            );
+                            if (!res.ok) {
+                              const errData = await res.json().catch(() => ({}));
+                              setPermStatusMsg(String(errData.error || `Ошибка ${res.status}`));
+                            } else {
+                              setPermStatusMsg("Права сохранены");
+                              markSaved();
+                              await onMembersChanged?.();
+                            }
+                          } catch {
+                            setPermStatusMsg("Ошибка сети при сохранении прав");
+                          } finally {
+                            setPermSaving(false);
+                          }
+                        };
+                        return (
+                          <div style={{ display: "grid", gap: "10px" }}>
+                            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
+                              <select
+                                className="control-select"
+                                aria-label="Выбор пользователя для настройки прав"
+                                value={activeTarget.user_id}
+                                onChange={(e) => {
+                                  setSelectedPermUserId(e.target.value);
+                                  setPermStatusMsg(null);
+                                }}
+                                style={{ flex: "1 1 180px" }}
+                              >
+                                {humanMembers.map((m) => (
+                                  <option key={m.user_id} value={m.user_id}>
+                                    {m.display_name || m.username} (@{m.username}) · {m.role === "admin" ? "Админ" : "Участник"}
+                                  </option>
+                                ))}
+                              </select>
+                              <select
+                                className="control-select"
+                                aria-label="Роль пользователя"
+                                value={activeTarget.role}
+                                disabled={permSaving || activeTarget.user_id === userId}
+                                onChange={(e) => void patchUserPerms({ role: e.target.value })}
+                                style={{ width: "145px" }}
+                              >
+                                <option value="member">Участник</option>
+                                <option value="admin">Администратор</option>
+                              </select>
+                            </div>
+                            {isTargetAdmin && (
+                              <p style={{ fontSize: "11.5px", color: "var(--sub)", margin: 0 }}>
+                                Администратор автоматически обладает всеми правами. Чтобы настроить права точечно, выберите роль «Участник».
+                              </p>
+                            )}
+                            <div style={{ display: "grid", gap: "6px" }}>
+                              {PERM_ITEMS.map((item) => (
+                                <label
+                                  key={item.key}
+                                  className="settings-row"
+                                  style={{ cursor: isTargetAdmin ? "default" : "pointer", opacity: isTargetAdmin ? 0.65 : 1 }}
+                                >
+                                  <div>
+                                    <strong style={{ fontSize: "12.5px", display: "block" }}>{item.label}</strong>
+                                    <span style={{ fontSize: "11px", color: "var(--sub)" }}>{item.desc}</span>
+                                  </div>
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(perms[item.key])}
+                                    disabled={permSaving || isTargetAdmin}
+                                    onChange={(e) =>
+                                      void patchUserPerms({ permissions: { [item.key]: e.target.checked } })
+                                    }
+                                  />
+                                </label>
+                              ))}
+                            </div>
+                            {permStatusMsg && (
+                              <p style={{ fontSize: "11.5px", color: "#78cdb3", margin: 0 }}>{permStatusMsg}</p>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
                 </section>

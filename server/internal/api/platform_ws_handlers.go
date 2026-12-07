@@ -200,6 +200,10 @@ func (s *Server) handleListSoundpad(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUploadSoundpad(w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(ctxUserID).(string)
+	if _, perms, ok := s.currentUserPermissions(r); !ok || !perms.CanTriggerFX {
+		writeErr(w, http.StatusForbidden, "permission denied: can_trigger_fx")
+		return
+	}
 	if s.modules != nil {
 		if st, err := s.modules.Get(modules.BuiltinSoundpadID); err == nil {
 			if allow, ok := st.Settings["allow_custom_uploads"].(bool); ok && !allow {

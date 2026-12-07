@@ -43,6 +43,10 @@ func validBlobID(value string) bool {
 
 func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(ctxUserID).(string)
+	if _, perms, ok := s.currentUserPermissions(r); !ok || !perms.CanUploadFiles {
+		writeErr(w, http.StatusForbidden, "permission denied: can_upload_files")
+		return
+	}
 	var req struct {
 		Size       int64 `json:"size"`
 		ChunkCount int   `json:"chunk_count"`

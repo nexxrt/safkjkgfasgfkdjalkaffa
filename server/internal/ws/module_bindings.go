@@ -21,6 +21,9 @@ func RegisterWhiteboardWSModule(h *Hub) {
 		return
 	}
 	h.RegisterModuleWSHandler(wsModuleWhiteboardID, "board.draw", func(hub *Hub, c *Client, _ string, payload json.RawMessage) {
+		if _, perms, active := hub.liveClientAccess(c); !active || !perms.CanUseWhiteboard {
+			return
+		}
 		var p map[string]any
 		if err := json.Unmarshal(payload, &p); err != nil {
 			return
@@ -34,6 +37,9 @@ func RegisterWhiteboardWSModule(h *Hub) {
 	})
 
 	h.RegisterModuleWSHandler(wsModuleWhiteboardID, "board.clear", func(hub *Hub, c *Client, _ string, payload json.RawMessage) {
+		if _, perms, active := hub.liveClientAccess(c); !active || !perms.CanUseWhiteboard {
+			return
+		}
 		var p map[string]any
 		if err := json.Unmarshal(payload, &p); err != nil || p == nil {
 			return
@@ -47,6 +53,9 @@ func RegisterWhiteboardWSModule(h *Hub) {
 	})
 
 	h.RegisterModuleWSHandler(wsModuleWhiteboardID, "wb.upsert", func(hub *Hub, c *Client, _ string, payload json.RawMessage) {
+		if _, perms, active := hub.liveClientAccess(c); !active || !perms.CanUseWhiteboard {
+			return
+		}
 		var p struct {
 			ID       string          `json:"id"`
 			BoardID  string          `json:"board_id"`
@@ -104,6 +113,9 @@ func RegisterWhiteboardWSModule(h *Hub) {
 	})
 
 	h.RegisterModuleWSHandler(wsModuleWhiteboardID, "wb.delete", func(hub *Hub, c *Client, _ string, payload json.RawMessage) {
+		if _, perms, active := hub.liveClientAccess(c); !active || !perms.CanUseWhiteboard {
+			return
+		}
 		var p struct {
 			ID      string `json:"id"`
 			BoardID string `json:"board_id"`
@@ -121,6 +133,9 @@ func RegisterWhiteboardWSModule(h *Hub) {
 	})
 
 	h.RegisterModuleWSHandler(wsModuleWhiteboardID, "wb.clear", func(hub *Hub, c *Client, _ string, payload json.RawMessage) {
+		if _, perms, active := hub.liveClientAccess(c); !active || !perms.CanUseWhiteboard {
+			return
+		}
 		var p struct {
 			BoardID string `json:"board_id"`
 		}
@@ -162,6 +177,9 @@ func RegisterSoundpadWSModule(h *Hub) {
 		return
 	}
 	h.RegisterModuleWSHandler(wsModuleSoundpadID, "soundpad.trigger", func(hub *Hub, c *Client, _ string, payload json.RawMessage) {
+		if _, perms, active := hub.liveClientAccess(c); !active || !perms.CanTriggerFX {
+			return
+		}
 		var p struct {
 			Effect    string `json:"effect"`
 			ChannelID string `json:"channel_id"`

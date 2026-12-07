@@ -26,23 +26,24 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
 		onlineSet[did] = true
 	}
 	type memberDTO struct {
-		UserID          string         `json:"user_id"`
-		Username        string         `json:"username"`
-		DisplayName     string         `json:"display_name"`
-		Bio             string         `json:"bio"`
-		AvatarColor     string         `json:"avatar_color"`
-		AvatarURL       string         `json:"avatar_url"`
-		Role            string         `json:"role"`
-		IsBot           bool           `json:"is_bot"`
-		IdentityPubkey  string         `json:"identity_pubkey"`
-		PQCKEMPubkey    string         `json:"pqc_kem_pubkey,omitempty"`
-		StatusText      string         `json:"status_text"`
-		StatusColor     string         `json:"status_color"`
-		Devices         []store.Device `json:"devices"`
-		OnlineDeviceIDs []string       `json:"online_device_ids"`
-		Online          bool           `json:"online"`
-		Platforms       []string       `json:"platforms"`
-		PresenceStatus  string         `json:"presence_status"`
+		UserID          string                `json:"user_id"`
+		Username        string                `json:"username"`
+		DisplayName     string                `json:"display_name"`
+		Bio             string                `json:"bio"`
+		AvatarColor     string                `json:"avatar_color"`
+		AvatarURL       string                `json:"avatar_url"`
+		Role            string                `json:"role"`
+		IsBot           bool                  `json:"is_bot"`
+		IdentityPubkey  string                `json:"identity_pubkey"`
+		PQCKEMPubkey    string                `json:"pqc_kem_pubkey,omitempty"`
+		StatusText      string                `json:"status_text"`
+		StatusColor     string                `json:"status_color"`
+		Devices         []store.Device        `json:"devices"`
+		OnlineDeviceIDs []string              `json:"online_device_ids"`
+		Online          bool                  `json:"online"`
+		Platforms       []string              `json:"platforms"`
+		PresenceStatus  string                `json:"presence_status"`
+		Permissions     store.UserPermissions `json:"permissions"`
 	}
 	out := make([]memberDTO, 0, len(users))
 	for _, u := range users {
@@ -76,6 +77,7 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
 			Online:          len(onlineDevs) > 0,
 			Platforms:       s.hub.UserPlatforms(u.UserID),
 			PresenceStatus:  s.store.GetUserPresenceStatus(u.UserID),
+			Permissions:     u.Permissions,
 		})
 	}
 	resp := map[string]any{"members": out}
@@ -437,11 +439,119 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
-	role, _ := r.Context().Value(ctxRole).(string)
+func (s *Server) currentUserPermissions(r *http.Request) (string, store.UserPermissions, bool) {
 	userID, _ := r.Context().Value(ctxUserID).(string)
-	if role != "admin" {
+	role, _ := r.Context().Value(ctxRole).(string)
+	if userID == "" {
+		return role, store.DefaultUserPermissions(role), false
+	}
+	u, err := s.store.GetUserByID(userID)
+	if err != nil || u.Disabled {
+		return role, store.DefaultUserPermissions(role), false
+	}
+	return u.Role, u.Permissions, true
+}
+
+func (s *Server) handleGetMyPermissions(w http.ResponseWriter, r *http.Request) {
+	role, perms, ok := s.currentUserPermissions(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"role":        role,
+		"permissions": perms,
+	})
+}
+
+func (s *Server) handleAdminUpdateUserPermissions(w http.ResponseWriter, r *http.Request) {
+	actorID, _ := r.Context().Value(ctxUserID).(string)
+	actorRole, _ := r.Context().Value(ctxRole).(string)
+	if actorRole != "admin" {
 		writeErr(w, http.StatusForbidden, "admin only")
+		return
+	}
+	targetID := strings.TrimSpace(r.PathValue("id"))
+	if targetID == "" {
+		writeErr(w, http.StatusBadRequest, "missing user id")
+		return
+	}
+	var req struct {
+		Role        *string         `json:"role,omitempty"`
+		Permissions map[string]bool `json:"permissions,omitempty"`
+	}
+	if err := decodeJSONBody(w, r, &req, 32*1024); err != nil {
+		writeJSONDecodeError(w, err)
+		return
+	}
+	if req.Role == nil && len(req.Permissions) == 0 {
+		writeErr(w, http.StatusBadRequest, "role or permissions patch required")
+		return
+	}
+	if req.Role != nil {
+		newRole := strings.TrimSpace(*req.Role)
+		if newRole != "admin" && newRole != "member" {
+			writeErr(w, http.StatusBadRequest, "role must be admin or member")
+			return
+		}
+		if err := s.store.UpdateUserRole(targetID, newRole); err != nil {
+			switch {
+			case errors.Is(err, store.ErrNotFound):
+				writeErr(w, http.StatusNotFound, "user not found")
+			case errors.Is(err, store.ErrConflict):
+				writeErr(w, http.StatusConflict, "cannot demote last admin or modify bot role")
+			default:
+				writeErr(w, http.StatusInternalServerError, "db error")
+			}
+			return
+		}
+	}
+	var updated store.User
+	var err error
+	if len(req.Permissions) > 0 {
+		updated, err = s.store.UpdateUserPermissions(targetID, req.Permissions)
+		if err != nil {
+			switch {
+			case errors.Is(err, store.ErrNotFound):
+				writeErr(w, http.StatusNotFound, "user not found")
+			case errors.Is(err, store.ErrConflict):
+				writeErr(w, http.StatusBadRequest, err.Error())
+			default:
+				writeErr(w, http.StatusInternalServerError, "db error")
+			}
+			return
+		}
+	} else {
+		updated, err = s.store.GetUserByID(targetID)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "user not found")
+			return
+		}
+	}
+	if !updated.Permissions.CanUseVoice && s.hub != nil {
+		s.hub.EvictVoiceUser(targetID)
+	}
+	s.auditLog(r, actorID, actorRole, "user.permissions_updated", targetID, "ok", fmt.Sprintf("role=%s", updated.Role))
+	if s.hub != nil {
+		s.hub.BroadcastEvent("user.permissions_updated", map[string]any{
+			"user_id":     targetID,
+			"role":        updated.Role,
+			"permissions": updated.Permissions,
+		}, "")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"user_id":     updated.UserID,
+		"role":        updated.Role,
+		"permissions": updated.Permissions,
+	})
+}
+
+func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
+	role, perms, ok := s.currentUserPermissions(r)
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	if !ok || (role != "admin" && !perms.CanCreateChannels) {
+		writeErr(w, http.StatusForbidden, "permission denied: can_create_channels")
 		return
 	}
 	var req struct {

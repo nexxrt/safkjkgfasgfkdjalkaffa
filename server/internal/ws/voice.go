@@ -143,6 +143,31 @@ func (h *Hub) sendVoiceSnapshot(c *Client) {
 	})
 }
 
+func (h *Hub) EvictVoiceUser(userID string) {
+	if userID == "" {
+		return
+	}
+	h.mu.RLock()
+	var devIDs []string
+	for devID, chID := range h.voiceDeviceRoom {
+		if rm, ok := h.voiceRooms[chID]; ok {
+			if p, exists := rm[devID]; exists && p.UserID == userID {
+				devIDs = append(devIDs, devID)
+			}
+		}
+	}
+	h.mu.RUnlock()
+	for _, devID := range devIDs {
+		h.removeDeviceFromVoice(devID)
+		if h.sfu != nil {
+			h.sfu.RemoveDevice(devID)
+		}
+		h.SendToDevice(devID, "voice.evicted", map[string]any{
+			"reason": "permission_revoked",
+		})
+	}
+}
+
 func (h *Hub) broadcastVoiceRoomUpdate(channelID string) {
 	h.mu.RLock()
 	parts := h.snapshotVoiceParticipantsLocked(channelID)
@@ -169,11 +194,11 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 		})
 		return
 	}
-	liveRole, active := h.liveClientRole(c)
-	if !active {
+	liveRole, perms, active := h.liveClientAccess(c)
+	if !active || !perms.CanUseVoice {
 		h.SendToDevice(c.DeviceID, "voice.error", map[string]any{
 			"channel_id": channelID,
-			"error":      "channel access denied",
+			"error":      "voice permission denied",
 		})
 		return
 	}

@@ -999,23 +999,29 @@ func (h *Hub) DisconnectAllMCPClients() {
 // liveClientRole resolves the user's current role and active status from SQLite
 // so demoted or disabled users cannot exercise stale WebSocket handshake privileges.
 func (h *Hub) liveClientRole(c *Client) (string, bool) {
+	role, _, active := h.liveClientAccess(c)
+	return role, active
+}
+
+// liveClientAccess resolves the user's current role, granular permissions, and active status live from SQLite.
+func (h *Hub) liveClientAccess(c *Client) (string, store.UserPermissions, bool) {
 	if c == nil {
-		return "", false
+		return "", store.UserPermissions{}, false
 	}
 	if h.store == nil {
-		return c.Role, true
+		return c.Role, store.DefaultUserPermissions(c.Role), true
 	}
 	u, err := h.store.GetUserByID(c.UserID)
 	if err == nil {
 		if u.Disabled {
-			return "", false
+			return "", store.UserPermissions{}, false
 		}
-		return u.Role, true
+		return u.Role, u.Permissions, true
 	}
 	if errors.Is(err, store.ErrNotFound) {
-		return c.Role, true
+		return c.Role, store.DefaultUserPermissions(c.Role), true
 	}
-	return "", false
+	return "", store.UserPermissions{}, false
 }
 
 func (h *Hub) BroadcastEvent(eventType string, payload any, excludeDeviceID string) {
@@ -1414,6 +1420,8 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			ExpiresAt  *int64 `json:"expires_at,omitempty"`
 			Silent     bool   `json:"silent,omitempty"`
 			HasFile    bool   `json:"has_file,omitempty"`
+			IsSystem   bool   `json:"is_system,omitempty"`
+			SystemType string `json:"system_type,omitempty"`
 		}
 		requestID := env.ID
 		if !validWSID(requestID) {
@@ -1435,26 +1443,54 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			return
 		}
 		now := time.Now().Unix()
-		msg := store.Message{
-			MessageID:      p.MessageID,
-			ChannelID:      p.ChannelID,
-			SenderUserID:   c.UserID,
-			SenderDeviceID: c.DeviceID,
-			KeyEpoch:       p.KeyEpoch,
-			Ciphertext:     p.Ciphertext,
-			Nonce:          p.Nonce,
-			CreatedAt:      now,
-			HasFile:        p.HasFile,
-			ExpiresAt:      p.ExpiresAt,
-		}
-		liveRole, active := h.liveClientRole(c)
+		liveRole, _, active := h.liveClientAccess(c)
 		if !active {
 			if requestID != "" {
 				h.sendRaw(c, Envelope{Type: "msg.rejected", ID: requestID, TS: time.Now().Unix(), Payload: json.RawMessage(`{"reason":"forbidden"}`)})
 			}
 			return
 		}
-		seq, inserted, err := h.store.InsertMessageForUser(msg, liveRole)
+		var (
+			seq      int64
+			inserted bool
+			err      error
+			msg      store.Message
+		)
+		if p.IsSystem {
+			if c.isMCPClient() || p.SystemType != "call_ended" || p.HasFile || p.ExpiresAt != nil {
+				if requestID != "" {
+					h.sendRaw(c, Envelope{Type: "msg.rejected", ID: requestID, TS: time.Now().Unix(), Payload: json.RawMessage(`{"reason":"invalid_system_message"}`)})
+				}
+				return
+			}
+			msg = store.Message{
+				MessageID:      p.MessageID,
+				ChannelID:      p.ChannelID,
+				SenderUserID:   "",
+				SenderDeviceID: c.DeviceID,
+				KeyEpoch:       p.KeyEpoch,
+				Ciphertext:     p.Ciphertext,
+				Nonce:          p.Nonce,
+				CreatedAt:      now,
+				IsSystem:       true,
+				SystemType:     p.SystemType,
+			}
+			seq, inserted, err = h.store.InsertSystemMessageForUser(c.UserID, liveRole, msg)
+		} else {
+			msg = store.Message{
+				MessageID:      p.MessageID,
+				ChannelID:      p.ChannelID,
+				SenderUserID:   c.UserID,
+				SenderDeviceID: c.DeviceID,
+				KeyEpoch:       p.KeyEpoch,
+				Ciphertext:     p.Ciphertext,
+				Nonce:          p.Nonce,
+				CreatedAt:      now,
+				HasFile:        p.HasFile,
+				ExpiresAt:      p.ExpiresAt,
+			}
+			seq, inserted, err = h.store.InsertMessageForUser(msg, liveRole)
+		}
 		if err != nil {
 			h.log.Warn("insert message failed", "err", err)
 			if requestID != "" {
@@ -1478,7 +1514,7 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		msg.Seq = seq
 		h.markUserActive(c.UserID)
 		if inserted {
-			h.BroadcastChannelEvent(msg.ChannelID, "msg.new", map[string]any{
+			newPayload := map[string]any{
 				"seq":              msg.Seq,
 				"message_id":       msg.MessageID,
 				"channel_id":       msg.ChannelID,
@@ -1490,10 +1526,17 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 				"created_at":       msg.CreatedAt,
 				"expires_at":       msg.ExpiresAt,
 				"silent":           p.Silent,
-			}, "")
-			h.enqueueOfflineNotification("message", func(ctx context.Context) {
-				h.notifyOfflineMessage(ctx, c.UserID, msg.ChannelID, p.Silent)
-			})
+			}
+			if msg.IsSystem {
+				newPayload["is_system"] = true
+				newPayload["system_type"] = msg.SystemType
+			}
+			h.BroadcastChannelEvent(msg.ChannelID, "msg.new", newPayload, "")
+			if !msg.IsSystem {
+				h.enqueueOfflineNotification("message", func(ctx context.Context) {
+					h.notifyOfflineMessage(ctx, c.UserID, msg.ChannelID, p.Silent)
+				})
+			}
 		}
 		if requestID != "" {
 			ackPayload, _ := json.Marshal(map[string]any{"message_id": p.MessageID, "seq": seq})
@@ -1512,8 +1555,8 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		if err != nil || !c.allowsChannel(channelID) {
 			return
 		}
-		liveRole, active := h.liveClientRole(c)
-		if !active {
+		liveRole, perms, active := h.liveClientAccess(c)
+		if !active || !perms.CanPinMessages {
 			return
 		}
 		if err := h.store.PinMessageForUser(p.MessageID, c.UserID, liveRole, p.Pinned); err != nil {
@@ -1592,8 +1635,8 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			return
 		}
 		now := time.Now().Unix()
-		liveRole, active := h.liveClientRole(c)
-		if !active {
+		liveRole, perms, active := h.liveClientAccess(c)
+		if !active || !perms.CanEditOwnMessages {
 			return
 		}
 		if err := h.store.EditMessageForUser(p.MessageID, c.UserID, liveRole, p.Ciphertext, p.Nonce, now); err != nil {
@@ -1617,11 +1660,11 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		if err != nil || !c.allowsChannel(channelID) {
 			return
 		}
-		liveRole, active := h.liveClientRole(c)
+		liveRole, perms, active := h.liveClientAccess(c)
 		if !active {
 			return
 		}
-		if err := h.store.DeleteMessageForUser(p.MessageID, c.UserID, liveRole); err != nil {
+		if err := h.store.DeleteMessageWithPerm(p.MessageID, c.UserID, liveRole, perms.CanDeleteOwnMessages, perms.CanDeleteAnyMessages); err != nil {
 			return
 		}
 		h.BroadcastChannelEvent(channelID, "msg.delete", map[string]any{
@@ -1723,6 +1766,9 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		}, c.DeviceID)
 
 	case "signal":
+		if _, perms, active := h.liveClientAccess(c); !active || !perms.CanUseP2PCalls {
+			return
+		}
 		var p struct {
 			ToDeviceID string `json:"to_device_id,omitempty"`
 			ToUserID   string `json:"to_user_id,omitempty"`
@@ -1767,6 +1813,9 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		}
 
 	case "fx.trigger":
+		if _, perms, active := h.liveClientAccess(c); !active || !perms.CanTriggerFX {
+			return
+		}
 		var p struct {
 			Effect    string `json:"effect"`
 			ChannelID string `json:"channel_id"`
@@ -1799,6 +1848,9 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		}, "")
 
 	case "media.sync":
+		if _, perms, active := h.liveClientAccess(c); !active || !perms.CanUseSharedMedia {
+			return
+		}
 		var p struct {
 			ChannelID string              `json:"channel_id"`
 			Action    string              `json:"action"`
@@ -1980,6 +2032,12 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 
 	case "sfu.join":
 		if c.isMCPClient() || h.sfu == nil {
+			return
+		}
+		if _, perms, active := h.liveClientAccess(c); !active || !perms.CanUseVoice {
+			h.SendToDevice(c.DeviceID, "sfu.error", map[string]any{
+				"error": "voice permission revoked",
+			})
 			return
 		}
 		var p struct {

@@ -813,6 +813,8 @@ export function useCallManager({
                         key_epoch: latestEpoch,
                         ciphertext,
                         nonce,
+                        is_system: true,
+                        system_type: "call_ended",
                       },
                     }),
                   );

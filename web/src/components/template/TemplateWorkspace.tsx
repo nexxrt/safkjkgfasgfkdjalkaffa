@@ -1893,7 +1893,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             <section className="nav-group" id="channels">
               <h2 style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                 <span>ТЕКСТОВЫЕ КАНАЛЫ</span>
-                {session.role === "admin" && (
+                {(session.role === "admin" || selfMember?.permissions?.can_create_channels) && (
                   <button
                     type="button"
                     className="icon"
@@ -1950,7 +1950,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             <section className="nav-group voice-channels" id="voice-channels" aria-labelledby="voice-heading">
               <h2 id="voice-heading" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                 <span>ГОЛОСОВЫЕ КАНАЛЫ</span>
-                {session.role === "admin" && (
+                {(session.role === "admin" || selfMember?.permissions?.can_create_channels) && (
                   <button
                     type="button"
                     className="icon"
@@ -2434,11 +2434,22 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
 
               {messages.map((m, idx) => {
                 const prev = idx > 0 ? messages[idx - 1] : null;
+                const parsedContent = getChatMessageContent(m);
+                const isSystemMsg = Boolean(
+                  m.is_system || !m.sender_user_id || m.sender_user_id === "system" || parsedContent.kind === "call",
+                );
+                const prevIsSystem = Boolean(
+                  prev &&
+                    (prev.is_system ||
+                      !prev.sender_user_id ||
+                      prev.sender_user_id === "system" ||
+                      getChatMessageContent(prev).kind === "call"),
+                );
                 const showDate = !prev || dayKeyFromUnix(prev.created_at) !== dayKeyFromUnix(m.created_at);
-                const sameAuthor = !showDate && isMessageGroupedWithPrev(prev, m);
-                const sender = members.find((u) => u.user_id === m.sender_user_id);
-                const authorName = memberDisplayName(sender, m.sender_user_id.slice(0, 8));
-                const isOwn = m.sender_user_id === session.userId;
+                const sameAuthor = !showDate && !isSystemMsg && !prevIsSystem && isMessageGroupedWithPrev(prev, m);
+                const sender = isSystemMsg ? undefined : members.find((u) => u.user_id === m.sender_user_id);
+                const authorName = isSystemMsg ? "" : memberDisplayName(sender, m.sender_user_id.slice(0, 8));
+                const isOwn = !isSystemMsg && m.sender_user_id === session.userId;
                 const timeStr = new Date(m.created_at * 1000).toLocaleTimeString("ru-RU", {
                   hour: "2-digit",
                   minute: "2-digit",
@@ -2459,7 +2470,6 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                 }
 
                 // Unified typed message parsing (HC-03 / ARCH-09)
-                const parsedContent = getChatMessageContent(m);
                 const callPeerName =
                   parsedContent.kind === "call"
                     ? resolveCallPeerDisplayName(parsedContent.peerId, members)
@@ -2476,6 +2486,60 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                   y,
                   trigger: el.querySelector<HTMLElement>(".ctx-row-control") || el,
                 }));
+
+                if (isSystemMsg) {
+                  return (
+                    <React.Fragment key={m.message_id}>
+                      {showDate && <div className="date">{formatDayLabel(m.created_at)}</div>}
+                      <div
+                        ref={(el) => {
+                          if (el) {
+                            msgDomMapRef.current.set(m.message_id, el);
+                            if (msgRefs) msgRefs.current[m.message_id] = el;
+                          } else {
+                            msgDomMapRef.current.delete(m.message_id);
+                            if (msgRefs) delete msgRefs.current[m.message_id];
+                          }
+                        }}
+                        data-message-id={m.message_id}
+                        data-message-seq={m.seq > 0 ? m.seq : undefined}
+                        data-system-message={m.system_type || "call_ended"}
+                        className={`entry system-entry${highlightedMsgId === m.message_id ? " match" : ""}`}
+                        style={{
+                          gridTemplateColumns: "minmax(0, 1fr)",
+                          justifyItems: "center",
+                          paddingBlock: "4px",
+                        }}
+                      >
+                        <div
+                          className="system-message-pill"
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "8px",
+                            padding: "4px 12px",
+                            borderRadius: "999px",
+                            background: "rgba(255,255,255,0.04)",
+                            border: "1px solid rgba(255,255,255,0.08)",
+                            fontSize: "12px",
+                            color: "var(--muted)",
+                          }}
+                        >
+                          <ChatMessageBody
+                            message={m}
+                            sessionToken={session.token}
+                            selfUserId={session.userId}
+                            callPeerName={callPeerName}
+                            onTodoToggle={onToggleTodoItem}
+                            onVotePoll={onVotePoll}
+                            onOpenKanbanTask={onOpenKanbanTask}
+                          />
+                          <time style={{ fontSize: "10.5px", opacity: 0.65 }}>{timeStr}</time>
+                        </div>
+                      </div>
+                    </React.Fragment>
+                  );
+                }
 
                 return (
                   <React.Fragment key={m.message_id}>
@@ -3158,43 +3222,54 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                 <TIcon id="file" />
                 Копировать текст
               </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  onPinMessage(ctxMenuState.msg.message_id, !ctxMenuState.msg.pinned);
-                  closeCtxMenu(false);
-                }}
-              >
-                <TIcon id="pin" />
-                {ctxMenuState.msg.pinned ? "Открепить" : "Закрепить"}
-              </button>
-              {ctxMenuState.msg.sender_user_id === session.userId && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setEditingMsg(ctxMenuState.msg);
-                    closeCtxMenu(false);
-                  }}
-                >
-                  <TIcon id="tune" />
-                  Редактировать
-                </button>
-              )}
-              {(ctxMenuState.msg.sender_user_id === session.userId || session.role === "admin") && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="ctx-danger"
-                  onClick={() => {
-                    setPendingDeleteMsg(ctxMenuState.msg);
-                    closeCtxMenu(false);
-                  }}
-                >
-                  <TIcon id="studio-x" />
-                  Удалить
-                </button>
+              {!(
+                ctxMenuState.msg.is_system ||
+                !ctxMenuState.msg.sender_user_id ||
+                ctxMenuState.msg.sender_user_id === "system" ||
+                getChatMessageContent(ctxMenuState.msg).kind === "call"
+              ) && (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onPinMessage(ctxMenuState.msg.message_id, !ctxMenuState.msg.pinned);
+                      closeCtxMenu(false);
+                    }}
+                  >
+                    <TIcon id="pin" />
+                    {ctxMenuState.msg.pinned ? "Открепить" : "Закрепить"}
+                  </button>
+                  {ctxMenuState.msg.sender_user_id === session.userId && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setEditingMsg(ctxMenuState.msg);
+                        closeCtxMenu(false);
+                      }}
+                    >
+                      <TIcon id="tune" />
+                      Редактировать
+                    </button>
+                  )}
+                  {(ctxMenuState.msg.sender_user_id === session.userId ||
+                    session.role === "admin" ||
+                    selfMember?.permissions?.can_delete_any_messages) && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="ctx-danger"
+                      onClick={() => {
+                        setPendingDeleteMsg(ctxMenuState.msg);
+                        closeCtxMenu(false);
+                      }}
+                    >
+                      <TIcon id="studio-x" />
+                      Удалить
+                    </button>
+                  )}
+                </>
               )}
             </>
           )}

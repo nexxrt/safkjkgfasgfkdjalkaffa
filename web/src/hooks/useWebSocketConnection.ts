@@ -953,6 +953,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
               wsHandlersRef.current.refreshMembers(sess.token).catch(() => {});
               break;
             case "room.members_changed":
+            case "user.permissions_updated":
               wsHandlersRef.current.refreshMembers(sess.token).catch(() => {});
               break;
             case "room.key_updated":

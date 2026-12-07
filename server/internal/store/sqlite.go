@@ -33,26 +33,28 @@ type Store struct {
 }
 
 type User struct {
-	UserID         string `json:"user_id"`
-	Username       string `json:"username"`
-	DisplayName    string `json:"display_name"`
-	Bio            string `json:"bio"`
-	AvatarColor    string `json:"avatar_color"`
-	AvatarURL      string `json:"avatar_url"`
-	Role           string `json:"role"`
-	KdfSalt        string `json:"kdf_salt"`
-	AuthPubkey     []byte `json:"auth_pubkey"`
-	IdentityPubkey []byte `json:"identity_pubkey"`
-	EncKeyBundle   string `json:"enc_key_bundle"`
-	BundleVersion  int    `json:"bundle_version"`
-	SyncKey        string `json:"-"`
-	TotpSecret     string `json:"-"`
-	TotpVerified   bool   `json:"totp_verified"`
-	StatusText     string `json:"status_text"`
-	StatusColor    string `json:"status_color"`
-	CreatedAt      int64  `json:"created_at"`
-	Disabled       bool   `json:"disabled"`
-	IsBot          bool   `json:"is_bot"`
+	UserID          string          `json:"user_id"`
+	Username        string          `json:"username"`
+	DisplayName     string          `json:"display_name"`
+	Bio             string          `json:"bio"`
+	AvatarColor     string          `json:"avatar_color"`
+	AvatarURL       string          `json:"avatar_url"`
+	Role            string          `json:"role"`
+	KdfSalt         string          `json:"kdf_salt"`
+	AuthPubkey      []byte          `json:"auth_pubkey"`
+	IdentityPubkey  []byte          `json:"identity_pubkey"`
+	EncKeyBundle    string          `json:"enc_key_bundle"`
+	BundleVersion   int             `json:"bundle_version"`
+	SyncKey         string          `json:"-"`
+	TotpSecret      string          `json:"-"`
+	TotpVerified    bool            `json:"totp_verified"`
+	StatusText      string          `json:"status_text"`
+	StatusColor     string          `json:"status_color"`
+	CreatedAt       int64           `json:"created_at"`
+	Disabled        bool            `json:"disabled"`
+	IsBot           bool            `json:"is_bot"`
+	PermissionsJSON string          `json:"-"`
+	Permissions     UserPermissions `json:"permissions"`
 }
 
 type Device struct {
@@ -111,6 +113,8 @@ type Message struct {
 	Deleted        bool        `json:"deleted"`
 	Pinned         bool        `json:"pinned"`
 	HasFile        bool        `json:"has_file,omitempty"`
+	IsSystem       bool        `json:"is_system,omitempty"`
+	SystemType     string      `json:"system_type,omitempty"`
 	ExpiresAt      *int64      `json:"expires_at,omitempty"`
 	Reactions      []Reaction  `json:"reactions,omitempty"`
 	TodoChecks     []TodoCheck `json:"todo_checks,omitempty"`
@@ -497,6 +501,9 @@ CREATE TABLE IF NOT EXISTS module_secrets (
 		{"messages", "channel_id", "TEXT NOT NULL DEFAULT 'general'"},
 		{"messages", "pinned", "INTEGER NOT NULL DEFAULT 0"},
 		{"messages", "has_file", "INTEGER NOT NULL DEFAULT 0"},
+		{"messages", "is_system", "INTEGER NOT NULL DEFAULT 0"},
+		{"messages", "system_type", "TEXT NOT NULL DEFAULT ''"},
+		{"users", "permissions_json", "TEXT NOT NULL DEFAULT '{}'"},
 		{"users", "totp_secret", "TEXT NOT NULL DEFAULT ''"},
 		{"users", "totp_verified", "INTEGER NOT NULL DEFAULT 0"},
 		{"users", "totp_last_step", "INTEGER NOT NULL DEFAULT 0"},
@@ -763,15 +770,16 @@ func (s *Store) GetUserByUsername(username string) (User, error) {
 	var u User
 	var disabled, verified, isBot int
 	err := s.DB.QueryRow(
-		`SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, sync_key, totp_secret, totp_verified, status_text, status_color, created_at, disabled, is_bot
+		`SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, sync_key, totp_secret, totp_verified, status_text, status_color, created_at, disabled, is_bot, permissions_json
 		 FROM users WHERE username = ?`, username,
-	).Scan(&u.UserID, &u.Username, &u.DisplayName, &u.Bio, &u.AvatarColor, &u.AvatarURL, &u.Role, &u.KdfSalt, &u.AuthPubkey, &u.IdentityPubkey, &u.EncKeyBundle, &u.BundleVersion, &u.SyncKey, &u.TotpSecret, &verified, &u.StatusText, &u.StatusColor, &u.CreatedAt, &disabled, &isBot)
+	).Scan(&u.UserID, &u.Username, &u.DisplayName, &u.Bio, &u.AvatarColor, &u.AvatarURL, &u.Role, &u.KdfSalt, &u.AuthPubkey, &u.IdentityPubkey, &u.EncKeyBundle, &u.BundleVersion, &u.SyncKey, &u.TotpSecret, &verified, &u.StatusText, &u.StatusColor, &u.CreatedAt, &disabled, &isBot, &u.PermissionsJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return u, ErrNotFound
 	}
 	u.TotpVerified = verified != 0
 	u.Disabled = disabled != 0
 	u.IsBot = isBot != 0
+	u.Permissions = ResolveUserPermissions(u.Role, u.PermissionsJSON)
 	return u, err
 }
 
@@ -779,15 +787,16 @@ func (s *Store) GetUserByID(userID string) (User, error) {
 	var u User
 	var disabled, verified, isBot int
 	err := s.DB.QueryRow(
-		`SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, sync_key, totp_secret, totp_verified, status_text, status_color, created_at, disabled, is_bot
+		`SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, sync_key, totp_secret, totp_verified, status_text, status_color, created_at, disabled, is_bot, permissions_json
 		 FROM users WHERE user_id = ?`, userID,
-	).Scan(&u.UserID, &u.Username, &u.DisplayName, &u.Bio, &u.AvatarColor, &u.AvatarURL, &u.Role, &u.KdfSalt, &u.AuthPubkey, &u.IdentityPubkey, &u.EncKeyBundle, &u.BundleVersion, &u.SyncKey, &u.TotpSecret, &verified, &u.StatusText, &u.StatusColor, &u.CreatedAt, &disabled, &isBot)
+	).Scan(&u.UserID, &u.Username, &u.DisplayName, &u.Bio, &u.AvatarColor, &u.AvatarURL, &u.Role, &u.KdfSalt, &u.AuthPubkey, &u.IdentityPubkey, &u.EncKeyBundle, &u.BundleVersion, &u.SyncKey, &u.TotpSecret, &verified, &u.StatusText, &u.StatusColor, &u.CreatedAt, &disabled, &isBot, &u.PermissionsJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return u, ErrNotFound
 	}
 	u.TotpVerified = verified != 0
 	u.Disabled = disabled != 0
 	u.IsBot = isBot != 0
+	u.Permissions = ResolveUserPermissions(u.Role, u.PermissionsJSON)
 	return u, err
 }
 
@@ -796,10 +805,10 @@ func (s *Store) ListActiveUsers() ([]User, error) {
 }
 
 func (s *Store) ListUsers(includeDisabled bool) ([]User, error) {
-	query := `SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, status_text, status_color, created_at, disabled, is_bot
+	query := `SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, status_text, status_color, created_at, disabled, is_bot, permissions_json
 		 FROM users WHERE disabled = 0 ORDER BY created_at ASC`
 	if includeDisabled {
-		query = `SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, status_text, status_color, created_at, disabled, is_bot
+		query = `SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, status_text, status_color, created_at, disabled, is_bot, permissions_json
 		 FROM users ORDER BY created_at ASC`
 	}
 	rows, err := s.DB.Query(query)
@@ -811,11 +820,12 @@ func (s *Store) ListUsers(includeDisabled bool) ([]User, error) {
 	for rows.Next() {
 		var u User
 		var disabled, isBot int
-		if err := rows.Scan(&u.UserID, &u.Username, &u.DisplayName, &u.Bio, &u.AvatarColor, &u.AvatarURL, &u.Role, &u.KdfSalt, &u.AuthPubkey, &u.IdentityPubkey, &u.EncKeyBundle, &u.BundleVersion, &u.StatusText, &u.StatusColor, &u.CreatedAt, &disabled, &isBot); err != nil {
+		if err := rows.Scan(&u.UserID, &u.Username, &u.DisplayName, &u.Bio, &u.AvatarColor, &u.AvatarURL, &u.Role, &u.KdfSalt, &u.AuthPubkey, &u.IdentityPubkey, &u.EncKeyBundle, &u.BundleVersion, &u.StatusText, &u.StatusColor, &u.CreatedAt, &disabled, &isBot, &u.PermissionsJSON); err != nil {
 			return nil, err
 		}
 		u.Disabled = disabled != 0
 		u.IsBot = isBot != 0
+		u.Permissions = ResolveUserPermissions(u.Role, u.PermissionsJSON)
 		out = append(out, u)
 	}
 	return out, rows.Err()
@@ -1272,6 +1282,56 @@ func (s *Store) InsertMessageForUser(m Message, role string) (seq int64, inserte
 	return seq, inserted, nil
 }
 
+// InsertSystemMessageForUser inserts an immutable system notification (e.g. call_ended)
+// with an empty SenderUserID after verifying the triggering actor is a participant in the target DM channel.
+func (s *Store) InsertSystemMessageForUser(actorUserID, role string, m Message) (seq int64, inserted bool, err error) {
+	if m.ChannelID == "" || m.SystemType != "call_ended" {
+		return 0, false, ErrConflict
+	}
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var kind string
+	if err := tx.QueryRow(`SELECT kind FROM channels WHERE channel_id = ?`, m.ChannelID).Scan(&kind); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, false, ErrNotFound
+		}
+		return 0, false, err
+	}
+	if kind != "dm" {
+		return 0, false, ErrChannelAccessDenied
+	}
+	allowed, err := channelAccessAllowed(tx, m.ChannelID, actorUserID, role)
+	if err != nil {
+		return 0, false, err
+	}
+	if !allowed {
+		return 0, false, ErrChannelAccessDenied
+	}
+	m.SenderUserID = ""
+	m.IsSystem = true
+	m.HasFile = false
+	m.ExpiresAt = nil
+	seq, inserted, err = insertMessageWith(tx, m)
+	if err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		existingSeq, found, lookupErr := s.findExactMessageRetry(m)
+		if lookupErr != nil {
+			return 0, false, errors.Join(err, lookupErr)
+		}
+		if found {
+			return existingSeq, false, nil
+		}
+		return 0, false, err
+	}
+	return seq, inserted, nil
+}
+
 func insertMessageWith(queryer messageQueryExecutor, m Message) (seq int64, inserted bool, err error) {
 	if m.ChannelID == "" {
 		m.ChannelID = "general"
@@ -1280,10 +1340,14 @@ func insertMessageWith(queryer messageQueryExecutor, m Message) (seq int64, inse
 	if m.HasFile {
 		hasFileInt = 1
 	}
+	isSystemInt := 0
+	if m.IsSystem {
+		isSystemInt = 1
+	}
 	res, insertErr := queryer.Exec(
-		`INSERT INTO messages (message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, deleted, pinned, has_file, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
-		m.MessageID, m.ChannelID, m.SenderUserID, m.SenderDeviceID, m.KeyEpoch, m.Ciphertext, m.Nonce, m.CreatedAt, hasFileInt, m.ExpiresAt,
+		`INSERT INTO messages (message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, deleted, pinned, has_file, is_system, system_type, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
+		m.MessageID, m.ChannelID, m.SenderUserID, m.SenderDeviceID, m.KeyEpoch, m.Ciphertext, m.Nonce, m.CreatedAt, hasFileInt, isSystemInt, m.SystemType, m.ExpiresAt,
 	)
 	if insertErr == nil {
 		seq, insertErr = res.LastInsertId()
@@ -1518,11 +1582,11 @@ func (s *Store) GetMessageChannelID(messageID string) (string, error) {
 func (s *Store) GetMessageByID(messageID string) (Message, error) {
 	var m Message
 	var edited, exp sql.NullInt64
-	var deleted, pinned int
+	var deleted, pinned, isSystem int
 	err := s.DB.QueryRow(
-		`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, expires_at
+		`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, is_system, system_type, expires_at
 		 FROM messages WHERE message_id = ?`, messageID,
-	).Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &edited, &deleted, &pinned, &exp)
+	).Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &edited, &deleted, &pinned, &isSystem, &m.SystemType, &exp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, ErrNotFound
 	}
@@ -1539,6 +1603,7 @@ func (s *Store) GetMessageByID(messageID string) (Message, error) {
 	}
 	m.Deleted = deleted != 0
 	m.Pinned = pinned != 0
+	m.IsSystem = isSystem != 0
 	return m, nil
 }
 
@@ -1579,7 +1644,7 @@ func (s *Store) PinMessageForUser(messageID, userID, role string, pinned bool) e
 		if pinned {
 			value = 1
 		}
-		res, err := tx.Exec(`UPDATE messages SET pinned = ? WHERE message_id = ? AND deleted = 0`, value, messageID)
+		res, err := tx.Exec(`UPDATE messages SET pinned = ? WHERE message_id = ? AND deleted = 0 AND is_system = 0`, value, messageID)
 		if err != nil {
 			return err
 		}
@@ -1597,7 +1662,7 @@ func (s *Store) PinMessageForUser(messageID, userID, role string, pinned bool) e
 func (s *Store) EditMessageForUser(messageID, senderUserID, role, ciphertext, nonce string, editedAt int64) error {
 	return s.withMessageChannelAccess(messageID, senderUserID, role, func(tx *sql.Tx) error {
 		res, err := tx.Exec(
-			`UPDATE messages SET ciphertext = ?, nonce = ?, edited_at = ? WHERE message_id = ? AND sender_user_id = ? AND deleted = 0`,
+			`UPDATE messages SET ciphertext = ?, nonce = ?, edited_at = ? WHERE message_id = ? AND sender_user_id = ? AND deleted = 0 AND is_system = 0`,
 			ciphertext, nonce, editedAt, messageID, senderUserID,
 		)
 		if err != nil {
@@ -1615,11 +1680,18 @@ func (s *Store) EditMessageForUser(messageID, senderUserID, role, ciphertext, no
 }
 
 func (s *Store) DeleteMessageForUser(messageID, requesterUserID, role string) error {
+	return s.DeleteMessageWithPerm(messageID, requesterUserID, role, true, role == "admin")
+}
+
+func (s *Store) DeleteMessageWithPerm(messageID, requesterUserID, role string, canDeleteOwn, canDeleteAny bool) error {
+	if !canDeleteOwn && !canDeleteAny {
+		return ErrChannelAccessDenied
+	}
 	return s.withMessageChannelAccess(messageID, requesterUserID, role, func(tx *sql.Tx) error {
-		query := `UPDATE messages SET ciphertext = '', nonce = '', deleted = 1 WHERE message_id = ? AND sender_user_id = ?`
+		query := `UPDATE messages SET ciphertext = '', nonce = '', deleted = 1 WHERE message_id = ? AND sender_user_id = ? AND is_system = 0`
 		args := []any{messageID, requesterUserID}
-		if role == "admin" {
-			query = `UPDATE messages SET ciphertext = '', nonce = '', deleted = 1 WHERE message_id = ?`
+		if role == "admin" || canDeleteAny {
+			query = `UPDATE messages SET ciphertext = '', nonce = '', deleted = 1 WHERE message_id = ? AND is_system = 0`
 			args = []any{messageID}
 		}
 		res, err := tx.Exec(query, args...)
@@ -1731,7 +1803,7 @@ func listMessagesAfterChannelsWith(queryer messageQueryExecutor, afterSeq int64,
 		args = append(args, channelID)
 	}
 	args = append(args, limit)
-	query := `SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, expires_at
+	query := `SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, is_system, system_type, expires_at
 		 FROM messages WHERE seq > ? AND channel_id IN (` + strings.Join(placeholders, ",") + `) ORDER BY seq ASC LIMIT ?`
 	rows, err := queryer.Query(query, args...)
 	if err != nil {
@@ -1742,8 +1814,8 @@ func listMessagesAfterChannelsWith(queryer messageQueryExecutor, afterSeq int64,
 	for rows.Next() {
 		var m Message
 		var editedAt, expiresAt sql.NullInt64
-		var deleted, pinned int
-		if err := rows.Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &editedAt, &deleted, &pinned, &expiresAt); err != nil {
+		var deleted, pinned, isSystem int
+		if err := rows.Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &editedAt, &deleted, &pinned, &isSystem, &m.SystemType, &expiresAt); err != nil {
 			return nil, err
 		}
 		if editedAt.Valid {
@@ -1756,6 +1828,7 @@ func listMessagesAfterChannelsWith(queryer messageQueryExecutor, afterSeq int64,
 		}
 		m.Deleted = deleted != 0
 		m.Pinned = pinned != 0
+		m.IsSystem = isSystem != 0
 		out = append(out, m)
 	}
 	if err := rows.Err(); err != nil {
@@ -1772,7 +1845,7 @@ func listMessagesAfterChannelWith(queryer messageQueryExecutor, channelID string
 		limit = 50
 	}
 	rows, err := queryer.Query(
-		`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, expires_at
+		`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, is_system, system_type, expires_at
 		 FROM messages WHERE channel_id = ? AND seq > ? AND deleted = 0 ORDER BY seq ASC LIMIT ?`,
 		channelID, afterSeq, limit+1,
 	)
@@ -1784,8 +1857,8 @@ func listMessagesAfterChannelWith(queryer messageQueryExecutor, channelID string
 	for rows.Next() {
 		var m Message
 		var editedAt, expiresAt sql.NullInt64
-		var deleted, pinned int
-		if err := rows.Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &editedAt, &deleted, &pinned, &expiresAt); err != nil {
+		var deleted, pinned, isSystem int
+		if err := rows.Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &editedAt, &deleted, &pinned, &isSystem, &m.SystemType, &expiresAt); err != nil {
 			return nil, false, err
 		}
 		if editedAt.Valid {
@@ -1798,6 +1871,7 @@ func listMessagesAfterChannelWith(queryer messageQueryExecutor, channelID string
 		}
 		m.Deleted = deleted != 0
 		m.Pinned = pinned != 0
+		m.IsSystem = isSystem != 0
 		out = append(out, m)
 	}
 	if err := rows.Err(); err != nil {
@@ -1981,25 +2055,25 @@ func listMessagesBeforeWith(queryer messageQueryExecutor, channelID string, befo
 	fetchLimit := limit + 1
 	if channelID != "" && beforeSeq > 0 {
 		rows, err = queryer.Query(
-			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, expires_at
+			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, is_system, system_type, expires_at
 			 FROM messages WHERE channel_id = ? AND seq < ? AND deleted = 0 ORDER BY seq DESC LIMIT ?`,
 			channelID, beforeSeq, fetchLimit,
 		)
 	} else if channelID != "" {
 		rows, err = queryer.Query(
-			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, expires_at
+			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, is_system, system_type, expires_at
 			 FROM messages WHERE channel_id = ? AND deleted = 0 ORDER BY seq DESC LIMIT ?`,
 			channelID, fetchLimit,
 		)
 	} else if beforeSeq > 0 {
 		rows, err = queryer.Query(
-			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, expires_at
+			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, is_system, system_type, expires_at
 			 FROM messages WHERE seq < ? AND deleted = 0 ORDER BY seq DESC LIMIT ?`,
 			beforeSeq, fetchLimit,
 		)
 	} else {
 		rows, err = queryer.Query(
-			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, expires_at
+			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, is_system, system_type, expires_at
 			 FROM messages WHERE deleted = 0 ORDER BY seq DESC LIMIT ?`,
 			fetchLimit,
 		)
@@ -2012,8 +2086,8 @@ func listMessagesBeforeWith(queryer messageQueryExecutor, channelID string, befo
 	for rows.Next() {
 		var m Message
 		var editedAt, expiresAt sql.NullInt64
-		var deleted, pinned int
-		if err := rows.Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &editedAt, &deleted, &pinned, &expiresAt); err != nil {
+		var deleted, pinned, isSystem int
+		if err := rows.Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &editedAt, &deleted, &pinned, &isSystem, &m.SystemType, &expiresAt); err != nil {
 			return nil, false, err
 		}
 		if editedAt.Valid {
@@ -2026,6 +2100,7 @@ func listMessagesBeforeWith(queryer messageQueryExecutor, channelID string, befo
 		}
 		m.Deleted = deleted != 0
 		m.Pinned = pinned != 0
+		m.IsSystem = isSystem != 0
 		out = append(out, m)
 	}
 	if err := rows.Err(); err != nil {

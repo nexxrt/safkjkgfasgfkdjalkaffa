@@ -171,6 +171,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("PUT /api/users/me/bundle", s.requireAuth(s.handleUpdateBundle))
 	mux.HandleFunc("PUT /api/users/me/status", s.requireAuth(s.handleUpdateStatus))
 	mux.HandleFunc("PUT /api/users/me/profile", s.requireAuth(s.handleUpdateProfile))
+	mux.HandleFunc("GET /api/users/me/permissions", s.requireAuth(s.handleGetMyPermissions))
+	mux.HandleFunc("PATCH /api/admin/users/{id}/permissions", s.requireAuth(s.handleAdminUpdateUserPermissions))
 	mux.HandleFunc("DELETE /api/users/{id}", s.requireAuth(s.handleDeleteUser))
 
 	mux.HandleFunc("GET /api/messages", s.requireAuth(s.handleListMessages))
