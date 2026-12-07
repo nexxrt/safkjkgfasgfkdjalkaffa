@@ -13,10 +13,22 @@ import {
   type VoiceRoomsMap,
 } from "@/lib/app-types";
 import type { ClientSettings } from "@/components/SettingsModal";
-import type { IncomingCallState, StreamStatsState } from "@/hooks/useCallManager";
+import { ChatMessageBody } from "@/components/ChatMessageBody";
+import type { CallAudioDiagnostics, IncomingCallState, StreamStatsState } from "@/hooks/useCallManager";
 import type { P2PTransferState } from "@/hooks/useP2PFileTransfer";
 import { BUILTIN_MODULE_IDS, type ModuleManifest, type ModuleState } from "@/modules/contracts";
 import { isExternalFileDrag } from "@/lib/drag-drop-guard";
+import { formatMessagePreview, getChatMessageContent, resolveCallPeerDisplayName } from "@/lib/chat-message-content";
+import {
+  EMPTY_CHANNEL_COMPOSER_STATE,
+  getChannelDraft,
+  resolveChannelQuiet,
+  setChannelDraft,
+  setChannelQuiet,
+  shouldSendComposerOnEnter,
+  type ChannelComposerState,
+} from "@/lib/composer-channel-state";
+import { copyToClipboard } from "@/lib/sound";
 import { TemplateAvatar, memberDisplayName } from "./TemplateAvatar";
 import { TIcon, TemplateSvgDefs, WINTER_CAP_PATH, WINTER_FLAKES } from "./TemplateIcons";
 import { TemplateCallSurface } from "./TemplateCallSurface";
@@ -154,6 +166,7 @@ export interface TemplateWorkspaceProps {
   streamAudioPrefs: Record<string, { volume: number; muted: boolean }>;
   streamStats: StreamStatsState;
   packetLossPct: number;
+  audioDiagnostics?: CallAudioDiagnostics;
   peerUserId: string | null;
   incomingCall: IncomingCallState | null;
   onJoinVoiceChannel: (channelId: string) => void;
@@ -169,6 +182,7 @@ export interface TemplateWorkspaceProps {
   onFullscreenStream: (stream: MediaStream) => void;
   onOpenStreamSettings: () => void;
   // Direct P2P File Transfer
+  p2pStatus?: string | null;
   p2pSendProgress: P2PTransferState | null;
   p2pRecvProgress: P2PTransferState | null;
   p2pPendingOffer?: { id: string; name: string; size: number } | null;
@@ -176,6 +190,7 @@ export interface TemplateWorkspaceProps {
   onP2PDecision?: (accept: boolean) => void;
   onRemoveP2PFile?: (fileId: string) => void;
   onSendP2PFile: (file: File) => void;
+  onSendGroupP2PFile?: (targetUserId: string, targetDeviceId: string, file: File) => Promise<void>;
   onCancelP2P: () => void;
   // Modular Architecture
   modules: ModuleState[];
@@ -201,6 +216,7 @@ export interface TemplateWorkspaceProps {
   onOpenFilesDrawer: () => void;
   onOpenWhiteboard: () => void;
   onOpenKanban: () => void;
+  onOpenKanbanTask?: (taskId: string) => void;
   onOpenTamagotchi: () => void;
   onOpenMediaPlayer: () => void;
   onOpenSoundpad: () => void;
@@ -269,6 +285,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     streamAudioPrefs,
     streamStats,
     packetLossPct,
+    audioDiagnostics,
     peerUserId,
     incomingCall,
     onJoinVoiceChannel,
@@ -283,6 +300,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     onToggleScreen,
     onFullscreenStream,
     onOpenStreamSettings,
+    p2pStatus,
     p2pSendProgress,
     p2pRecvProgress,
     p2pPendingOffer,
@@ -290,6 +308,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     onP2PDecision,
     onRemoveP2PFile,
     onSendP2PFile,
+    onSendGroupP2PFile,
     onCancelP2P,
     modules,
     isModuleEnabled,
@@ -306,6 +325,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     onOpenFilesDrawer,
     onOpenWhiteboard,
     onOpenKanban,
+    onOpenKanbanTask,
     onOpenTamagotchi,
     onOpenMediaPlayer,
     onOpenSoundpad,
@@ -325,10 +345,12 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
   const [emojiPopupOpen, setEmojiPopupOpen] = useState(false);
   const [callDetached, setCallDetached] = useState(false);
   const [noticeText, setNoticeText] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
+  const [composerState, setComposerState] = useState<ChannelComposerState>(EMPTY_CHANNEL_COMPOSER_STATE);
   const [dragOverExternal, setDragOverExternal] = useState(false);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
   const [ctxMenuState, setCtxMenuState] = useState<{ msg: ChatMessage; x: number; y: number } | null>(null);
+  const [pendingDeleteMsg, setPendingDeleteMsg] = useState<ChatMessage | null>(null);
+  const [copyFallbackText, setCopyFallbackText] = useState<string | null>(null);
 
   // Studio Dialog open states
   const [profileOpen, setProfileOpen] = useState(false);
@@ -346,16 +368,54 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
   const [activeCustomModule, setActiveCustomModule] = useState<ModuleState | null>(null);
 
   const draftRef = useRef<HTMLTextAreaElement | null>(null);
+  const copyFallbackRef = useRef<HTMLTextAreaElement | null>(null);
+  const preEditDraftRef = useRef<{ channelId: string; text: string } | null>(null);
+  const prevChannelIdRef = useRef<string>(activeChannelId);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const internalDragRef = useRef(false);
   const msgDomMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  const draft = getChannelDraft(composerState, activeChannelId);
+  const resolvedQuiet = resolveChannelQuiet(composerState, activeChannelId, uiPrefs.quietByDefault);
+
+  const setDraft = useCallback(
+    (next: string | ((prev: string) => string)) => {
+      setComposerState((prev) => {
+        const cur = getChannelDraft(prev, activeChannelId);
+        const val = typeof next === "function" ? next(cur) : next;
+        return setChannelDraft(prev, activeChannelId, val);
+      });
+    },
+    [activeChannelId],
+  );
 
   const showNotice = useCallback((msg: string) => {
     setNoticeText(msg);
     if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
     noticeTimerRef.current = setTimeout(() => setNoticeText(null), 3200);
   }, []);
+
+  const handleCopyText = useCallback(
+    async (text: string) => {
+      const ok = await copyToClipboard(text);
+      if (ok) {
+        showNotice("Скопировано");
+      } else {
+        setCopyFallbackText(text);
+      }
+    },
+    [showNotice],
+  );
+
+  useEffect(() => {
+    if (!copyFallbackText) return;
+    const t = setTimeout(() => {
+      copyFallbackRef.current?.focus();
+      copyFallbackRef.current?.select();
+    }, 30);
+    return () => clearTimeout(t);
+  }, [copyFallbackText]);
 
   // Sync template document dataset attributes (exact match with hypercord-template.html)
   useEffect(() => {
@@ -375,18 +435,42 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     } catch {}
   }, [pinnedModules]);
 
-  // Apply quietByDefault preference when switching channels
+  // HC-10: keep per-channel quiet mode synchronized with parent send pipeline without clobbering overrides
   useEffect(() => {
-    setSilentSend(uiPrefs.quietByDefault);
-  }, [activeChannelId, uiPrefs.quietByDefault, setSilentSend]);
+    setSilentSend(resolvedQuiet);
+  }, [resolvedQuiet, setSilentSend]);
 
-  // Populate draft when editing a message
+  // HC-10: switching channels cancels active reply/edit cleanly and restores any stashed pre-edit draft
+  useEffect(() => {
+    const prevChan = prevChannelIdRef.current;
+    if (prevChan !== activeChannelId) {
+      prevChannelIdRef.current = activeChannelId;
+      if (preEditDraftRef.current && preEditDraftRef.current.channelId === prevChan) {
+        const restore = preEditDraftRef.current;
+        preEditDraftRef.current = null;
+        setComposerState((prev) => setChannelDraft(prev, restore.channelId, restore.text));
+      }
+      setReplyingTo(null);
+      setEditingMsg(null);
+      if (draftRef.current) draftRef.current.style.height = "auto";
+    }
+  }, [activeChannelId, setEditingMsg, setReplyingTo]);
+
+  // Populate draft when editing a message, remembering prior channel draft for cancel restore
   useEffect(() => {
     if (editingMsg) {
-      setDraft(editingMsg.text);
+      setComposerState((prev) => {
+        if (!preEditDraftRef.current) {
+          preEditDraftRef.current = {
+            channelId: activeChannelId,
+            text: getChannelDraft(prev, activeChannelId),
+          };
+        }
+        return setChannelDraft(prev, activeChannelId, editingMsg.text);
+      });
       setTimeout(() => draftRef.current?.focus(), 20);
     }
-  }, [editingMsg]);
+  }, [editingMsg, activeChannelId]);
 
   // Track internal drags (Kanban 0d28d0fc fix: dragging an in-app <img> must NEVER upload it!)
   useEffect(() => {
@@ -718,13 +802,16 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     e?.preventDefault();
     const text = draft.trim();
     if (!text) return;
-    setDraft("");
     if (draftRef.current) draftRef.current.style.height = "auto";
     if (editingMsg) {
       const target = editingMsg;
+      const restore = preEditDraftRef.current;
+      preEditDraftRef.current = null;
       setEditingMsg(null);
+      setDraft(restore && restore.channelId === activeChannelId ? restore.text : "");
       await onSaveEditMessage(target, text);
     } else {
+      setDraft("");
       await onSendMessage(text);
     }
   };
@@ -1336,7 +1423,9 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                 {filteredVoiceChannels.map((room) => {
                   const participants = voiceRooms[room.channel_id] || [];
                   const isJoined = activeVoiceChannelId === room.channel_id;
-                  const isExpanded = Boolean(expandedVoiceIds[room.channel_id] || isJoined);
+                  // HC-13: chevron expand/collapse is decoupled from isJoined so users can collapse
+                  // the participant roster even while connected to the voice room.
+                  const isExpanded = Boolean(expandedVoiceIds[room.channel_id]);
                   return (
                     <div key={room.channel_id} className="voice-room" data-voice-room={room.name}>
                       <div className="voice-room-head">
@@ -1351,6 +1440,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                             setCallDetached(false);
                             onSelectChannel(room.channel_id);
                             if (!isJoined) {
+                              setExpandedVoiceIds((prev) => ({ ...prev, [room.channel_id]: true }));
                               onJoinVoiceChannel(room.channel_id);
                             }
                           }}
@@ -1364,12 +1454,13 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                           className="icon voice-expand"
                           aria-expanded={isExpanded}
                           aria-label={`${isExpanded ? "Свернуть" : "Раскрыть"} список: ${room.name}`}
-                          onClick={() =>
+                          onClick={(e) => {
+                            e.stopPropagation();
                             setExpandedVoiceIds((prev) => ({
                               ...prev,
-                              [room.channel_id]: !isExpanded,
-                            }))
-                          }
+                              [room.channel_id]: !prev[room.channel_id],
+                            }));
+                          }}
                         >
                           <svg aria-hidden="true" viewBox="0 0 24 24">
                             <path d="m6 9 6 6 6-6" />
@@ -1605,6 +1696,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             streamAudioPrefs={streamAudioPrefs}
             streamStats={streamStats}
             packetLossPct={packetLossPct}
+            audioDiagnostics={audioDiagnostics}
             inlineDock={Boolean(callMatchesActiveView)}
             detached={callDetached}
             onToggleDetached={() => setCallDetached(true)}
@@ -1621,6 +1713,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             onOpenStreamSettings={onOpenStreamSettings}
             onFinish={activeVoiceChannelId ? onLeaveVoiceChannel : onHangupCall}
             onFullscreenStream={onFullscreenStream}
+            p2pStatus={p2pStatus}
             p2pSendProgress={p2pSendProgress}
             p2pRecvProgress={p2pRecvProgress}
             p2pPendingOffer={p2pPendingOffer}
@@ -1628,6 +1721,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             onP2PDecision={onP2PDecision}
             onRemoveP2PFile={onRemoveP2PFile}
             onSendP2PFile={onSendP2PFile}
+            onSendGroupP2PFile={onSendGroupP2PFile}
             onCancelP2P={onCancelP2P}
             incomingCall={incomingCall}
             onAcceptIncoming={onAcceptIncomingP2P}
@@ -1678,9 +1772,16 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                   reactionCounts.set(r.emoji, cur);
                 }
 
-                // Detect Todo list payload
-                const isTodo = m.text.startsWith("📋TODO:::");
-                const todoParts = isTodo ? m.text.slice(9).split(":::") : [];
+                // Unified typed message parsing (HC-03 / ARCH-09)
+                const parsedContent = getChatMessageContent(m);
+                const callPeerName =
+                  parsedContent.kind === "call"
+                    ? resolveCallPeerDisplayName(parsedContent.peerId, members)
+                    : undefined;
+                const showFileCaption =
+                  Boolean(m.file_blob_id && m.file_name) &&
+                  Boolean(m.text.trim()) &&
+                  m.text.trim() !== `Файл: ${m.file_name}`;
 
                 return (
                   <React.Fragment key={m.message_id}>
@@ -1734,83 +1835,58 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                                 members.find((u) => u.user_id === replyMsg.sender_user_id),
                                 "Ответ",
                               )}
-                              : {replyMsg.text.slice(0, 90)}
+                              : {formatMessagePreview(replyMsg, members).slice(0, 90)}
                             </div>
                           )}
 
                           {/* Inline E2EE image attachment (draggable=false prevents Kanban 0d28d0fc!) */}
                           {isImg && imgUrl ? (
-                            <button
-                              type="button"
-                              className="media-open"
-                              aria-label={`Открыть изображение: ${m.file_name}`}
-                              onClick={() => setMediaViewer({ url: imgUrl, name: m.file_name || "Изображение" })}
-                            >
-                              <img src={imgUrl} alt={m.file_name || "Изображение"} draggable={false} />
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                className="media-open"
+                                aria-label={`Открыть изображение: ${m.file_name}`}
+                                onClick={() => setMediaViewer({ url: imgUrl, name: m.file_name || "Изображение" })}
+                              >
+                                <img src={imgUrl} alt={m.file_name || "Изображение"} draggable={false} />
+                              </button>
+                              {showFileCaption && (
+                                <ChatMessageBody
+                                  message={m}
+                                  sessionToken={session.token}
+                                  selfUserId={session.userId}
+                                  callPeerName={callPeerName}
+                                  onTodoToggle={onToggleTodoItem}
+                                  onVotePoll={onVotePoll}
+                                  onOpenKanbanTask={onOpenKanbanTask}
+                                />
+                              )}
+                            </>
                           ) : m.file_blob_id && m.file_name ? (
-                            <button
-                              type="button"
-                              className="file-line"
-                              onClick={() => void onDownloadFile(m)}
-                            >
-                              <TIcon id="file" />
-                              <span>
-                                {m.file_name}
-                                {m.file_size ? ` · ${formatBytes(m.file_size)}` : ""}
-                              </span>
-                            </button>
-                          ) : isTodo && todoParts.length > 0 ? (
-                            <div>
-                              <strong style={{ display: "block", marginBottom: "4px" }}>{todoParts[0]}</strong>
-                              {todoParts.slice(1).map((item, i) => {
-                                const done = Boolean(m.todo_checks?.find((c) => c.item_idx === i)?.done);
-                                return (
-                                  <label
-                                    key={i}
-                                    style={{
-                                      display: "flex",
-                                      alignItems: "center",
-                                      gap: "6px",
-                                      cursor: "pointer",
-                                      textDecoration: done ? "line-through" : undefined,
-                                      opacity: done ? 0.65 : 1,
-                                    }}
-                                  >
-                                    <input
-                                      type="checkbox"
-                                      checked={done}
-                                      onChange={() => onToggleTodoItem(m.message_id, i, !done)}
-                                    />
-                                    <span>{item}</span>
-                                  </label>
-                                );
-                              })}
-                            </div>
-                          ) : m.poll ? (
-                            <div style={{ display: "grid", gap: "4px" }}>
-                              <strong>{m.poll.question}</strong>
-                              {m.poll.options.map((opt, optIdx) => {
-                                const votes = (m.poll_votes || []).filter((v) => v.option_idx === optIdx);
-                                const myVote = votes.some((v) => v.user_id === session.userId);
-                                return (
-                                  <button
-                                    key={optIdx}
-                                    type="button"
-                                    className="react"
-                                    style={{
-                                      justifyContent: "space-between",
-                                      padding: "4px 8px",
-                                      borderColor: myVote ? "#89acd7" : undefined,
-                                    }}
-                                    onClick={() => onVotePoll(m.message_id, optIdx)}
-                                  >
-                                    <span>{opt}</span>
-                                    <span>{votes.length}</span>
-                                  </button>
-                                );
-                              })}
-                            </div>
+                            <>
+                              <button
+                                type="button"
+                                className="file-line"
+                                onClick={() => void onDownloadFile(m)}
+                              >
+                                <TIcon id="file" />
+                                <span>
+                                  {m.file_name}
+                                  {m.file_size ? ` · ${formatBytes(m.file_size)}` : ""}
+                                </span>
+                              </button>
+                              {showFileCaption && (
+                                <ChatMessageBody
+                                  message={m}
+                                  sessionToken={session.token}
+                                  selfUserId={session.userId}
+                                  callPeerName={callPeerName}
+                                  onTodoToggle={onToggleTodoItem}
+                                  onVotePoll={onVotePoll}
+                                  onOpenKanbanTask={onOpenKanbanTask}
+                                />
+                              )}
+                            </>
                           ) : isSafeExternalImageURL(m.text) ? (
                             <button
                               type="button"
@@ -1820,7 +1896,15 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                               <img src={m.text.trim()} alt="GIF" draggable={false} />
                             </button>
                           ) : (
-                            <span>{m.text}</span>
+                            <ChatMessageBody
+                              message={m}
+                              sessionToken={session.token}
+                              selfUserId={session.userId}
+                              callPeerName={callPeerName}
+                              onTodoToggle={onToggleTodoItem}
+                              onVotePoll={onVotePoll}
+                              onOpenKanbanTask={onOpenKanbanTask}
+                            />
                           )}
 
                           {/* Failed delivery inline retry (Kanban 198899c6 safe fallback) */}
@@ -1903,11 +1987,11 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                 <div className="ctx-reply" id="ctx-reply-banner" aria-live="polite">
                   <span className="ctx-reply-text">
                     {editingMsg
-                      ? `Редактирование: ${editingMsg.text.slice(0, 70)}`
+                      ? `Редактирование: ${formatMessagePreview(editingMsg, members).slice(0, 70)}`
                       : `Ответ для ${memberDisplayName(
                           members.find((u) => u.user_id === replyingTo?.sender_user_id),
                           "участника",
-                        )}: ${replyingTo?.text.slice(0, 70)}`}
+                        )}: ${replyingTo ? formatMessagePreview(replyingTo, members).slice(0, 70) : ""}`}
                   </span>
                   <button
                     type="button"
@@ -1915,8 +1999,10 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                     onClick={() => {
                       setReplyingTo(null);
                       if (editingMsg) {
+                        const restore = preEditDraftRef.current;
+                        preEditDraftRef.current = null;
                         setEditingMsg(null);
-                        setDraft("");
+                        setDraft(restore && restore.channelId === activeChannelId ? restore.text : "");
                       }
                     }}
                   >
@@ -2022,11 +2108,25 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                   el.style.height = `${Math.min(140, el.scrollHeight)}px`;
                 }}
                 onKeyDown={(e) => {
+                  if (e.key === "Escape" && (editingMsg || replyingTo)) {
+                    e.preventDefault();
+                    setReplyingTo(null);
+                    if (editingMsg) {
+                      const restore = preEditDraftRef.current;
+                      preEditDraftRef.current = null;
+                      setEditingMsg(null);
+                      setDraft(restore && restore.channelId === activeChannelId ? restore.text : "");
+                    }
+                    return;
+                  }
+                  const isCoarsePointer =
+                    typeof window !== "undefined" && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
                   if (
-                    e.key === "Enter" &&
-                    uiPrefs.enterToSend &&
-                    !e.shiftKey &&
-                    !e.nativeEvent.isComposing
+                    shouldSendComposerOnEnter(
+                      { key: e.key, shiftKey: e.shiftKey, isComposing: e.nativeEvent.isComposing },
+                      uiPrefs.enterToSend,
+                      isCoarsePointer,
+                    )
                   ) {
                     e.preventDefault();
                     void handleSubmitComposer();
@@ -2048,7 +2148,12 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                 aria-label="Отправка без уведомления"
                 aria-pressed={silentSend}
                 title={silentSend ? "Выключить отправку без уведомления" : "Включить отправку без уведомления"}
-                onClick={() => setSilentSend(!silentSend)}
+                onClick={(e) => {
+                  const nextQuiet = !resolvedQuiet;
+                  setComposerState((prev) => setChannelQuiet(prev, activeChannelId, nextQuiet));
+                  setSilentSend(nextQuiet);
+                  e.currentTarget.blur();
+                }}
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <defs>
@@ -2131,9 +2236,13 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             type="button"
             className="ctx-item"
             onClick={() => {
-              navigator.clipboard?.writeText(ctxMenuState.msg.text).catch(() => {});
-              showNotice("Скопировано");
+              const copyTarget = ctxMenuState.msg;
+              const copyStr =
+                getChatMessageContent(copyTarget).kind === "markdown"
+                  ? copyTarget.text
+                  : formatMessagePreview(copyTarget, members);
               setCtxMenuState(null);
+              void handleCopyText(copyStr);
             }}
           >
             Копировать текст
@@ -2166,7 +2275,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
               className="ctx-item"
               style={{ color: "#f29b9b" }}
               onClick={() => {
-                onDeleteMessage(ctxMenuState.msg.message_id);
+                setPendingDeleteMsg(ctxMenuState.msg);
                 setCtxMenuState(null);
               }}
             >
@@ -2297,7 +2406,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                     jumpToMessage(pm);
                   }}
                 >
-                  <div>{pm.text}</div>
+                  <div>{formatMessagePreview(pm, members)}</div>
                   <small>
                     {memberDisplayName(members.find((u) => u.user_id === pm.sender_user_id), "Участник")}
                   </small>
@@ -2384,6 +2493,131 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             </div>
           </footer>
         </section>
+      </StudioDialog>
+
+      {/* HC-04: Graphite Delete Confirmation Dialog */}
+      <StudioDialog
+        id="delete-confirm-dialog"
+        open={Boolean(pendingDeleteMsg)}
+        onClose={() => setPendingDeleteMsg(null)}
+        compact
+        labelledBy="delete-confirm-heading"
+      >
+        {pendingDeleteMsg && (
+          <section className="modal">
+            <header className="modal-head">
+              <div className="modal-heading">
+                <span className="item-icon"><TIcon id="hash" /></span>
+                <div>
+                  <h3 id="delete-confirm-heading">Удалить сообщение?</h3>
+                  <p>Действие нельзя отменить.</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="x"
+                aria-label="Отменить удаление"
+                onClick={() => setPendingDeleteMsg(null)}
+              >
+                <TIcon id="studio-x" />
+              </button>
+            </header>
+            <div className="modal-body">
+              <p
+                style={{
+                  margin: 0,
+                  padding: "10px 12px",
+                  borderRadius: "8px",
+                  background: "rgba(255,255,255,0.05)",
+                  fontSize: "13px",
+                  color: "var(--ink)",
+                  wordBreak: "break-word",
+                }}
+              >
+                {formatMessagePreview(pendingDeleteMsg, members)}
+              </p>
+            </div>
+            <footer className="modal-foot">
+              <p>Права проверяются на сервере</p>
+              <div className="actions">
+                <button type="button" className="secondary" onClick={() => setPendingDeleteMsg(null)}>
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  id="delete-confirm-submit"
+                  className="primary"
+                  style={{ background: "#c94c4c", color: "#fff" }}
+                  onClick={() => {
+                    const id = pendingDeleteMsg.message_id;
+                    setPendingDeleteMsg(null);
+                    onDeleteMessage(id);
+                  }}
+                >
+                  Удалить
+                </button>
+              </div>
+            </footer>
+          </section>
+        )}
+      </StudioDialog>
+
+      {/* HC-04: Honest Clipboard Selectable Fallback Dialog */}
+      <StudioDialog
+        id="copy-fallback-dialog"
+        open={copyFallbackText !== null}
+        onClose={() => setCopyFallbackText(null)}
+        compact
+        labelledBy="copy-fallback-heading"
+      >
+        {copyFallbackText !== null && (
+          <section className="modal">
+            <header className="modal-head">
+              <div className="modal-heading">
+                <span className="item-icon"><TIcon id="hash" /></span>
+                <div>
+                  <h3 id="copy-fallback-heading">Скопируйте текст вручную</h3>
+                  <p>Системный буфер обмена недоступен в этом контексте.</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="x"
+                aria-label="Закрыть окно копирования"
+                onClick={() => setCopyFallbackText(null)}
+              >
+                <TIcon id="studio-x" />
+              </button>
+            </header>
+            <div className="modal-body">
+              <textarea
+                ref={copyFallbackRef}
+                readOnly
+                rows={4}
+                aria-label="Текст для копирования"
+                value={copyFallbackText}
+                style={{
+                  width: "100%",
+                  resize: "vertical",
+                  borderRadius: "8px",
+                  padding: "8px 10px",
+                  background: "rgba(255,255,255,0.06)",
+                  color: "var(--ink)",
+                  border: "1px solid rgba(255,255,255,0.12)",
+                  fontSize: "13px",
+                }}
+              />
+            </div>
+            <footer className="modal-foot">
+              <p>Нажмите Ctrl+C / Cmd+C</p>
+              <div className="actions">
+                <button type="button" className="primary" onClick={() => setCopyFallbackText(null)}>
+                  Закрыть
+                </button>
+              </div>
+            </footer>
+          </section>
+        )}
       </StudioDialog>
     </>
   );

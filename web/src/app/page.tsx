@@ -644,6 +644,7 @@ export default function HyperCordPage() {
         streamAudioPrefs={call.streamAudioPrefs}
         streamStats={call.streamStats}
         packetLossPct={call.packetLossPct}
+        audioDiagnostics={call.audioDiagnostics}
         peerUserId={call.peerUserIdRef.current}
         incomingCall={call.incomingCall}
         onJoinVoiceChannel={(cid) => void call.joinVoiceChannel(cid)}
@@ -664,6 +665,7 @@ export default function HyperCordPage() {
           setSettingsInitialTab("voice");
           setShowSettings(true);
         }}
+        p2pStatus={p2p.p2pStatus}
         p2pSendProgress={p2p.p2pSendProgress}
         p2pRecvProgress={p2p.p2pRecvProgress}
         p2pPendingOffer={p2p.p2pPendingOffer}
@@ -673,6 +675,12 @@ export default function HyperCordPage() {
           p2p.setP2pReceivedFiles((existing) => existing.filter((file) => file.id !== fileId))
         }
         onSendP2PFile={(file) => void p2p.sendP2PFile(file)}
+        onSendGroupP2PFile={async (targetUserId, targetDeviceId, file) => {
+          const ok = await call.ensureGroupP2PFileChannel(targetUserId, targetDeviceId);
+          if (ok) {
+            await p2p.sendP2PFile(file);
+          }
+        }}
         onCancelP2P={p2p.cancelP2PTransfer}
         modules={modulesMgr.modules}
         isModuleEnabled={modulesMgr.isModuleEnabled}
@@ -695,6 +703,11 @@ export default function HyperCordPage() {
         }}
         onOpenKanban={() => {
           if (kanbanEnabled) setShowKanban(true);
+        }}
+        onOpenKanbanTask={(taskId) => {
+          if (!kanbanEnabled) return;
+          setKanbanFocusTaskId(taskId);
+          setShowKanban(true);
         }}
         onOpenTamagotchi={() => {
           if (tamagotchiEnabled) setShowTamagotchi(true);

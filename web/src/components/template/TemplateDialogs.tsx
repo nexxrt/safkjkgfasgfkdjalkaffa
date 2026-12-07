@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ChatMessage, Member } from "@/lib/chat-types";
+import { formatMessagePreview } from "@/lib/chat-message-content";
 import type { Channel, SessionData, VoiceParticipant } from "@/lib/app-types";
 import type { ClientSettings } from "@/components/SettingsModal";
 import {
@@ -1101,7 +1102,9 @@ export function MessageSearchDialog({
         if (kind === "attachment" && !hasAtt) return false;
         if (kind === "text" && hasAtt) return false;
         const author = memberDisplayName(members.find((u) => u.user_id === m.sender_user_id), m.sender_user_id);
+        const preview = formatMessagePreview(m, members);
         return (
+          preview.toLocaleLowerCase("ru").includes(q) ||
           m.text.toLocaleLowerCase("ru").includes(q) ||
           (m.file_name || "").toLocaleLowerCase("ru").includes(q) ||
           author.toLocaleLowerCase("ru").includes(q)
@@ -1167,6 +1170,7 @@ export function MessageSearchDialog({
             {results.map((m) => {
               const author = memberDisplayName(members.find((u) => u.user_id === m.sender_user_id), "Участник");
               const t = new Date(m.created_at * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+              const preview = formatMessagePreview(m, members);
               return (
                 <button
                   key={m.message_id}
@@ -1180,7 +1184,7 @@ export function MessageSearchDialog({
                   <span className="item-icon"><TIcon id={m.file_blob_id ? "file" : "hash"} /></span>
                   <span className="item-text">
                     <strong>{author}</strong>
-                    <small>{m.file_name ? `📎 ${m.file_name} — ${m.text}` : m.text}</small>
+                    <small>{m.file_name ? `📎 ${m.file_name}${preview && preview !== `Файл: ${m.file_name}` ? ` — ${preview}` : ""}` : preview}</small>
                   </span>
                   <span className="metadata">{t}</span>
                 </button>
