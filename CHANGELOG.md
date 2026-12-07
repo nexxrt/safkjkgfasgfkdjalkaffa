@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.2.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v2.1.0...v2.2.0) (2026-12-07)
+
+
+### Features
+
+* **calls:** add uncropped video, telemetry HUD, in-call settings, P2P speaking, and hideable PiP ([#63](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/63)) ([4be4e60](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/4be4e6002d7a2bfbc6835fd067d3a48f429e0025))
+* **chat:** instant scroll restore, cross-channel files, presence dots and strict DND ([#64](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/64)) ([d8f241c](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/d8f241c27ad2b6e545b7a4465f36c54a3e04938e))
+* **modules:** dynamic server/WS module bindings, builtin.soundpad, Graphite modals and auto-save Settings ([#65](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/65)) ([9ed7c5a](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/9ed7c5adc66bf358c4da5ea9fe323ecbd763ef90))
+
+
+### Bug Fixes
+
+* **calls:** fix P2P call-waiting, DM logs, auto-E2EE accept, and duplicate-device eviction ([#62](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/62)) ([cf4efdb](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/cf4efdb72e9bb0bc58470294063bca86efb0f7d9))
+* **voice:** fix Go-SFU voice transport, TURN failover, and Media E2EE watchdog ([#60](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/60)) ([407cb5e](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/407cb5eb2852809eebaba4b3543af381896793f6))
+
 ## [2.1.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v2.0.0...v2.1.0) (2026-12-07)
 
 
