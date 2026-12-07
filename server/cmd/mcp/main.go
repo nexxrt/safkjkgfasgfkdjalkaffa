@@ -351,16 +351,27 @@ func (b *bridge) getLatestRoomKey() ([]byte, int, string, error) {
 		return nil, 0, "", fmt.Errorf("failed to load E2EE room keys: %w", err)
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	rk, ok := b.roomKeys[b.latestEpoch]
+	epoch := b.latestEpoch
+	devID := b.actorDeviceID
+	b.mu.Unlock()
 	if !ok || len(rk) != e2ee.KeySize {
 		return nil, 0, "", errors.New("no unsealed E2EE room keys available for this key (grant room keys in HyperCord Admin UI)")
 	}
-	devID := b.actorDeviceID
+	if devID == "" {
+		if whoami, wErr := b.callToolInternal("mcp_whoami", nil); wErr == nil {
+			if srvDev, _ := whoami["device_id"].(string); srvDev != "" {
+				devID = srvDev
+				b.mu.Lock()
+				b.actorDeviceID = devID
+				b.mu.Unlock()
+			}
+		}
+	}
 	if devID == "" {
 		devID = "mcp-stdio"
 	}
-	return rk, b.latestEpoch, devID, nil
+	return rk, epoch, devID, nil
 }
 
 func (b *bridge) handleLine(line []byte) ([]byte, bool) {

@@ -802,7 +802,10 @@ func (h *Hub) HandleWSWithOptions(w http.ResponseWriter, r *http.Request, userID
 	}
 	c.lastPong.Store(time.Now().Unix())
 
-	h.register(c)
+	if !h.register(c) {
+		_ = conn.Close(websocket.StatusPolicyViolation, "mcp disabled")
+		return
+	}
 	defer h.unregister(c)
 
 	ctx, cancel := context.WithCancel(r.Context())
@@ -840,8 +843,12 @@ func (h *Hub) hasOtherActiveClient(userID, excludeDeviceID string) bool {
 	return false
 }
 
-func (h *Hub) register(c *Client) {
+func (h *Hub) register(c *Client) bool {
 	h.mu.Lock()
+	if c.isMCPClient() && h.moduleEnabled != nil && !h.moduleEnabled("builtin.mcp") {
+		h.mu.Unlock()
+		return false
+	}
 	if old, ok := h.clients[c.DeviceID]; ok {
 		old.closeSend()
 		_ = old.Conn.Close(websocket.StatusNormalClosure, "replaced")
@@ -853,6 +860,7 @@ func (h *Hub) register(c *Client) {
 		h.markUserActive(c.UserID)
 		h.broadcastPresence(c.UserID, c.DeviceID, true)
 	}
+	return true
 }
 
 func (h *Hub) unregister(c *Client) {
@@ -905,6 +913,43 @@ func (h *Hub) DisconnectDevice(deviceID string) {
 	}
 }
 
+// DisconnectAllMCPClients closes every live WebSocket session authenticated via an MCP/bot key.
+func (h *Hub) DisconnectAllMCPClients() {
+	h.mu.Lock()
+	var toClose []*Client
+	for _, c := range h.clients {
+		if c.isMCPClient() {
+			toClose = append(toClose, c)
+		}
+	}
+	h.mu.Unlock()
+	for _, c := range toClose {
+		_ = c.Conn.Close(websocket.StatusPolicyViolation, "mcp disabled")
+	}
+}
+
+// liveClientRole resolves the user's current role and active status from SQLite
+// so demoted or disabled users cannot exercise stale WebSocket handshake privileges.
+func (h *Hub) liveClientRole(c *Client) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	if h.store == nil {
+		return c.Role, true
+	}
+	u, err := h.store.GetUserByID(c.UserID)
+	if err == nil {
+		if u.Disabled {
+			return "", false
+		}
+		return u.Role, true
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return c.Role, true
+	}
+	return "", false
+}
+
 func (h *Hub) BroadcastEvent(eventType string, payload any, excludeDeviceID string) {
 	rawPayload, _ := json.Marshal(payload)
 	env := Envelope{
@@ -944,7 +989,11 @@ func (h *Hub) BroadcastAdminEvent(eventType string, payload any, excludeDeviceID
 		return
 	}
 	for _, client := range h.snapshotClients() {
-		if client.DeviceID == excludeDeviceID || client.Role != "admin" || !client.allowsOutboundEvent(eventType) {
+		if client.DeviceID == excludeDeviceID || !client.allowsOutboundEvent(eventType) {
+			continue
+		}
+		liveRole, active := h.liveClientRole(client)
+		if !active || liveRole != "admin" {
 			continue
 		}
 		sent, open := client.trySend(b)
@@ -981,6 +1030,10 @@ func (h *Hub) BroadcastChannelEvent(channelID, eventType string, payload any, ex
 		h.log.Warn("channel envelope serialization failed", "channel_id", channelID, "event", eventType, "err", err)
 		return false
 	}
+	isDM := false
+	if ch, chErr := h.store.GetChannel(channelID); chErr == nil && ch.Kind == "dm" {
+		isDM = true
+	}
 	for _, client := range h.snapshotClients() {
 		if client.DeviceID == excludeDeviceID {
 			continue
@@ -988,7 +1041,11 @@ func (h *Hub) BroadcastChannelEvent(channelID, eventType string, payload any, ex
 		if !client.allowsOutboundEvent(eventType) || !client.allowsChannel(channelID) {
 			continue
 		}
-		if client.Role != "admin" && len(allowed) > 0 {
+		liveRole, active := h.liveClientRole(client)
+		if !active {
+			continue
+		}
+		if (isDM || liveRole != "admin") && len(allowed) > 0 {
 			if _, ok := allowed[client.UserID]; !ok {
 				continue
 			}
@@ -1121,7 +1178,11 @@ func (h *Hub) canAccessChannel(client *Client, channelID string) bool {
 	if !client.allowsChannel(channelID) {
 		return false
 	}
-	allowed, err := h.store.CanUserAccessChannel(channelID, client.UserID, client.Role)
+	liveRole, active := h.liveClientRole(client)
+	if !active {
+		return false
+	}
+	allowed, err := h.store.CanUserAccessChannel(channelID, client.UserID, liveRole)
 	if err != nil {
 		h.log.Warn("channel access check failed closed", "user_id", client.UserID, "channel_id", channelID, "err", err)
 		return false
@@ -1316,7 +1377,14 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			CreatedAt:      now,
 			ExpiresAt:      p.ExpiresAt,
 		}
-		seq, inserted, err := h.store.InsertMessageForUser(msg, c.Role)
+		liveRole, active := h.liveClientRole(c)
+		if !active {
+			if requestID != "" {
+				h.sendRaw(c, Envelope{Type: "msg.rejected", ID: requestID, TS: time.Now().Unix(), Payload: json.RawMessage(`{"reason":"forbidden"}`)})
+			}
+			return
+		}
+		seq, inserted, err := h.store.InsertMessageForUser(msg, liveRole)
 		if err != nil {
 			h.log.Warn("insert message failed", "err", err)
 			if requestID != "" {
@@ -1374,7 +1442,11 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		if err != nil || !c.allowsChannel(channelID) {
 			return
 		}
-		if err := h.store.PinMessageForUser(p.MessageID, c.UserID, c.Role, p.Pinned); err != nil {
+		liveRole, active := h.liveClientRole(c)
+		if !active {
+			return
+		}
+		if err := h.store.PinMessageForUser(p.MessageID, c.UserID, liveRole, p.Pinned); err != nil {
 			return
 		}
 		h.BroadcastChannelEvent(channelID, "msg.pin", map[string]any{
@@ -1394,7 +1466,11 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		if err != nil || !c.allowsChannel(channelID) {
 			return
 		}
-		active, err := h.store.ToggleReactionForUser(p.MessageID, c.UserID, c.Role, p.Emoji)
+		liveRole, active := h.liveClientRole(c)
+		if !active {
+			return
+		}
+		activeReact, err := h.store.ToggleReactionForUser(p.MessageID, c.UserID, liveRole, p.Emoji)
 		if err != nil {
 			return
 		}
@@ -1402,7 +1478,7 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			"message_id": p.MessageID,
 			"user_id":    c.UserID,
 			"emoji":      p.Emoji,
-			"active":     active,
+			"active":     activeReact,
 		}, "")
 
 	case "msg.todo.toggle":
@@ -1418,7 +1494,11 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		if err != nil || !c.allowsChannel(channelID) {
 			return
 		}
-		if err := h.store.SetTodoCheckForUser(p.MessageID, p.ItemIdx, p.Done, c.UserID, c.Role); err != nil {
+		liveRole, active := h.liveClientRole(c)
+		if !active {
+			return
+		}
+		if err := h.store.SetTodoCheckForUser(p.MessageID, p.ItemIdx, p.Done, c.UserID, liveRole); err != nil {
 			return
 		}
 		h.BroadcastChannelEvent(channelID, "msg.todo.toggle", map[string]any{
@@ -1442,7 +1522,11 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			return
 		}
 		now := time.Now().Unix()
-		if err := h.store.EditMessageForUser(p.MessageID, c.UserID, c.Role, p.Ciphertext, p.Nonce, now); err != nil {
+		liveRole, active := h.liveClientRole(c)
+		if !active {
+			return
+		}
+		if err := h.store.EditMessageForUser(p.MessageID, c.UserID, liveRole, p.Ciphertext, p.Nonce, now); err != nil {
 			return
 		}
 		h.BroadcastChannelEvent(channelID, "msg.edit", map[string]any{
@@ -1463,7 +1547,11 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		if err != nil || !c.allowsChannel(channelID) {
 			return
 		}
-		if err := h.store.DeleteMessageForUser(p.MessageID, c.UserID, c.Role); err != nil {
+		liveRole, active := h.liveClientRole(c)
+		if !active {
+			return
+		}
+		if err := h.store.DeleteMessageForUser(p.MessageID, c.UserID, liveRole); err != nil {
 			return
 		}
 		h.BroadcastChannelEvent(channelID, "msg.delete", map[string]any{
@@ -1491,7 +1579,11 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		} else {
 			return
 		}
-		if err := h.store.UpsertReceiptForUser(p.MessageID, c.UserID, c.Role, deliv, read); err != nil {
+		liveRole, active := h.liveClientRole(c)
+		if !active {
+			return
+		}
+		if err := h.store.UpsertReceiptForUser(p.MessageID, c.UserID, liveRole, deliv, read); err != nil {
 			return
 		}
 		h.BroadcastChannelEvent(channelID, "msg.ack", map[string]any{
@@ -1512,7 +1604,11 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		if p.Limit <= 0 || p.Limit > 100 {
 			p.Limit = 100
 		}
-		msgs, err := h.store.ListMessagesAfterForUser(c.UserID, c.Role, p.AfterSeq, p.Limit)
+		liveRole, active := h.liveClientRole(c)
+		if !active {
+			return
+		}
+		msgs, err := h.store.ListMessagesAfterForUser(c.UserID, liveRole, p.AfterSeq, p.Limit)
 		if err != nil {
 			h.log.Warn("message sync failed", "user_id", c.UserID, "err", err)
 			return
@@ -2068,7 +2164,11 @@ func (h *Hub) resolveSFUChannel(c *Client, roomID string) (store.Channel, bool) 
 	if err != nil || ch.Kind == "dm" {
 		return store.Channel{}, false
 	}
-	allowed, err := h.store.CanUserAccessChannel(channelID, c.UserID, c.Role)
+	liveRole, active := h.liveClientRole(c)
+	if !active {
+		return store.Channel{}, false
+	}
+	allowed, err := h.store.CanUserAccessChannel(channelID, c.UserID, liveRole)
 	if err != nil || !allowed {
 		return store.Channel{}, false
 	}

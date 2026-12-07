@@ -15,9 +15,13 @@ import (
 	"hypercord/server/internal/store"
 )
 
+// MaxMCPKeyExpiryHours caps key expiration to 10 years so hours*3600 can never overflow int64.
+const MaxMCPKeyExpiryHours = 24 * 365 * 10
+
 func (s *Server) registerPlatformTools() {
 	s.registerTool(ToolDef{
 		Name:          "whiteboard_list_boards",
+		ModuleID:      "builtin.whiteboard",
 		Description:   "List whiteboard board IDs",
 		RequiredScope: ScopeWhiteboardRead,
 		InputSchema: map[string]any{
@@ -35,6 +39,7 @@ func (s *Server) registerPlatformTools() {
 
 	s.registerTool(ToolDef{
 		Name:          "whiteboard_get_elements",
+		ModuleID:      "builtin.whiteboard",
 		Description:   "List elements on a whiteboard board",
 		RequiredScope: ScopeWhiteboardRead,
 		InputSchema: map[string]any{
@@ -61,6 +66,7 @@ func (s *Server) registerPlatformTools() {
 
 	s.registerTool(ToolDef{
 		Name:          "whiteboard_upsert_element",
+		ModuleID:      "builtin.whiteboard",
 		Description:   "Create or update a whiteboard element and broadcast wb.upsert",
 		RequiredScope: ScopeWhiteboardWrite,
 		InputSchema: map[string]any{
@@ -131,6 +137,7 @@ func (s *Server) registerPlatformTools() {
 
 	s.registerTool(ToolDef{
 		Name:          "whiteboard_delete_element",
+		ModuleID:      "builtin.whiteboard",
 		Description:   "Delete a whiteboard element and broadcast wb.delete",
 		RequiredScope: ScopeWhiteboardWrite,
 		InputSchema: map[string]any{
@@ -163,6 +170,7 @@ func (s *Server) registerPlatformTools() {
 
 	s.registerTool(ToolDef{
 		Name:          "whiteboard_clear",
+		ModuleID:      "builtin.whiteboard",
 		Description:   "Clear all elements on a whiteboard board and broadcast wb.clear",
 		RequiredScope: ScopeWhiteboardWrite,
 		InputSchema: map[string]any{
@@ -442,7 +450,10 @@ func (s *Server) registerPlatformTools() {
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"keys": keys}, nil
+			return map[string]any{
+				"keys":                     keys,
+				"bootstrap_key_configured": s.cfg.MCPBootstrapKeyValid(),
+			}, nil
 		},
 	})
 
@@ -460,7 +471,7 @@ func (s *Server) registerPlatformTools() {
 				"scopes":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"preset":           map[string]any{"type": "string", "enum": []string{"readonly", "kanban", "bot", "operator", "admin"}},
 				"allowed_channels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"expires_in_hours": map[string]any{"type": "integer", "minimum": 1},
+				"expires_in_hours": map[string]any{"type": "integer", "minimum": 1, "maximum": MaxMCPKeyExpiryHours},
 				"e2ee_pubkey":      map[string]any{"type": "string", "description": "Optional 32-byte X25519 public key (base64url) generated locally for key-scoped Zero-Knowledge E2EE"},
 			},
 		},
@@ -488,9 +499,12 @@ func (s *Server) registerPlatformTools() {
 			if err != nil {
 				return nil, err
 			}
-			expHours, _, err := optInt(args, "expires_in_hours")
+			expHours, hasExp, err := optInt(args, "expires_in_hours")
 			if err != nil {
 				return nil, err
+			}
+			if hasExp && (expHours < 1 || expHours > MaxMCPKeyExpiryHours) {
+				return nil, fmt.Errorf("%w: expires_in_hours must be between 1 and %d", errInvalidParams, MaxMCPKeyExpiryHours)
 			}
 			e2eePub, _, err := optString(args, "e2ee_pubkey")
 			if err != nil {
@@ -541,6 +555,9 @@ func (s *Server) registerPlatformTools() {
 			}
 			if existingKey.BotID != "" {
 				return nil, fmt.Errorf("%w: use bots_grant_room_keys for bot accounts", errInvalidParams)
+			}
+			if len(existingKey.E2EEPubkey) != 32 {
+				return nil, fmt.Errorf("%w: mcp key has no client-generated 32-byte e2ee_pubkey", errInvalidParams)
 			}
 			rawKeys, ok := args["keys"].([]any)
 			if !ok || len(rawKeys) == 0 || len(rawKeys) > 1000 {
@@ -652,6 +669,9 @@ func (s *Server) CreateMCPKeyForUserWithE2EE(createdBy, ownerUserID, name string
 	rawKey, prefix, hash, err := auth.NewMCPAPIKey()
 	if err != nil {
 		return store.MCPAPIKey{}, "", err
+	}
+	if expiresInHours < 0 || expiresInHours > MaxMCPKeyExpiryHours {
+		return store.MCPAPIKey{}, "", fmt.Errorf("%w: expires_in_hours must be between 1 and %d (or omitted)", errInvalidParams, MaxMCPKeyExpiryHours)
 	}
 	now := time.Now().Unix()
 	var exp *int64

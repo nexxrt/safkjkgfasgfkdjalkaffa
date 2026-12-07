@@ -116,7 +116,11 @@ func (h *Hub) VoiceRoomsSnapshotForUser(userID, role string) []VoiceRoomSnapshot
 }
 
 func (h *Hub) sendVoiceSnapshot(c *Client) {
-	rooms := h.VoiceRoomsSnapshotForUser(c.UserID, c.Role)
+	liveRole, active := h.liveClientRole(c)
+	if !active {
+		return
+	}
+	rooms := h.VoiceRoomsSnapshotForUser(c.UserID, liveRole)
 	raw, _ := json.Marshal(map[string]any{"rooms": rooms})
 	h.sendRaw(c, Envelope{
 		Type:    "voice.snapshot",
@@ -151,7 +155,15 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 		})
 		return
 	}
-	allowed, err := h.store.CanUserAccessChannel(channelID, c.UserID, c.Role)
+	liveRole, active := h.liveClientRole(c)
+	if !active {
+		h.SendToDevice(c.DeviceID, "voice.error", map[string]any{
+			"channel_id": channelID,
+			"error":      "channel access denied",
+		})
+		return
+	}
+	allowed, err := h.store.CanUserAccessChannel(channelID, c.UserID, liveRole)
 	if err != nil || !allowed {
 		h.SendToDevice(c.DeviceID, "voice.error", map[string]any{
 			"channel_id": channelID,

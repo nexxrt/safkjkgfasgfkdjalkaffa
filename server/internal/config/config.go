@@ -1,9 +1,11 @@
 package config
 
 import (
+	"math"
 	"os"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 type Config struct {
@@ -92,9 +94,33 @@ func envBool(key string, def bool) bool {
 	}
 }
 
-// MCPBootstrapKeyValid requires at least 32 characters so weak static dev keys are rejected fail-closed.
+// MCPBootstrapKeyValid requires a high-entropy break-glass credential (>= 32 chars,
+// no whitespace, at least 10 distinct characters, and Shannon entropy >= 3.2 bits/char)
+// so trivial or repeated static values like "aaaa..." are rejected fail-closed.
 func (c Config) MCPBootstrapKeyValid() bool {
-	return len(c.MCPBootstrapKey) >= 32
+	key := c.MCPBootstrapKey
+	if len(key) < 32 {
+		return false
+	}
+	counts := make(map[rune]int)
+	total := 0
+	for _, r := range key {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+		counts[r]++
+		total++
+	}
+	if len(counts) < 10 || total < 32 {
+		return false
+	}
+	var entropy float64
+	fTotal := float64(total)
+	for _, cnt := range counts {
+		p := float64(cnt) / fTotal
+		entropy -= p * math.Log2(p)
+	}
+	return entropy >= 3.2
 }
 
 func envList(key string) []string {

@@ -40,7 +40,6 @@ const (
 	maxMCPRequestsPerKey       = 120
 	maxMCPGlobalRequests       = 600
 	maxMCPAuthFailuresPerIP    = 10
-	maxMCPGlobalAuthFailures   = 120
 )
 
 var (
@@ -97,7 +96,6 @@ type Manager struct {
 	mcpRequests             map[string][]time.Time
 	globalMCPRequests       []time.Time
 	mcpAuthFailures         map[string][]time.Time
-	globalMCPAuthFailures   []time.Time
 	webAuthnChallenges      map[string]WebAuthnChallenge
 }
 
@@ -178,7 +176,6 @@ func (m *Manager) pruneLocked(now time.Time) {
 			m.mcpRequests[key] = kept
 		}
 	}
-	m.globalMCPAuthFailures = pruneTimes(m.globalMCPAuthFailures, cutoff)
 	for ip, values := range m.mcpAuthFailures {
 		if kept := pruneTimes(values, cutoff); len(kept) == 0 {
 			delete(m.mcpAuthFailures, ip)
@@ -574,6 +571,18 @@ func (m *Manager) RevokeWebSocketTicketsForMCPKey(mcpKeyID string) {
 	}
 }
 
+// RevokeAllMCPWebSocketTickets invalidates every pending MCP/bot WebSocket ticket
+// (e.g. when the built-in MCP module is disabled).
+func (m *Manager) RevokeAllMCPWebSocketTickets() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for ticket, value := range m.webSocketTickets {
+		if value.MCPKeyID != "" {
+			delete(m.webSocketTickets, ticket)
+		}
+	}
+}
+
 func (m *Manager) RevokeWebSocketTicketsForUser(userID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -673,7 +682,9 @@ func NewMCPAPIKey() (raw string, prefix string, hash string, err error) {
 	return raw, prefix, HashString(raw), nil
 }
 
-// CheckMCPAuthFailureLimit enforces per-IP and global rate limits on failed MCP key attempts.
+// CheckMCPAuthFailureLimit enforces per-IP rate limits on failed MCP key attempts.
+// Deliberately avoids any global unauthenticated failure lockout so distributed
+// invalid-key probes from attacker IPs cannot DoS valid MCP keys on other IPs.
 func (m *Manager) CheckMCPAuthFailureLimit(ip string) bool {
 	if ip == "" {
 		ip = "unknown"
@@ -681,19 +692,10 @@ func (m *Manager) CheckMCPAuthFailureLimit(ip string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pruneLocked(time.Now())
-	if len(m.globalMCPAuthFailures) >= maxMCPGlobalAuthFailures {
-		return false
-	}
-	if len(m.mcpAuthFailures[ip]) >= maxMCPAuthFailuresPerIP {
-		return false
-	}
-	if _, exists := m.mcpAuthFailures[ip]; !exists && len(m.mcpAuthFailures) >= maxTrackedAuthIPs {
-		return false
-	}
-	return true
+	return len(m.mcpAuthFailures[ip]) < maxMCPAuthFailuresPerIP
 }
 
-// RecordMCPAuthFailure records an invalid MCP API key attempt for rate limiting.
+// RecordMCPAuthFailure records an invalid MCP API key attempt for per-IP rate limiting.
 func (m *Manager) RecordMCPAuthFailure(ip string) {
 	if ip == "" {
 		ip = "unknown"
@@ -702,12 +704,30 @@ func (m *Manager) RecordMCPAuthFailure(ip string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pruneLocked(now)
-	m.globalMCPAuthFailures = append(m.globalMCPAuthFailures, now)
 	if _, exists := m.mcpAuthFailures[ip]; exists {
 		m.mcpAuthFailures[ip] = append(m.mcpAuthFailures[ip], now)
-	} else if len(m.mcpAuthFailures) < maxTrackedAuthIPs {
-		m.mcpAuthFailures[ip] = []time.Time{now}
+		return
 	}
+	if len(m.mcpAuthFailures) >= maxTrackedAuthIPs {
+		// Evict the IP with the oldest most-recent failure so new sources remain bounded without global DoS.
+		var oldestIP string
+		var oldestTime time.Time
+		for candIP, times := range m.mcpAuthFailures {
+			if len(times) == 0 {
+				oldestIP = candIP
+				break
+			}
+			last := times[len(times)-1]
+			if oldestIP == "" || last.Before(oldestTime) {
+				oldestIP = candIP
+				oldestTime = last
+			}
+		}
+		if oldestIP != "" {
+			delete(m.mcpAuthFailures, oldestIP)
+		}
+	}
+	m.mcpAuthFailures[ip] = []time.Time{now}
 }
 
 // AllowMCPRequest enforces per-(IP, keyPrefix) and global request throughput limits for MCP.

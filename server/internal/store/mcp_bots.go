@@ -431,13 +431,17 @@ func (s *Store) SaveMCPKeyRoomKeys(keyID string, keys []RoomKey) error {
 	defer func() { _ = tx.Rollback() }()
 
 	var revoked sql.NullInt64
-	if err := tx.QueryRow(`SELECT revoked_at FROM mcp_api_keys WHERE key_id = ?`, keyID).Scan(&revoked); err != nil {
+	var e2eePub []byte
+	if err := tx.QueryRow(`SELECT revoked_at, e2ee_pubkey FROM mcp_api_keys WHERE key_id = ?`, keyID).Scan(&revoked, &e2eePub); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
 		return err
 	}
 	if revoked.Valid {
+		return ErrConflict
+	}
+	if len(e2eePub) != 32 {
 		return ErrConflict
 	}
 	for _, rk := range keys {
@@ -733,9 +737,13 @@ func (s *Store) UpdateBot(botID string, patch BotPatch, now int64) (Bot, error) 
 	); err != nil {
 		return Bot{}, err
 	}
+	idPub := cur.IdentityPubkey
+	if idPub == nil {
+		idPub = []byte{}
+	}
 	if _, err := tx.Exec(
 		`UPDATE users SET display_name = ?, bio = ?, avatar_color = ?, identity_pubkey = ?, disabled = ? WHERE user_id = ?`,
-		cur.DisplayName, cur.Description, cur.AvatarColor, cur.IdentityPubkey, boolToInt(!cur.Enabled), cur.UserID,
+		cur.DisplayName, cur.Description, cur.AvatarColor, idPub, boolToInt(!cur.Enabled), cur.UserID,
 	); err != nil {
 		return Bot{}, err
 	}
