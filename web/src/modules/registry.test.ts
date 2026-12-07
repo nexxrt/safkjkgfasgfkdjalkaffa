@@ -118,7 +118,12 @@ describe("Client Modular Runtime (EventBus, Permissions, Isolation)", () => {
     // Topic prefix isolation
     await expect(apiA.emit("core.spoof", {})).rejects.toThrow(ModulePermissionError);
     await apiA.emit("mod.community.alpha.ready", { ok: true });
-    expect(transport.emitEvent).toHaveBeenCalledWith("community.alpha", "mod.community.alpha.ready", { ok: true });
+    expect(transport.emitEvent).toHaveBeenCalledWith(
+      "community.alpha",
+      "mod.community.alpha.ready",
+      { ok: true },
+      expect.objectContaining({ eventId: expect.any(String) }),
+    );
 
     // Disabling module immediately blocks API calls
     stateA = { ...stateA, enabled: false, status: "disabled" };
