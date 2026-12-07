@@ -12,6 +12,11 @@ import (
 	"time"
 )
 
+const (
+	maxModuleEventsPerMinute = 30
+	maxTrackedEventBuckets   = 4096
+)
+
 // PersistedModule is the storage representation saved in SQLite.
 type PersistedModule struct {
 	ModuleID     string
@@ -36,7 +41,13 @@ type KVEntry struct {
 	UpdatedAt int64           `json:"updated_at"`
 }
 
-// Persistence abstracts SQLite storage for modules and isolated module KV.
+// EventAudience controls who may receive a WebSocket delivery of a module event.
+type EventAudience struct {
+	Scope     string `json:"scope,omitempty"`      // "self" | "admins" | "channel" | "room" | "server_only"
+	ChannelID string `json:"channel_id,omitempty"` // required when Scope == "channel"
+}
+
+// Persistence abstracts SQLite storage for modules, secrets, and isolated module KV.
 type Persistence interface {
 	ListModules() ([]PersistedModule, error)
 	GetModule(moduleID string) (PersistedModule, error)
@@ -44,9 +55,12 @@ type Persistence interface {
 	DeleteModule(moduleID string) error
 	GetModuleKV(moduleID, scope, key string) (KVEntry, error)
 	ListModuleKV(moduleID, scope string) ([]KVEntry, error)
-	CountModuleKV(moduleID string) (int, error)
-	SetModuleKV(entry KVEntry) error
+	SetModuleKVWithQuota(entry KVEntry, maxKeys int, maxTotalBytes int64) error
 	DeleteModuleKV(moduleID, scope, key string) error
+	SetModuleSecret(moduleID, key, value, updatedBy string, updatedAt int64) error
+	DeleteModuleSecret(moduleID, key string) error
+	ListModuleSecretKeys(moduleID string) ([]string, error)
+	GetModuleSecrets(moduleID string) (map[string]string, error)
 }
 
 // Actor identifies the authenticated user invoking a module operation.
@@ -63,11 +77,17 @@ type ServerHandler interface {
 	HandleAction(ctx context.Context, action string, payload map[string]any, actor Actor) (map[string]any, error)
 }
 
-// WebhookCaller executes SSRF-validated outbound HTTP webhooks for third-party server/hybrid modules.
-type WebhookCaller func(ctx context.Context, rawURL string, body map[string]any) (map[string]any, error)
+// WebhookCaller executes SSRF- and HTTPS-validated outbound HTTP webhooks for third-party server/hybrid modules.
+type WebhookCaller func(ctx context.Context, rawURL string, body map[string]any, secrets map[string]string) (map[string]any, error)
 
-// BroadcastFunc pushes module lifecycle / custom events to connected WebSocket clients.
+// BroadcastFunc pushes redacted module lifecycle events to connected WebSocket clients.
 type BroadcastFunc func(eventType string, payload map[string]any)
+
+// EventDeliverFunc delivers an audience-scoped module event to authorized WebSocket recipients.
+type EventDeliverFunc func(audience EventAudience, actorUserID, eventType string, payload map[string]any)
+
+// ChannelAccessChecker verifies whether an actor can access a specific channel.
+type ChannelAccessChecker func(channelID, userID, role string) (bool, error)
 
 type loadedEntry struct {
 	state   ModuleState
@@ -84,7 +104,12 @@ type Registry struct {
 	builtins      map[string]Manifest
 	handlers      map[string]ServerHandler
 	broadcast     BroadcastFunc
+	deliverEvent  EventDeliverFunc
+	channelAccess ChannelAccessChecker
 	webhookCaller WebhookCaller
+
+	eventRateMu sync.Mutex
+	eventRates  map[string][]time.Time
 }
 
 func NewRegistry(st Persistence, log *slog.Logger) *Registry {
@@ -92,12 +117,13 @@ func NewRegistry(st Persistence, log *slog.Logger) *Registry {
 		log = slog.Default()
 	}
 	r := &Registry{
-		store:    st,
-		bus:      NewEventBus(log),
-		log:      log,
-		entries:  make(map[string]*loadedEntry),
-		builtins: make(map[string]Manifest),
-		handlers: make(map[string]ServerHandler),
+		store:      st,
+		bus:        NewEventBus(log),
+		log:        log,
+		entries:    make(map[string]*loadedEntry),
+		builtins:   make(map[string]Manifest),
+		handlers:   make(map[string]ServerHandler),
+		eventRates: make(map[string][]time.Time),
 	}
 	for _, m := range BuiltinManifests() {
 		r.builtins[m.ID] = m
@@ -115,6 +141,18 @@ func (r *Registry) SetBroadcaster(fn BroadcastFunc) {
 	r.broadcast = fn
 }
 
+func (r *Registry) SetEventDeliverer(fn EventDeliverFunc) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.deliverEvent = fn
+}
+
+func (r *Registry) SetChannelAccessChecker(fn ChannelAccessChecker) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.channelAccess = fn
+}
+
 func (r *Registry) SetWebhookCaller(fn WebhookCaller) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -130,8 +168,24 @@ func (r *Registry) RegisterBuiltinHandler(moduleID string, handler ServerHandler
 	}
 }
 
+// PublicState strips secret settings and webhook URLs so public API responses and WS broadcasts never disclose credentials.
+func PublicState(st ModuleState) ModuleState {
+	out := cloneState(st)
+	secretSet := secretFieldSet(out.Manifest.SettingsSchema)
+	for k := range secretSet {
+		delete(out.Settings, k)
+	}
+	if out.Manifest.Entrypoints.Server != nil {
+		srvCopy := *out.Manifest.Entrypoints.Server
+		srvCopy.WebhookURL = ""
+		out.Manifest.Entrypoints.Server = &srvCopy
+	}
+	return out
+}
+
 // Bootstrap seeds built-in modules on first launch, restores persisted state across restarts,
-// and activates enabled modules in dependency order.
+// quarantines broken/cyclic modules without affecting independent components, and activates
+// enabled modules in topological dependency order.
 func (r *Registry) Bootstrap(ctx context.Context) error {
 	now := time.Now().Unix()
 
@@ -159,10 +213,12 @@ func (r *Registry) Bootstrap(ctx context.Context) error {
 			installedBy = prev.InstalledBy
 			var parsed map[string]any
 			if err := json.Unmarshal([]byte(prev.SettingsJSON), &parsed); err == nil && parsed != nil {
-				if norm, err := ValidateAndNormalizeSettings(bm.SettingsSchema, parsed); err == nil {
-					settings = norm
-				}
+				settings = MigrateSettings(bm.SettingsSchema, parsed)
 			}
+		}
+		var secretKeys []string
+		if r.store != nil {
+			secretKeys, _ = r.store.ListModuleSecretKeys(id)
 		}
 		manifestRaw, _ := json.Marshal(bm)
 		settingsRaw, _ := json.Marshal(settings)
@@ -198,6 +254,7 @@ func (r *Registry) Bootstrap(ctx context.Context) error {
 				Status:      status,
 				Manifest:    bm,
 				Settings:    settings,
+				SecretKeys:  secretKeys,
 				InstalledBy: installedBy,
 				InstalledAt: installedAt,
 				UpdatedAt:   now,
@@ -232,9 +289,11 @@ func (r *Registry) Bootstrap(ctx context.Context) error {
 			_ = json.Unmarshal([]byte(row.SettingsJSON), &settings)
 		}
 		if status != "error" {
-			if norm, err := ValidateAndNormalizeSettings(m.SettingsSchema, settings); err == nil {
-				settings = norm
-			}
+			settings = MigrateSettings(m.SettingsSchema, settings)
+		}
+		var secretKeys []string
+		if r.store != nil {
+			secretKeys, _ = r.store.ListModuleSecretKeys(id)
 		}
 		r.entries[id] = &loadedEntry{
 			state: ModuleState{
@@ -247,6 +306,7 @@ func (r *Registry) Bootstrap(ctx context.Context) error {
 				LastError:   lastErr,
 				Manifest:    m,
 				Settings:    settings,
+				SecretKeys:  secretKeys,
 				InstalledBy: row.InstalledBy,
 				InstalledAt: row.InstalledAt,
 				UpdatedAt:   row.UpdatedAt,
@@ -254,35 +314,61 @@ func (r *Registry) Bootstrap(ctx context.Context) error {
 		}
 	}
 
-	// Re-verify dependency satisfaction for active third-party modules on boot.
-	for _, entry := range r.entries {
-		if entry.state.Status != "active" {
-			continue
-		}
-		if err := r.checkDependenciesLocked(entry.state.Manifest, true); err != nil {
+	// Detect cycles in persisted graph: mark ONLY cyclic components as "error" while keeping independent modules healthy.
+	cyclicIDs := r.findCyclicModulesLocked()
+	for id := range cyclicIDs {
+		if entry, ok := r.entries[id]; ok && !entry.state.Builtin {
 			entry.state.Status = "error"
 			entry.state.Enabled = false
-			entry.state.LastError = err.Error()
+			entry.state.LastError = fmt.Sprintf("%s: module %q participates in a dependency cycle", ErrCyclicDependency.Error(), id)
 		}
 	}
 
-	// Run OnEnable hooks for active native handlers.
-	toStart := make([]*loadedEntry, 0, len(r.entries))
-	for _, e := range r.entries {
-		if e.state.Enabled && e.handler != nil {
-			toStart = append(toStart, e)
+	// Re-verify dependency satisfaction iteratively to a fixed point (cascading failures from cyclic/errored deps).
+	for {
+		changed := false
+		for _, entry := range r.entries {
+			if entry.state.Status != "active" {
+				continue
+			}
+			if err := r.checkDependenciesLocked(entry.state.Manifest, true); err != nil {
+				entry.state.Status = "error"
+				entry.state.Enabled = false
+				entry.state.LastError = err.Error()
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	// Compute deterministic topological activation order (dependencies before dependents).
+	orderedIDs := r.topologicalActiveOrderLocked()
+	type startTarget struct {
+		entry    *loadedEntry
+		settings map[string]any
+	}
+	toStart := make([]startTarget, 0, len(orderedIDs))
+	for _, id := range orderedIDs {
+		e := r.entries[id]
+		if e != nil && e.state.Enabled && e.state.Status == "active" && e.handler != nil {
+			toStart = append(toStart, startTarget{
+				entry:    e,
+				settings: cloneMap(e.state.Settings),
+			})
 		}
 	}
 	r.mu.Unlock()
 
-	for _, e := range toStart {
-		if err := e.handler.OnEnable(ctx, cloneMap(e.state.Settings)); err != nil {
+	for _, target := range toStart {
+		if err := target.entry.handler.OnEnable(ctx, target.settings); err != nil {
 			r.mu.Lock()
-			e.state.Status = "error"
-			e.state.Enabled = false
-			e.state.LastError = err.Error()
+			target.entry.state.Status = "error"
+			target.entry.state.Enabled = false
+			target.entry.state.LastError = err.Error()
 			r.mu.Unlock()
-			r.log.Error("module OnEnable failed", "module_id", e.state.ModuleID, "err", err)
+			r.log.Error("module OnEnable failed", "module_id", target.entry.state.ModuleID, "err", err)
 		}
 	}
 	return nil
@@ -296,13 +382,13 @@ func (r *Registry) IsEnabled(moduleID string) bool {
 	return ok && e.state.Enabled && e.state.Status == "active"
 }
 
-// List returns all registered modules sorted deterministically (built-ins first, then third-party by ID).
+// List returns redacted public states for all registered modules sorted deterministically (built-ins first, then by ID).
 func (r *Registry) List() []ModuleState {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]ModuleState, 0, len(r.entries))
 	for _, e := range r.entries {
-		out = append(out, cloneState(e.state))
+		out = append(out, PublicState(e.state))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Builtin != out[j].Builtin {
@@ -313,6 +399,7 @@ func (r *Registry) List() []ModuleState {
 	return out
 }
 
+// Get returns the redacted public state for one module.
 func (r *Registry) Get(moduleID string) (ModuleState, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -320,7 +407,110 @@ func (r *Registry) Get(moduleID string) (ModuleState, error) {
 	if !ok {
 		return ModuleState{}, ErrModuleNotFound
 	}
-	return cloneState(e.state), nil
+	return PublicState(e.state), nil
+}
+
+// GetAdmin returns the admin view of a module (preserving WebhookURL and secret key names, never plaintext secret values).
+func (r *Registry) GetAdmin(moduleID string) (ModuleState, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	e, ok := r.entries[moduleID]
+	if !ok {
+		return ModuleState{}, ErrModuleNotFound
+	}
+	st := cloneState(e.state)
+	for k := range secretFieldSet(st.Manifest.SettingsSchema) {
+		delete(st.Settings, k)
+	}
+	return st, nil
+}
+
+// GetSecrets returns stored secrets for a module (caller MUST enforce admin authorization).
+func (r *Registry) GetSecrets(moduleID string) (map[string]string, error) {
+	r.mu.RLock()
+	_, ok := r.entries[moduleID]
+	st := r.store
+	r.mu.RUnlock()
+	if !ok {
+		return nil, ErrModuleNotFound
+	}
+	if st == nil {
+		return map[string]string{}, nil
+	}
+	return st.GetModuleSecrets(moduleID)
+}
+
+// SetSecret writes or updates one declared secret setting (or "webhook_secret") for a module.
+func (r *Registry) SetSecret(moduleID, key, value string, actor Actor) ([]string, error) {
+	key = strings.TrimSpace(key)
+	if !settingKeyPattern.MatchString(key) {
+		return nil, fmt.Errorf("%w: invalid secret key %q", ErrInvalidSettings, key)
+	}
+	if len(value) == 0 || len([]rune(value)) > 2048 {
+		return nil, fmt.Errorf("%w: secret value must be 1..2048 characters", ErrInvalidSettings)
+	}
+
+	r.mu.Lock()
+	entry, ok := r.entries[moduleID]
+	if !ok {
+		r.mu.Unlock()
+		return nil, ErrModuleNotFound
+	}
+	if !isAllowedSecretKey(entry.state.Manifest, key) {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("%w: secret key %q is not declared in settings_schema", ErrInvalidSettings, key)
+	}
+	now := time.Now().Unix()
+	if r.store != nil {
+		if err := r.store.SetModuleSecret(moduleID, key, value, actor.UserID, now); err != nil {
+			r.mu.Unlock()
+			return nil, err
+		}
+		keys, err := r.store.ListModuleSecretKeys(moduleID)
+		if err != nil {
+			r.mu.Unlock()
+			return nil, err
+		}
+		entry.state.SecretKeys = keys
+	} else {
+		entry.state.SecretKeys = addUniqueSorted(entry.state.SecretKeys, key)
+	}
+	entry.state.UpdatedAt = now
+	keysCopy := append([]string(nil), entry.state.SecretKeys...)
+	r.mu.Unlock()
+	return keysCopy, nil
+}
+
+// DeleteSecret deletes one stored secret key for a module.
+func (r *Registry) DeleteSecret(moduleID, key string) ([]string, error) {
+	key = strings.TrimSpace(key)
+	if !settingKeyPattern.MatchString(key) {
+		return nil, fmt.Errorf("%w: invalid secret key %q", ErrInvalidSettings, key)
+	}
+	r.mu.Lock()
+	entry, ok := r.entries[moduleID]
+	if !ok {
+		r.mu.Unlock()
+		return nil, ErrModuleNotFound
+	}
+	if r.store != nil {
+		if err := r.store.DeleteModuleSecret(moduleID, key); err != nil {
+			r.mu.Unlock()
+			return nil, err
+		}
+		keys, err := r.store.ListModuleSecretKeys(moduleID)
+		if err != nil {
+			r.mu.Unlock()
+			return nil, err
+		}
+		entry.state.SecretKeys = keys
+	} else {
+		entry.state.SecretKeys = removeString(entry.state.SecretKeys, key)
+	}
+	entry.state.UpdatedAt = time.Now().Unix()
+	keysCopy := append([]string(nil), entry.state.SecretKeys...)
+	r.mu.Unlock()
+	return keysCopy, nil
 }
 
 // Install installs a new third-party client, server, or hybrid module from its manifest.
@@ -330,6 +520,10 @@ func (r *Registry) Install(ctx context.Context, m Manifest, actor Actor) (Module
 		return ModuleState{}, fmt.Errorf("%w: third-party modules cannot use reserved prefix builtin.*", ErrBuiltinProtected)
 	}
 	if err := ValidateManifest(m); err != nil {
+		return ModuleState{}, err
+	}
+	settings, err := ValidateAndNormalizeSettings(m.SettingsSchema, defaultSettings(m.SettingsSchema))
+	if err != nil {
 		return ModuleState{}, err
 	}
 
@@ -342,12 +536,15 @@ func (r *Registry) Install(ctx context.Context, m Manifest, actor Actor) (Module
 		r.mu.Unlock()
 		return ModuleState{}, ErrModuleLimit
 	}
+	if err := r.detectDependencyCycleLocked(m.ID, m.Dependencies); err != nil {
+		r.mu.Unlock()
+		return ModuleState{}, err
+	}
 	if err := r.checkDependenciesLocked(m, true); err != nil {
 		r.mu.Unlock()
 		return ModuleState{}, err
 	}
 
-	settings := defaultSettings(m.SettingsSchema)
 	now := time.Now().Unix()
 	manifestRaw, _ := json.Marshal(m)
 	settingsRaw, _ := json.Marshal(settings)
@@ -383,6 +580,7 @@ func (r *Registry) Install(ctx context.Context, m Manifest, actor Actor) (Module
 		UpdatedAt:   now,
 	}
 	r.entries[m.ID] = &loadedEntry{state: st}
+	pub := PublicState(st)
 	bc := r.broadcast
 	r.mu.Unlock()
 
@@ -390,15 +588,15 @@ func (r *Registry) Install(ctx context.Context, m Manifest, actor Actor) (Module
 		Topic:        "core.module.installed",
 		SourceModule: "core",
 		ActorUserID:  actor.UserID,
-		Payload:      map[string]any{"module_id": st.ModuleID, "version": st.Version, "kind": st.Kind},
+		Payload:      map[string]any{"module_id": pub.ModuleID, "version": pub.Version, "kind": pub.Kind},
 	})
 	if bc != nil {
-		bc("module.updated", map[string]any{"action": "installed", "module": st})
+		bc("module.updated", map[string]any{"action": "installed", "module": pub})
 	}
-	return cloneState(st), nil
+	return pub, nil
 }
 
-// Update upgrades an installed third-party module in-place while preserving settings & isolated KV data.
+// Update upgrades an installed third-party module in-place while preserving compatible settings & isolated KV data.
 func (r *Registry) Update(ctx context.Context, moduleID string, m Manifest, actor Actor) (ModuleState, error) {
 	if m.ID == "" {
 		m.ID = moduleID
@@ -421,17 +619,22 @@ func (r *Registry) Update(ctx context.Context, moduleID string, m Manifest, acto
 		r.mu.Unlock()
 		return ModuleState{}, ErrBuiltinProtected
 	}
+	if err := r.detectDependencyCycleLocked(moduleID, m.Dependencies); err != nil {
+		r.mu.Unlock()
+		return ModuleState{}, err
+	}
 	if err := r.checkDependenciesLocked(m, entry.state.Enabled); err != nil {
 		r.mu.Unlock()
 		return ModuleState{}, err
 	}
-	// Verify no dependent module is broken by the new version.
+	// Verify no installed dependent (required OR optional) is broken by the new version.
+	// This keeps runtime invariants consistent with Bootstrap's checkDependenciesLocked.
 	for otherID, other := range r.entries {
 		if otherID == moduleID {
 			continue
 		}
 		for _, dep := range other.state.Manifest.Dependencies {
-			if dep.ID == moduleID && !dep.Optional && dep.VersionRange != "" {
+			if dep.ID == moduleID && dep.VersionRange != "" {
 				ok, err := SatisfiesVersionRange(m.Version, dep.VersionRange)
 				if err != nil || !ok {
 					r.mu.Unlock()
@@ -441,21 +644,8 @@ func (r *Registry) Update(ctx context.Context, moduleID string, m Manifest, acto
 		}
 	}
 
-	// Preserve existing settings keys still present in new schema, apply defaults for new keys.
-	merged := make(map[string]any)
-	schemaKeys := make(map[string]bool, len(m.SettingsSchema))
-	for _, f := range m.SettingsSchema {
-		schemaKeys[f.Key] = true
-	}
-	for k, v := range entry.state.Settings {
-		if schemaKeys[k] {
-			merged[k] = v
-		}
-	}
-	settings, err := ValidateAndNormalizeSettings(m.SettingsSchema, merged)
-	if err != nil {
-		settings = defaultSettings(m.SettingsSchema)
-	}
+	// Field-level settings migration: keep every compatible setting, reset only individually incompatible fields.
+	settings := MigrateSettings(m.SettingsSchema, entry.state.Settings)
 
 	now := time.Now().Unix()
 	manifestRaw, _ := json.Marshal(m)
@@ -488,7 +678,7 @@ func (r *Registry) Update(ctx context.Context, moduleID string, m Manifest, acto
 		entry.state.Status = "active"
 		entry.state.LastError = ""
 	}
-	st := cloneState(entry.state)
+	pub := PublicState(entry.state)
 	bc := r.broadcast
 	r.mu.Unlock()
 
@@ -496,15 +686,16 @@ func (r *Registry) Update(ctx context.Context, moduleID string, m Manifest, acto
 		Topic:        "core.module.updated",
 		SourceModule: "core",
 		ActorUserID:  actor.UserID,
-		Payload:      map[string]any{"module_id": st.ModuleID, "version": st.Version, "kind": st.Kind},
+		Payload:      map[string]any{"module_id": pub.ModuleID, "version": pub.Version, "kind": pub.Kind},
 	})
 	if bc != nil {
-		bc("module.updated", map[string]any{"action": "updated", "module": st})
+		bc("module.updated", map[string]any{"action": "updated", "module": pub})
 	}
-	return st, nil
+	return pub, nil
 }
 
-// SetEnabled enables or disables any module (built-in or third-party) while enforcing dependency invariants.
+// SetEnabled enables or disables any module (built-in or third-party) while enforcing dependency invariants
+// and persistence-first atomic rollback so runtime state, EventBus subscriptions, and SQLite never diverge.
 func (r *Registry) SetEnabled(ctx context.Context, moduleID string, enabled bool, actor Actor) (ModuleState, error) {
 	r.mu.Lock()
 	entry, ok := r.entries[moduleID]
@@ -514,6 +705,10 @@ func (r *Registry) SetEnabled(ctx context.Context, moduleID string, enabled bool
 	}
 	if enabled {
 		if err := ValidateManifest(entry.state.Manifest); err != nil {
+			r.mu.Unlock()
+			return ModuleState{}, err
+		}
+		if err := r.detectDependencyCycleLocked(moduleID, entry.state.Manifest.Dependencies); err != nil {
 			r.mu.Unlock()
 			return ModuleState{}, err
 		}
@@ -540,15 +735,9 @@ func (r *Registry) SetEnabled(ctx context.Context, moduleID string, enabled bool
 	settingsCopy := cloneMap(entry.state.Settings)
 	r.mu.Unlock()
 
-	if handler != nil {
-		if enabled {
-			if err := handler.OnEnable(ctx, settingsCopy); err != nil {
-				return ModuleState{}, err
-			}
-		} else {
-			if err := handler.OnDisable(ctx); err != nil {
-				return ModuleState{}, err
-			}
+	if enabled && handler != nil {
+		if err := handler.OnEnable(ctx, settingsCopy); err != nil {
+			return ModuleState{}, err
 		}
 	}
 
@@ -558,38 +747,72 @@ func (r *Registry) SetEnabled(ctx context.Context, moduleID string, enabled bool
 		r.mu.Unlock()
 		return ModuleState{}, ErrModuleNotFound
 	}
+	prevEnabled := entry.state.Enabled
+	prevStatus := entry.state.Status
+	prevLastErr := entry.state.LastError
+	prevUpdatedAt := entry.state.UpdatedAt
+
 	now := time.Now().Unix()
+	manifestRaw, _ := json.Marshal(entry.state.Manifest)
+	settingsRaw, _ := json.Marshal(entry.state.Settings)
+	targetRec := PersistedModule{
+		ModuleID:     entry.state.ModuleID,
+		Kind:         string(entry.state.Kind),
+		Version:      entry.state.Version,
+		Builtin:      entry.state.Builtin,
+		Enabled:      enabled,
+		ManifestJSON: string(manifestRaw),
+		SettingsJSON: string(settingsRaw),
+		InstalledBy:  entry.state.InstalledBy,
+		InstalledAt:  entry.state.InstalledAt,
+		UpdatedAt:    now,
+	}
+	// Persistence-first: commit SQLite BEFORE mutating in-memory state or unsubscribing EventBus!
+	if r.store != nil {
+		if err := r.store.UpsertModule(targetRec); err != nil {
+			r.mu.Unlock()
+			if enabled && handler != nil {
+				_ = handler.OnDisable(ctx)
+			}
+			return ModuleState{}, err
+		}
+	}
+
 	entry.state.Enabled = enabled
 	if enabled {
 		entry.state.Status = "active"
 		entry.state.LastError = ""
 	} else {
 		entry.state.Status = "disabled"
-		r.bus.UnsubscribeModule(moduleID)
 	}
 	entry.state.UpdatedAt = now
-	if r.store != nil {
-		manifestRaw, _ := json.Marshal(entry.state.Manifest)
-		settingsRaw, _ := json.Marshal(entry.state.Settings)
-		if err := r.store.UpsertModule(PersistedModule{
-			ModuleID:     entry.state.ModuleID,
-			Kind:         string(entry.state.Kind),
-			Version:      entry.state.Version,
-			Builtin:      entry.state.Builtin,
-			Enabled:      entry.state.Enabled,
-			ManifestJSON: string(manifestRaw),
-			SettingsJSON: string(settingsRaw),
-			InstalledBy:  entry.state.InstalledBy,
-			InstalledAt:  entry.state.InstalledAt,
-			UpdatedAt:    now,
-		}); err != nil {
-			r.mu.Unlock()
-			return ModuleState{}, err
-		}
-	}
-	st := cloneState(entry.state)
+	pub := PublicState(entry.state)
 	bc := r.broadcast
 	r.mu.Unlock()
+
+	if !enabled {
+		if handler != nil {
+			if err := handler.OnDisable(ctx); err != nil {
+				// Rollback persistence and in-memory state if disable hook fails.
+				r.mu.Lock()
+				if cur, stillExists := r.entries[moduleID]; stillExists {
+					cur.state.Enabled = prevEnabled
+					cur.state.Status = prevStatus
+					cur.state.LastError = prevLastErr
+					cur.state.UpdatedAt = prevUpdatedAt
+					if r.store != nil {
+						prevRec := targetRec
+						prevRec.Enabled = prevEnabled
+						prevRec.UpdatedAt = prevUpdatedAt
+						_ = r.store.UpsertModule(prevRec)
+					}
+				}
+				r.mu.Unlock()
+				return ModuleState{}, err
+			}
+		}
+		r.bus.UnsubscribeModule(moduleID)
+	}
 
 	r.bus.Publish(Event{
 		Topic:        "core.module.state_changed",
@@ -598,12 +821,12 @@ func (r *Registry) SetEnabled(ctx context.Context, moduleID string, enabled bool
 		Payload:      map[string]any{"module_id": moduleID, "enabled": enabled},
 	})
 	if bc != nil {
-		bc("module.updated", map[string]any{"action": "state_changed", "module": st})
+		bc("module.updated", map[string]any{"action": "state_changed", "module": pub})
 	}
-	return st, nil
+	return pub, nil
 }
 
-// Uninstall removes a third-party module and its isolated KV state. Built-in modules cannot be uninstalled.
+// Uninstall removes a third-party module and its isolated KV/secrets state. Built-in modules cannot be uninstalled.
 func (r *Registry) Uninstall(ctx context.Context, moduleID string, actor Actor) error {
 	r.mu.Lock()
 	entry, ok := r.entries[moduleID]
@@ -650,6 +873,8 @@ func (r *Registry) Uninstall(ctx context.Context, moduleID string, actor Actor) 
 }
 
 // UpdateSettings validates and persists settings for a module.
+// Secret fields (SettingField.Secret == true) are routed to module_secrets and never persisted
+// in settings_json, never returned in PublicState, and never broadcast over EventBus/WS.
 func (r *Registry) UpdateSettings(moduleID string, incoming map[string]any, actor Actor) (ModuleState, error) {
 	r.mu.Lock()
 	entry, ok := r.entries[moduleID]
@@ -657,38 +882,84 @@ func (r *Registry) UpdateSettings(moduleID string, incoming map[string]any, acto
 		r.mu.Unlock()
 		return ModuleState{}, ErrModuleNotFound
 	}
-	merged := cloneMap(entry.state.Settings)
-	for k, v := range incoming {
-		merged[k] = v
+
+	secretFields := secretFieldSet(entry.state.Manifest.SettingsSchema)
+	mergedPublic := cloneMap(entry.state.Settings)
+	for k := range secretFields {
+		delete(mergedPublic, k)
 	}
-	normalized, err := ValidateAndNormalizeSettings(entry.state.Manifest.SettingsSchema, merged)
+	secretUpdates := make(map[string]string)
+	for k, v := range incoming {
+		if secretFields[k] {
+			s, ok := v.(string)
+			if !ok || len([]rune(s)) > 2048 {
+				r.mu.Unlock()
+				return ModuleState{}, fmt.Errorf("%w: secret setting %q must be string <= 2048 chars", ErrInvalidSettings, k)
+			}
+			secretUpdates[k] = s
+			continue
+		}
+		mergedPublic[k] = v
+	}
+
+	normalized, err := ValidateAndNormalizeSettings(entry.state.Manifest.SettingsSchema, mergedPublic)
 	if err != nil {
 		r.mu.Unlock()
 		return ModuleState{}, err
 	}
+
 	now := time.Now().Unix()
-	entry.state.Settings = normalized
-	entry.state.UpdatedAt = now
+	manifestRaw, _ := json.Marshal(entry.state.Manifest)
+	settingsRaw, _ := json.Marshal(normalized)
+	rec := PersistedModule{
+		ModuleID:     entry.state.ModuleID,
+		Kind:         string(entry.state.Kind),
+		Version:      entry.state.Version,
+		Builtin:      entry.state.Builtin,
+		Enabled:      entry.state.Enabled,
+		ManifestJSON: string(manifestRaw),
+		SettingsJSON: string(settingsRaw),
+		InstalledBy:  entry.state.InstalledBy,
+		InstalledAt:  entry.state.InstalledAt,
+		UpdatedAt:    now,
+	}
+
+	// Persistence-first: persist module record and any secret updates BEFORE mutating in-memory state.
+	var nextSecretKeys []string
 	if r.store != nil {
-		manifestRaw, _ := json.Marshal(entry.state.Manifest)
-		settingsRaw, _ := json.Marshal(normalized)
-		if err := r.store.UpsertModule(PersistedModule{
-			ModuleID:     entry.state.ModuleID,
-			Kind:         string(entry.state.Kind),
-			Version:      entry.state.Version,
-			Builtin:      entry.state.Builtin,
-			Enabled:      entry.state.Enabled,
-			ManifestJSON: string(manifestRaw),
-			SettingsJSON: string(settingsRaw),
-			InstalledBy:  entry.state.InstalledBy,
-			InstalledAt:  entry.state.InstalledAt,
-			UpdatedAt:    now,
-		}); err != nil {
+		if err := r.store.UpsertModule(rec); err != nil {
 			r.mu.Unlock()
 			return ModuleState{}, err
 		}
+		for sk, sv := range secretUpdates {
+			if sv == "" {
+				if err := r.store.DeleteModuleSecret(moduleID, sk); err != nil {
+					r.mu.Unlock()
+					return ModuleState{}, err
+				}
+			} else {
+				if err := r.store.SetModuleSecret(moduleID, sk, sv, actor.UserID, now); err != nil {
+					r.mu.Unlock()
+					return ModuleState{}, err
+				}
+			}
+		}
+		nextSecretKeys, _ = r.store.ListModuleSecretKeys(moduleID)
+	} else {
+		nextSecretKeys = append([]string(nil), entry.state.SecretKeys...)
+		for sk, sv := range secretUpdates {
+			if sv == "" {
+				nextSecretKeys = removeString(nextSecretKeys, sk)
+			} else {
+				nextSecretKeys = addUniqueSorted(nextSecretKeys, sk)
+			}
+		}
 	}
-	st := cloneState(entry.state)
+
+	entry.state.Settings = normalized
+	entry.state.SecretKeys = nextSecretKeys
+	entry.state.UpdatedAt = now
+	pub := PublicState(entry.state)
 	bc := r.broadcast
 	r.mu.Unlock()
 
@@ -696,15 +967,15 @@ func (r *Registry) UpdateSettings(moduleID string, incoming map[string]any, acto
 		Topic:        "core.module.settings_updated",
 		SourceModule: "core",
 		ActorUserID:  actor.UserID,
-		Payload:      map[string]any{"module_id": moduleID, "settings": normalized},
+		Payload:      map[string]any{"module_id": moduleID, "settings": pub.Settings},
 	})
 	if bc != nil {
-		bc("module.updated", map[string]any{"action": "settings_updated", "module": st})
+		bc("module.updated", map[string]any{"action": "settings_updated", "module": pub})
 	}
-	return st, nil
+	return pub, nil
 }
 
-// RequirePermission enforces enabled state and declared manifest permission for any module resource access.
+// RequirePermission enforces enabled state, kind capability matrix, and declared manifest permission.
 func (r *Registry) RequirePermission(moduleID string, perm Permission) (ModuleState, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -715,19 +986,108 @@ func (r *Registry) RequirePermission(moduleID string, perm Permission) (ModuleSt
 	if !e.state.Enabled || e.state.Status != "active" {
 		return ModuleState{}, ErrModuleDisabled
 	}
+	if !PermissionAllowedForKind(e.state.Kind, perm) {
+		return ModuleState{}, fmt.Errorf("%w: module %q (%s) cannot exercise permission %q", ErrPermissionDenied, moduleID, e.state.Kind, perm)
+	}
 	if !e.state.Manifest.HasPermission(perm) {
 		return ModuleState{}, fmt.Errorf("%w: module %q lacks permission %q", ErrPermissionDenied, moduleID, perm)
 	}
 	return cloneState(e.state), nil
 }
 
-// Isolated per-module KV operations (module A can never access module B's keys).
-func (r *Registry) GetKV(moduleID, scope, key string) (KVEntry, error) {
-	if _, err := r.RequirePermission(moduleID, PermServerKV); err != nil {
+// ResolveAndAuthorizeKVScope separates caller ACL from module capability and enforces declared KVNamespaces.
+// - Non-admin callers may ONLY access their own "user:<selfID>" scope (via "me" or "user:<selfID>").
+// - "global" and any custom declared namespace are strictly admin-only.
+// - Arbitrary undeclared scopes are always rejected.
+func ResolveAndAuthorizeKVScope(manifest Manifest, rawScope string, actor Actor) (string, error) {
+	scope := strings.TrimSpace(rawScope)
+	if scope == "" {
+		scope = "global"
+	}
+	isAdmin := actor.Role == "admin"
+
+	var resolved string
+	var namespaceKind string // "global" | "user" | custom token
+	switch {
+	case scope == "global":
+		if !isAdmin {
+			return "", fmt.Errorf("%w: global module KV scope requires admin", ErrPermissionDenied)
+		}
+		resolved = "global"
+		namespaceKind = "global"
+	case scope == "me":
+		if strings.TrimSpace(actor.UserID) == "" {
+			return "", fmt.Errorf("%w: user identity required for personal module scope", ErrPermissionDenied)
+		}
+		resolved = "user:" + actor.UserID
+		namespaceKind = "user"
+	case strings.HasPrefix(scope, "user:"):
+		targetUID := strings.TrimPrefix(scope, "user:")
+		if targetUID == "" || !validKVToken(targetUID) {
+			return "", fmt.Errorf("%w: invalid user scope", ErrInvalidManifest)
+		}
+		if targetUID != actor.UserID && !isAdmin {
+			return "", fmt.Errorf("%w: cannot access another user's private module scope", ErrPermissionDenied)
+		}
+		resolved = "user:" + targetUID
+		namespaceKind = "user"
+	default:
+		if !validKVToken(scope) {
+			return "", fmt.Errorf("%w: invalid scope", ErrInvalidManifest)
+		}
+		if !isAdmin {
+			return "", fmt.Errorf("%w: non-admin callers may only access personal user scope", ErrPermissionDenied)
+		}
+		// Custom scopes MUST be explicitly declared in ServerEntrypoint.KVNamespaces.
+		if manifest.Entrypoints.Server == nil || !containsString(manifest.Entrypoints.Server.KVNamespaces, scope) {
+			return "", fmt.Errorf("%w: undeclared module KV scope %q", ErrPermissionDenied, scope)
+		}
+		resolved = scope
+		namespaceKind = scope
+	}
+
+	// If the module declared an explicit KVNamespaces allowlist, enforce it for every scope.
+	if manifest.Entrypoints.Server != nil && len(manifest.Entrypoints.Server.KVNamespaces) > 0 {
+		allowed := false
+		for _, ns := range manifest.Entrypoints.Server.KVNamespaces {
+			switch namespaceKind {
+			case "global":
+				if ns == "global" {
+					allowed = true
+				}
+			case "user":
+				if ns == "user" || ns == "user:*" || ns == "me" {
+					allowed = true
+				}
+			default:
+				if ns == namespaceKind {
+					allowed = true
+				}
+			}
+			if allowed {
+				break
+			}
+		}
+		if !allowed {
+			return "", fmt.Errorf("%w: scope %q not permitted by module kv_namespaces", ErrPermissionDenied, resolved)
+		}
+	}
+
+	return resolved, nil
+}
+
+// Isolated per-module KV operations with caller ACL and atomic SQLite quota enforcement.
+func (r *Registry) GetKV(moduleID, rawScope, key string, actor Actor) (KVEntry, error) {
+	st, err := r.RequirePermission(moduleID, PermServerKV)
+	if err != nil {
 		return KVEntry{}, err
 	}
-	if !validKVToken(scope) || !validKVToken(key) {
-		return KVEntry{}, fmt.Errorf("%w: invalid scope or key", ErrInvalidManifest)
+	scope, err := ResolveAndAuthorizeKVScope(st.Manifest, rawScope, actor)
+	if err != nil {
+		return KVEntry{}, err
+	}
+	if !validKVToken(key) {
+		return KVEntry{}, fmt.Errorf("%w: invalid key", ErrInvalidManifest)
 	}
 	if r.store == nil {
 		return KVEntry{}, ErrModuleNotFound
@@ -735,38 +1095,39 @@ func (r *Registry) GetKV(moduleID, scope, key string) (KVEntry, error) {
 	return r.store.GetModuleKV(moduleID, scope, key)
 }
 
-func (r *Registry) ListKV(moduleID, scope string) ([]KVEntry, error) {
-	if _, err := r.RequirePermission(moduleID, PermServerKV); err != nil {
-		return nil, err
+func (r *Registry) ListKV(moduleID, rawScope string, actor Actor) ([]KVEntry, string, error) {
+	st, err := r.RequirePermission(moduleID, PermServerKV)
+	if err != nil {
+		return nil, "", err
 	}
-	if !validKVToken(scope) {
-		return nil, fmt.Errorf("%w: invalid scope", ErrInvalidManifest)
+	scope, err := ResolveAndAuthorizeKVScope(st.Manifest, rawScope, actor)
+	if err != nil {
+		return nil, "", err
 	}
 	if r.store == nil {
-		return []KVEntry{}, nil
+		return []KVEntry{}, scope, nil
 	}
-	return r.store.ListModuleKV(moduleID, scope)
+	entries, err := r.store.ListModuleKV(moduleID, scope)
+	return entries, scope, err
 }
 
-func (r *Registry) SetKV(moduleID, scope, key string, raw json.RawMessage, actor Actor) (KVEntry, error) {
-	if _, err := r.RequirePermission(moduleID, PermServerKV); err != nil {
+func (r *Registry) SetKV(moduleID, rawScope, key string, raw json.RawMessage, actor Actor) (KVEntry, error) {
+	st, err := r.RequirePermission(moduleID, PermServerKV)
+	if err != nil {
 		return KVEntry{}, err
 	}
-	if !validKVToken(scope) || !validKVToken(key) {
-		return KVEntry{}, fmt.Errorf("%w: invalid scope or key", ErrInvalidManifest)
+	scope, err := ResolveAndAuthorizeKVScope(st.Manifest, rawScope, actor)
+	if err != nil {
+		return KVEntry{}, err
+	}
+	if !validKVToken(key) {
+		return KVEntry{}, fmt.Errorf("%w: invalid key", ErrInvalidManifest)
 	}
 	if len(raw) == 0 || len(raw) > MaxModuleKVValue || !json.Valid(raw) {
 		return KVEntry{}, fmt.Errorf("%w: invalid or oversized JSON value", ErrInvalidSettings)
 	}
 	if r.store == nil {
 		return KVEntry{}, errors.New("module store unavailable")
-	}
-	// Check quota only when creating a new key.
-	if _, err := r.store.GetModuleKV(moduleID, scope, key); err != nil {
-		count, countErr := r.store.CountModuleKV(moduleID)
-		if countErr == nil && count >= MaxModuleKVKeys {
-			return KVEntry{}, ErrKVQuotaExceeded
-		}
 	}
 	entry := KVEntry{
 		ModuleID:  moduleID,
@@ -776,18 +1137,23 @@ func (r *Registry) SetKV(moduleID, scope, key string, raw json.RawMessage, actor
 		UpdatedBy: actor.UserID,
 		UpdatedAt: time.Now().Unix(),
 	}
-	if err := r.store.SetModuleKV(entry); err != nil {
+	if err := r.store.SetModuleKVWithQuota(entry, MaxModuleKVKeys, MaxModuleKVBytes); err != nil {
 		return KVEntry{}, err
 	}
 	return entry, nil
 }
 
-func (r *Registry) DeleteKV(moduleID, scope, key string) error {
-	if _, err := r.RequirePermission(moduleID, PermServerKV); err != nil {
+func (r *Registry) DeleteKV(moduleID, rawScope, key string, actor Actor) error {
+	st, err := r.RequirePermission(moduleID, PermServerKV)
+	if err != nil {
 		return err
 	}
-	if !validKVToken(scope) || !validKVToken(key) {
-		return fmt.Errorf("%w: invalid scope or key", ErrInvalidManifest)
+	scope, err := ResolveAndAuthorizeKVScope(st.Manifest, rawScope, actor)
+	if err != nil {
+		return err
+	}
+	if !validKVToken(key) {
+		return fmt.Errorf("%w: invalid key", ErrInvalidManifest)
 	}
 	if r.store == nil {
 		return nil
@@ -795,39 +1161,137 @@ func (r *Registry) DeleteKV(moduleID, scope, key string) error {
 	return r.store.DeleteModuleKV(moduleID, scope, key)
 }
 
-// EmitModuleEvent publishes a permission-checked event from a module onto the centralized EventBus & WS hub.
+func (r *Registry) allowModuleEventRate(userID, moduleID string) bool {
+	bucket := userID + "\x00" + moduleID
+	now := time.Now()
+	cutoff := now.Add(-time.Minute)
+
+	r.eventRateMu.Lock()
+	defer r.eventRateMu.Unlock()
+	for k, times := range r.eventRates {
+		kept := times[:0]
+		for _, ts := range times {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		if len(kept) == 0 {
+			delete(r.eventRates, k)
+		} else {
+			r.eventRates[k] = kept
+		}
+	}
+	if _, exists := r.eventRates[bucket]; !exists && len(r.eventRates) >= maxTrackedEventBuckets {
+		// Evict one arbitrary stale bucket instead of globally failing closed.
+		for k := range r.eventRates {
+			delete(r.eventRates, k)
+			break
+		}
+	}
+	if len(r.eventRates[bucket]) >= maxModuleEventsPerMinute {
+		return false
+	}
+	r.eventRates[bucket] = append(r.eventRates[bucket], now)
+	return true
+}
+
+// EmitModuleEvent publishes a permission-, ACL-, audience-, and rate-checked event from a module
+// with default "self" audience (never blind global broadcast).
 func (r *Registry) EmitModuleEvent(moduleID, topic string, payload map[string]any, actor Actor) error {
-	if _, err := r.RequirePermission(moduleID, PermEventsEmit); err != nil {
+	return r.EmitModuleEventWithAudience(moduleID, topic, payload, EventAudience{Scope: "self"}, actor)
+}
+
+// EmitModuleEventWithAudience publishes an audience-scoped module event onto the EventBus and authorized WS targets.
+func (r *Registry) EmitModuleEventWithAudience(moduleID, topic string, payload map[string]any, audience EventAudience, actor Actor) error {
+	st, err := r.RequirePermission(moduleID, PermEventsEmit)
+	if err != nil {
 		return err
 	}
 	prefix := "mod." + moduleID + "."
 	if !strings.HasPrefix(topic, prefix) {
 		return fmt.Errorf("%w: module %q may only emit topics prefixed with %q", ErrPermissionDenied, moduleID, prefix)
 	}
+
+	isAdmin := actor.Role == "admin"
+	allowMemberEmit := st.Manifest.Entrypoints.Server != nil && st.Manifest.Entrypoints.Server.AllowMemberEmit
+	if !isAdmin && !allowMemberEmit {
+		return fmt.Errorf("%w: emitting module events requires admin or explicit module allow_member_emit", ErrPermissionDenied)
+	}
+
+	scope := strings.TrimSpace(audience.Scope)
+	if scope == "" {
+		scope = "self"
+	}
+	channelID := strings.TrimSpace(audience.ChannelID)
+	switch scope {
+	case "self":
+		if strings.TrimSpace(actor.UserID) == "" {
+			return fmt.Errorf("%w: user identity required for self audience", ErrPermissionDenied)
+		}
+	case "admins", "room", "server_only":
+		if !isAdmin {
+			return fmt.Errorf("%w: audience %q requires admin", ErrPermissionDenied, scope)
+		}
+	case "channel":
+		if channelID == "" || len(channelID) > 128 {
+			return fmt.Errorf("%w: channel_id is required for channel audience", ErrInvalidManifest)
+		}
+		r.mu.RLock()
+		checker := r.channelAccess
+		r.mu.RUnlock()
+		if checker == nil {
+			return fmt.Errorf("%w: channel ACL verification unavailable", ErrPermissionDenied)
+		}
+		allowed, err := checker(channelID, actor.UserID, actor.Role)
+		if err != nil || !allowed {
+			return fmt.Errorf("%w: actor cannot emit module event to channel %q", ErrPermissionDenied, channelID)
+		}
+	default:
+		return fmt.Errorf("%w: unsupported event audience %q", ErrInvalidManifest, scope)
+	}
+
+	if !r.allowModuleEventRate(actor.UserID, moduleID) {
+		return ErrRateLimited
+	}
+
+	normalizedAudience := EventAudience{Scope: scope, ChannelID: channelID}
 	ev := Event{
 		Topic:        topic,
 		SourceModule: moduleID,
 		ActorUserID:  actor.UserID,
+		ChannelID:    channelID,
 		Timestamp:    time.Now().Unix(),
 		Payload:      payload,
 	}
 	r.bus.Publish(ev)
+
+	if scope == "server_only" {
+		return nil
+	}
+
 	r.mu.RLock()
+	deliver := r.deliverEvent
 	bc := r.broadcast
 	r.mu.RUnlock()
-	if bc != nil {
-		bc("module.event", map[string]any{
-			"module_id":     moduleID,
-			"topic":         topic,
-			"actor_user_id": actor.UserID,
-			"timestamp":     ev.Timestamp,
-			"payload":       payload,
-		})
+
+	wsPayload := map[string]any{
+		"module_id":     moduleID,
+		"topic":         topic,
+		"actor_user_id": actor.UserID,
+		"audience":      scope,
+		"channel_id":    channelID,
+		"timestamp":     ev.Timestamp,
+		"payload":       payload,
+	}
+	if deliver != nil {
+		deliver(normalizedAudience, actor.UserID, "module.event", wsPayload)
+	} else if bc != nil && scope == "room" {
+		bc("module.event", wsPayload)
 	}
 	return nil
 }
 
-// InvokeAction executes a server-side action for a built-in or third-party server/hybrid module.
+// InvokeAction executes a declared server-side action for a built-in or third-party server/hybrid module.
 func (r *Registry) InvokeAction(ctx context.Context, moduleID, action string, payload map[string]any, actor Actor) (map[string]any, error) {
 	if !actionNamePattern.MatchString(action) {
 		return nil, fmt.Errorf("%w: invalid action name", ErrInvalidManifest)
@@ -842,22 +1306,34 @@ func (r *Registry) InvokeAction(ctx context.Context, moduleID, action string, pa
 		r.mu.RUnlock()
 		return nil, ErrModuleDisabled
 	}
-	if entry.state.Kind == KindClient {
+	if entry.state.Kind == KindClient || entry.state.Manifest.Entrypoints.Server == nil {
 		r.mu.RUnlock()
 		return nil, fmt.Errorf("%w: client-only module cannot run server actions", ErrPermissionDenied)
 	}
 	manifest := entry.state.Manifest
 	handler := entry.handler
 	webhookCaller := r.webhookCaller
-	stCopy := cloneState(entry.state)
+	stCopy := PublicState(entry.state)
 	r.mu.RUnlock()
+
+	// Enforce declared Server.Actions allowlist BEFORE dispatching any native or declarative handler.
+	declared := false
+	for _, a := range manifest.Entrypoints.Server.Actions {
+		if a == action {
+			declared = true
+			break
+		}
+	}
+	if !declared {
+		return nil, fmt.Errorf("%w: action %q not declared by module %q", ErrPermissionDenied, action, moduleID)
+	}
 
 	if handler != nil {
 		return handler.HandleAction(ctx, action, payload, actor)
 	}
 
-	// Built-in default status action or declared server action.
-	if action == "status" {
+	switch action {
+	case "status":
 		return map[string]any{
 			"module_id": stCopy.ModuleID,
 			"version":   stCopy.Version,
@@ -865,27 +1341,6 @@ func (r *Registry) InvokeAction(ctx context.Context, moduleID, action string, pa
 			"status":    stCopy.Status,
 			"enabled":   stCopy.Enabled,
 		}, nil
-	}
-
-	declared := false
-	if manifest.Entrypoints.Server != nil {
-		for _, a := range manifest.Entrypoints.Server.Actions {
-			if a == action {
-				declared = true
-				break
-			}
-		}
-	}
-	if !declared {
-		return nil, fmt.Errorf("%w: action %q not declared by module %q", ErrPermissionDenied, action, moduleID)
-	}
-
-	// Declarative server actions for third-party server/hybrid modules:
-	// 1) "kv.get", "kv.set", "kv.list", "kv.delete" (requires server:kv)
-	// 2) "event.emit" (requires events:emit)
-	// 3) Webhook dispatch when server.webhook_url is configured (requires server:webhook)
-	// 4) "echo" / "ping" diagnostic action
-	switch action {
 	case "ping":
 		return map[string]any{
 			"ok":        true,
@@ -897,9 +1352,6 @@ func (r *Registry) InvokeAction(ctx context.Context, moduleID, action string, pa
 	case "kv.set":
 		key, _ := payload["key"].(string)
 		scope, _ := payload["scope"].(string)
-		if scope == "" {
-			scope = "global"
-		}
 		rawVal, err := json.Marshal(payload["value"])
 		if err != nil {
 			return nil, ErrInvalidSettings
@@ -912,49 +1364,49 @@ func (r *Registry) InvokeAction(ctx context.Context, moduleID, action string, pa
 	case "kv.get":
 		key, _ := payload["key"].(string)
 		scope, _ := payload["scope"].(string)
-		if scope == "" {
-			scope = "global"
-		}
-		res, err := r.GetKV(moduleID, scope, key)
+		res, err := r.GetKV(moduleID, scope, key, actor)
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{"entry": res}, nil
 	case "kv.list":
 		scope, _ := payload["scope"].(string)
-		if scope == "" {
-			scope = "global"
-		}
-		items, err := r.ListKV(moduleID, scope)
+		items, resolvedScope, err := r.ListKV(moduleID, scope, actor)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"entries": items}, nil
+		return map[string]any{"scope": resolvedScope, "entries": items}, nil
 	case "kv.delete":
 		key, _ := payload["key"].(string)
 		scope, _ := payload["scope"].(string)
-		if scope == "" {
-			scope = "global"
-		}
-		if err := r.DeleteKV(moduleID, scope, key); err != nil {
+		if err := r.DeleteKV(moduleID, scope, key, actor); err != nil {
 			return nil, err
 		}
 		return map[string]any{"ok": true}, nil
 	case "event.emit":
 		topic, _ := payload["topic"].(string)
 		data, _ := payload["payload"].(map[string]any)
-		if err := r.EmitModuleEvent(moduleID, topic, data, actor); err != nil {
+		audScope, _ := payload["audience"].(string)
+		audChan, _ := payload["channel_id"].(string)
+		if err := r.EmitModuleEventWithAudience(moduleID, topic, data, EventAudience{Scope: audScope, ChannelID: audChan}, actor); err != nil {
 			return nil, err
 		}
 		return map[string]any{"ok": true, "topic": topic}, nil
 	}
 
-	if manifest.Entrypoints.Server != nil && manifest.Entrypoints.Server.WebhookURL != "" {
-		if !manifest.HasPermission(PermServerWebhook) {
-			return nil, fmt.Errorf("%w: webhook permission required", ErrPermissionDenied)
+	if manifest.Entrypoints.Server.WebhookURL != "" {
+		if actor.Role != "admin" {
+			return nil, fmt.Errorf("%w: invoking webhook actions requires admin", ErrPermissionDenied)
+		}
+		if _, err := r.RequirePermission(moduleID, PermServerWebhook); err != nil {
+			return nil, err
 		}
 		if webhookCaller == nil {
 			return nil, errors.New("webhook caller not configured")
+		}
+		var secrets map[string]string
+		if r.store != nil {
+			secrets, _ = r.store.GetModuleSecrets(moduleID)
 		}
 		return webhookCaller(ctx, manifest.Entrypoints.Server.WebhookURL, map[string]any{
 			"module_id": moduleID,
@@ -962,15 +1414,10 @@ func (r *Registry) InvokeAction(ctx context.Context, moduleID, action string, pa
 			"action":    action,
 			"actor_id":  actor.UserID,
 			"payload":   payload,
-		})
+		}, secrets)
 	}
 
-	return map[string]any{
-		"ok":        true,
-		"module_id": moduleID,
-		"action":    action,
-		"payload":   payload,
-	}, nil
+	return nil, fmt.Errorf("%w: action %q has no server handler or webhook", ErrActionNotImplemented, action)
 }
 
 func (r *Registry) checkDependenciesLocked(m Manifest, requireEnabled bool) error {
@@ -982,7 +1429,7 @@ func (r *Registry) checkDependenciesLocked(m Manifest, requireEnabled bool) erro
 			}
 			return fmt.Errorf("%w: %s requires missing module %s", ErrMissingDep, m.ID, dep.ID)
 		}
-		if requireEnabled && !target.state.Enabled {
+		if requireEnabled && (!target.state.Enabled || target.state.Status != "active") {
 			if dep.Optional {
 				continue
 			}
@@ -996,6 +1443,155 @@ func (r *Registry) checkDependenciesLocked(m Manifest, requireEnabled bool) erro
 		}
 	}
 	return nil
+}
+
+// detectDependencyCycleLocked checks whether installing/updating candidateID with candidateDeps creates a cycle.
+func (r *Registry) detectDependencyCycleLocked(candidateID string, candidateDeps []Dependency) error {
+	adj := make(map[string][]string, len(r.entries)+1)
+	for id, e := range r.entries {
+		if id == candidateID {
+			continue
+		}
+		for _, dep := range e.state.Manifest.Dependencies {
+			adj[id] = append(adj[id], dep.ID)
+		}
+	}
+	for _, dep := range candidateDeps {
+		adj[candidateID] = append(adj[candidateID], dep.ID)
+	}
+
+	// 3-color DFS from candidateID: 0=unvisited, 1=visiting, 2=visited.
+	color := make(map[string]int, len(adj))
+	var dfs func(node string) bool
+	dfs = func(node string) bool {
+		color[node] = 1
+		for _, next := range adj[node] {
+			if color[next] == 1 {
+				return true
+			}
+			if color[next] == 0 {
+				if dfs(next) {
+					return true
+				}
+			}
+		}
+		color[node] = 2
+		return false
+	}
+	if dfs(candidateID) {
+		return fmt.Errorf("%w: dependency cycle detected involving %q", ErrCyclicDependency, candidateID)
+	}
+	return nil
+}
+
+// findCyclicModulesLocked identifies every module ID that participates in a directed dependency cycle.
+func (r *Registry) findCyclicModulesLocked() map[string]bool {
+	cyclic := make(map[string]bool)
+	for startID := range r.entries {
+		// Check if startID can reach itself via >=1 dependency edges.
+		visited := make(map[string]bool)
+		stack := make([]string, 0)
+		if entry := r.entries[startID]; entry != nil {
+			for _, dep := range entry.state.Manifest.Dependencies {
+				stack = append(stack, dep.ID)
+			}
+		}
+		for len(stack) > 0 {
+			cur := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if cur == startID {
+				cyclic[startID] = true
+				break
+			}
+			if visited[cur] {
+				continue
+			}
+			visited[cur] = true
+			if entry := r.entries[cur]; entry != nil {
+				for _, dep := range entry.state.Manifest.Dependencies {
+					stack = append(stack, dep.ID)
+				}
+			}
+		}
+	}
+	return cyclic
+}
+
+// topologicalActiveOrderLocked returns active module IDs sorted so every dependency precedes its dependents.
+func (r *Registry) topologicalActiveOrderLocked() []string {
+	active := make(map[string]*loadedEntry)
+	inDegree := make(map[string]int)
+	dependents := make(map[string][]string)
+
+	for id, e := range r.entries {
+		if e.state.Enabled && e.state.Status == "active" {
+			active[id] = e
+			inDegree[id] = 0
+		}
+	}
+	for id, e := range active {
+		for _, dep := range e.state.Manifest.Dependencies {
+			if _, depActive := active[dep.ID]; depActive {
+				inDegree[id]++
+				dependents[dep.ID] = append(dependents[dep.ID], id)
+			}
+		}
+	}
+
+	sortReady := func(ids []string) {
+		sort.Slice(ids, func(i, j int) bool {
+			ei, ej := active[ids[i]], active[ids[j]]
+			if ei.state.Builtin != ej.state.Builtin {
+				return ei.state.Builtin
+			}
+			return ids[i] < ids[j]
+		})
+	}
+
+	ready := make([]string, 0, len(active))
+	for id, deg := range inDegree {
+		if deg == 0 {
+			ready = append(ready, id)
+		}
+	}
+	sortReady(ready)
+
+	ordered := make([]string, 0, len(active))
+	for len(ready) > 0 {
+		cur := ready[0]
+		ready = ready[1:]
+		ordered = append(ordered, cur)
+		for _, next := range dependents[cur] {
+			inDegree[next]--
+			if inDegree[next] == 0 {
+				ready = append(ready, next)
+			}
+		}
+		sortReady(ready)
+	}
+	return ordered
+}
+
+func secretFieldSet(schema []SettingField) map[string]bool {
+	out := make(map[string]bool)
+	for _, f := range schema {
+		if f.Secret {
+			out[f.Key] = true
+		}
+	}
+	return out
+}
+
+func isAllowedSecretKey(m Manifest, key string) bool {
+	if key == "webhook_secret" && m.HasPermission(PermServerWebhook) {
+		return true
+	}
+	for _, f := range m.SettingsSchema {
+		if f.Key == key && f.Secret {
+			return true
+		}
+	}
+	return false
 }
 
 func validKVToken(s string) bool {
@@ -1013,6 +1609,9 @@ func validKVToken(s string) bool {
 func defaultSettings(schema []SettingField) map[string]any {
 	out := make(map[string]any, len(schema))
 	for _, f := range schema {
+		if f.Secret {
+			continue
+		}
 		if f.Default != nil {
 			out[f.Key] = f.Default
 		}
@@ -1030,5 +1629,44 @@ func cloneMap(in map[string]any) map[string]any {
 
 func cloneState(st ModuleState) ModuleState {
 	st.Settings = cloneMap(st.Settings)
+	if len(st.SecretKeys) > 0 {
+		st.SecretKeys = append([]string(nil), st.SecretKeys...)
+	}
+	if st.Manifest.Entrypoints.Server != nil {
+		srv := *st.Manifest.Entrypoints.Server
+		st.Manifest.Entrypoints.Server = &srv
+	}
+	if st.Manifest.Entrypoints.Client != nil {
+		cl := *st.Manifest.Entrypoints.Client
+		st.Manifest.Entrypoints.Client = &cl
+	}
 	return st
+}
+
+func containsString(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
+func addUniqueSorted(items []string, val string) []string {
+	if containsString(items, val) {
+		return items
+	}
+	out := append(append([]string(nil), items...), val)
+	sort.Strings(out)
+	return out
+}
+
+func removeString(items []string, val string) []string {
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if item != val {
+			out = append(out, item)
+		}
+	}
+	return out
 }

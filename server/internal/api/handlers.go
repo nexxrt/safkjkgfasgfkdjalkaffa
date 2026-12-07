@@ -153,6 +153,10 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/modules", s.requireAuth(s.handleListModules))
 	mux.HandleFunc("POST /api/modules", s.requireAuth(s.handleInstallModule))
 	mux.HandleFunc("GET /api/modules/{id}", s.requireAuth(s.handleGetModule))
+	mux.HandleFunc("GET /api/modules/{id}/admin", s.requireAuth(s.handleGetModuleAdmin))
+	mux.HandleFunc("GET /api/modules/{id}/secrets", s.requireAuth(s.handleGetModuleSecrets))
+	mux.HandleFunc("PUT /api/modules/{id}/secrets/{key}", s.requireAuth(s.handleSetModuleSecret))
+	mux.HandleFunc("DELETE /api/modules/{id}/secrets/{key}", s.requireAuth(s.handleDeleteModuleSecret))
 	mux.HandleFunc("PUT /api/modules/{id}", s.requireAuth(s.handleUpdateModule))
 	mux.HandleFunc("PATCH /api/modules/{id}/state", s.requireAuth(s.handleSetModuleState))
 	mux.HandleFunc("PUT /api/modules/{id}/settings", s.requireAuth(s.handleUpdateModuleSettings))
@@ -359,6 +363,9 @@ func (s *Server) authenticateWebSocketRequest(r *http.Request) (string, string, 
 	}
 	now := time.Now().Unix()
 	if ticket.MCPKeyID != "" {
+		if s.modules != nil && !s.modules.IsEnabled(modules.BuiltinMCPID) {
+			return "", "", "", ws.ClientOptions{}, false
+		}
 		if ticket.MCPKeyID != "bootstrap" {
 			k, err := s.store.GetMCPAPIKeyByID(ticket.MCPKeyID)
 			if err != nil || k.RevokedAt != nil || (k.ExpiresAt != nil && *k.ExpiresAt <= now) {

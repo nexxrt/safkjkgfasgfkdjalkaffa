@@ -3,6 +3,9 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,13 +27,34 @@ func (s *Server) initModules() {
 			s.hub.BroadcastEvent(eventType, payload, "")
 		}
 	})
+	reg.SetEventDeliverer(func(audience modules.EventAudience, actorUserID, eventType string, payload map[string]any) {
+		if s.hub == nil {
+			return
+		}
+		switch audience.Scope {
+		case "self":
+			s.hub.SendToUser(actorUserID, eventType, payload, "")
+		case "admins":
+			s.hub.BroadcastAdminEvent(eventType, payload, "")
+		case "channel":
+			s.hub.BroadcastChannelEvent(audience.ChannelID, eventType, payload, "")
+		case "room":
+			s.hub.BroadcastEvent(eventType, payload, "")
+		case "server_only":
+			// Internal EventBus only; never fan out to WebSockets.
+		}
+	})
+	if s.store != nil {
+		reg.SetChannelAccessChecker(s.store.CanUserAccessChannel)
+	}
 	reg.SetWebhookCaller(s.callModuleWebhook)
 
-	// Register lightweight built-in server handlers for status/diagnostics actions while
-	// keeping all existing REST/WS/MCP endpoints 100% backward-compatible.
+	// Register built-in server handlers whose actions match every action declared in builtins.go.
 	reg.RegisterBuiltinHandler(modules.BuiltinWhiteboardID, builtinServerHandler{
 		onAction: func(ctx context.Context, action string, payload map[string]any, actor modules.Actor) (map[string]any, error) {
 			switch action {
+			case "status":
+				return map[string]any{"module_id": modules.BuiltinWhiteboardID, "enabled": true}, nil
 			case "boards.list":
 				boards, err := s.store.ListWhiteboardBoards()
 				if err != nil {
@@ -55,6 +79,8 @@ func (s *Server) initModules() {
 	reg.RegisterBuiltinHandler(modules.BuiltinKanbanID, builtinServerHandler{
 		onAction: func(ctx context.Context, action string, payload map[string]any, actor modules.Actor) (map[string]any, error) {
 			switch action {
+			case "status":
+				return map[string]any{"module_id": modules.BuiltinKanbanID, "enabled": true}, nil
 			case "tasks.list":
 				tasks, err := s.store.ListKanbanTasks()
 				if err != nil {
@@ -67,6 +93,15 @@ func (s *Server) initModules() {
 		},
 	})
 	reg.RegisterBuiltinHandler(modules.BuiltinMCPID, builtinServerHandler{
+		onDisable: func(ctx context.Context) error {
+			if s.auth != nil {
+				s.auth.RevokeAllMCPWebSocketTickets()
+			}
+			if s.hub != nil {
+				s.hub.DisconnectAllMCPClients()
+			}
+			return nil
+		},
 		onAction: func(ctx context.Context, action string, payload map[string]any, actor modules.Actor) (map[string]any, error) {
 			switch action {
 			case "status":
@@ -84,6 +119,8 @@ func (s *Server) initModules() {
 	reg.RegisterBuiltinHandler(modules.BuiltinTamagotchiID, builtinServerHandler{
 		onAction: func(ctx context.Context, action string, payload map[string]any, actor modules.Actor) (map[string]any, error) {
 			switch action {
+			case "status":
+				return map[string]any{"module_id": modules.BuiltinTamagotchiID, "enabled": true}, nil
 			case "metrics.snapshot":
 				online := 0
 				if s.hub != nil {
@@ -110,33 +147,44 @@ func (s *Server) initModules() {
 	if s.hub != nil {
 		s.hub.SetModuleEnabledChecker(reg.IsEnabled)
 	}
+	if s.mcp != nil {
+		s.mcp.SetModuleEnabledChecker(reg.IsEnabled)
+	}
 }
 
 type builtinServerHandler struct {
-	onAction func(ctx context.Context, action string, payload map[string]any, actor modules.Actor) (map[string]any, error)
+	onEnable  func(ctx context.Context, settings map[string]any) error
+	onDisable func(ctx context.Context) error
+	onAction  func(ctx context.Context, action string, payload map[string]any, actor modules.Actor) (map[string]any, error)
 }
 
 func (b builtinServerHandler) OnEnable(ctx context.Context, settings map[string]any) error {
+	if b.onEnable != nil {
+		return b.onEnable(ctx, settings)
+	}
 	return nil
 }
 
 func (b builtinServerHandler) OnDisable(ctx context.Context) error {
+	if b.onDisable != nil {
+		return b.onDisable(ctx)
+	}
 	return nil
 }
 
 func (b builtinServerHandler) HandleAction(ctx context.Context, action string, payload map[string]any, actor modules.Actor) (map[string]any, error) {
 	if b.onAction == nil {
-		return map[string]any{"ok": true}, nil
+		return nil, modules.ErrActionNotImplemented
 	}
 	return b.onAction(ctx, action, payload, actor)
 }
 
-func (s *Server) callModuleWebhook(ctx context.Context, rawURL string, body map[string]any) (map[string]any, error) {
+func (s *Server) callModuleWebhook(ctx context.Context, rawURL string, body map[string]any, secrets map[string]string) (map[string]any, error) {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, errors.New("invalid webhook url")
 	}
-	if err := validatePublicURL(ctx, parsed, net.DefaultResolver); err != nil {
+	if err := validateHTTPSPublicURL(ctx, parsed, net.DefaultResolver); err != nil {
 		return nil, fmt.Errorf("webhook blocked: %w", err)
 	}
 	if !s.acquireExternalFetch() {
@@ -154,8 +202,13 @@ func (s *Server) callModuleWebhook(ctx context.Context, rawURL string, body map[
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "HyperCord-Modules/2.0")
+	if secret := strings.TrimSpace(secrets["webhook_secret"]); secret != "" {
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(rawBody)
+		req.Header.Set("X-HyperCord-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	}
 
-	client := newSafeHTTPClient(5 * time.Second)
+	client := newSafeHTTPSOnlyHTTPClient(5 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -211,9 +264,14 @@ func writeModuleError(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, modules.ErrModuleDisabled):
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, modules.ErrRateLimited):
+		writeErr(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, modules.ErrActionNotImplemented):
+		writeErr(w, http.StatusNotImplemented, err.Error())
 	case errors.Is(err, modules.ErrIncompatibleAPI),
 		errors.Is(err, modules.ErrMissingDep),
 		errors.Is(err, modules.ErrDependentActive),
+		errors.Is(err, modules.ErrCyclicDependency),
 		errors.Is(err, modules.ErrInvalidManifest),
 		errors.Is(err, modules.ErrInvalidSettings),
 		errors.Is(err, modules.ErrModuleLimit),
@@ -222,20 +280,6 @@ func writeModuleError(w http.ResponseWriter, err error) {
 	default:
 		writeErr(w, http.StatusInternalServerError, "module operation failed")
 	}
-}
-
-func resolveModuleKVScope(rawScope, userID, role string) (string, error) {
-	scope := strings.TrimSpace(rawScope)
-	if scope == "" || scope == "global" {
-		return "global", nil
-	}
-	if scope == "me" || scope == "user:"+userID {
-		return "user:" + userID, nil
-	}
-	if strings.HasPrefix(scope, "user:") && role != "admin" {
-		return "", fmt.Errorf("%w: cannot access another user's private module scope", modules.ErrPermissionDenied)
-	}
-	return scope, nil
 }
 
 func (s *Server) handleListModules(w http.ResponseWriter, r *http.Request) {
@@ -257,6 +301,75 @@ func (s *Server) handleGetModule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"module": st})
+}
+
+func (s *Server) handleGetModuleAdmin(w http.ResponseWriter, r *http.Request) {
+	role, _ := r.Context().Value(ctxRole).(string)
+	if role != "admin" {
+		writeErr(w, http.StatusForbidden, "admin only")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	st, err := s.modules.GetAdmin(id)
+	if err != nil {
+		writeModuleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"module": st})
+}
+
+func (s *Server) handleGetModuleSecrets(w http.ResponseWriter, r *http.Request) {
+	role, _ := r.Context().Value(ctxRole).(string)
+	if role != "admin" {
+		writeErr(w, http.StatusForbidden, "admin only")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	secrets, err := s.modules.GetSecrets(id)
+	if err != nil {
+		writeModuleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"module_id": id, "secrets": secrets})
+}
+
+func (s *Server) handleSetModuleSecret(w http.ResponseWriter, r *http.Request) {
+	role, _ := r.Context().Value(ctxRole).(string)
+	if role != "admin" {
+		writeErr(w, http.StatusForbidden, "admin only")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	key := strings.TrimSpace(r.PathValue("key"))
+	var req struct {
+		Value string `json:"value"`
+	}
+	if err := decodeJSONBody(w, r, &req, 16*1024); err != nil {
+		writeJSONDecodeError(w, err)
+		return
+	}
+	keys, err := s.modules.SetSecret(id, key, req.Value, s.actorFromRequest(r))
+	if err != nil {
+		writeModuleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "module_id": id, "secret_keys": keys})
+}
+
+func (s *Server) handleDeleteModuleSecret(w http.ResponseWriter, r *http.Request) {
+	role, _ := r.Context().Value(ctxRole).(string)
+	if role != "admin" {
+		writeErr(w, http.StatusForbidden, "admin only")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	key := strings.TrimSpace(r.PathValue("key"))
+	keys, err := s.modules.DeleteSecret(id, key)
+	if err != nil {
+		writeModuleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "module_id": id, "secret_keys": keys})
 }
 
 func (s *Server) handleInstallModule(w http.ResponseWriter, r *http.Request) {
@@ -385,14 +498,7 @@ func (s *Server) handleUninstallModule(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListModuleKV(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
-	userID, _ := r.Context().Value(ctxUserID).(string)
-	role, _ := r.Context().Value(ctxRole).(string)
-	scope, err := resolveModuleKVScope(r.URL.Query().Get("scope"), userID, role)
-	if err != nil {
-		writeModuleError(w, err)
-		return
-	}
-	entries, err := s.modules.ListKV(id, scope)
+	entries, scope, err := s.modules.ListKV(id, r.URL.Query().Get("scope"), s.actorFromRequest(r))
 	if err != nil {
 		writeModuleError(w, err)
 		return
@@ -403,14 +509,7 @@ func (s *Server) handleListModuleKV(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetModuleKV(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	key := strings.TrimSpace(r.PathValue("key"))
-	userID, _ := r.Context().Value(ctxUserID).(string)
-	role, _ := r.Context().Value(ctxRole).(string)
-	scope, err := resolveModuleKVScope(r.URL.Query().Get("scope"), userID, role)
-	if err != nil {
-		writeModuleError(w, err)
-		return
-	}
-	entry, err := s.modules.GetKV(id, scope, key)
+	entry, err := s.modules.GetKV(id, r.URL.Query().Get("scope"), key, s.actorFromRequest(r))
 	if err != nil {
 		writeModuleError(w, err)
 		return
@@ -421,13 +520,6 @@ func (s *Server) handleGetModuleKV(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSetModuleKV(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	key := strings.TrimSpace(r.PathValue("key"))
-	userID, _ := r.Context().Value(ctxUserID).(string)
-	role, _ := r.Context().Value(ctxRole).(string)
-	scope, err := resolveModuleKVScope(r.URL.Query().Get("scope"), userID, role)
-	if err != nil {
-		writeModuleError(w, err)
-		return
-	}
 	var req struct {
 		Value json.RawMessage `json:"value"`
 	}
@@ -435,7 +527,7 @@ func (s *Server) handleSetModuleKV(w http.ResponseWriter, r *http.Request) {
 		writeJSONDecodeError(w, err)
 		return
 	}
-	entry, err := s.modules.SetKV(id, scope, key, req.Value, s.actorFromRequest(r))
+	entry, err := s.modules.SetKV(id, r.URL.Query().Get("scope"), key, req.Value, s.actorFromRequest(r))
 	if err != nil {
 		writeModuleError(w, err)
 		return
@@ -446,14 +538,7 @@ func (s *Server) handleSetModuleKV(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteModuleKV(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	key := strings.TrimSpace(r.PathValue("key"))
-	userID, _ := r.Context().Value(ctxUserID).(string)
-	role, _ := r.Context().Value(ctxRole).(string)
-	scope, err := resolveModuleKVScope(r.URL.Query().Get("scope"), userID, role)
-	if err != nil {
-		writeModuleError(w, err)
-		return
-	}
-	if err := s.modules.DeleteKV(id, scope, key); err != nil {
+	if err := s.modules.DeleteKV(id, r.URL.Query().Get("scope"), key, s.actorFromRequest(r)); err != nil {
 		writeModuleError(w, err)
 		return
 	}
@@ -486,8 +571,10 @@ func (s *Server) handleInvokeModuleAction(w http.ResponseWriter, r *http.Request
 func (s *Server) handleEmitModuleEvent(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	var req struct {
-		Topic   string         `json:"topic"`
-		Payload map[string]any `json:"payload"`
+		Topic     string                 `json:"topic"`
+		Payload   map[string]any         `json:"payload"`
+		Audience  *modules.EventAudience `json:"audience,omitempty"`
+		ChannelID string                 `json:"channel_id,omitempty"`
 	}
 	if err := decodeJSONBody(w, r, &req, 64*1024); err != nil {
 		writeJSONDecodeError(w, err)
@@ -496,7 +583,13 @@ func (s *Server) handleEmitModuleEvent(w http.ResponseWriter, r *http.Request) {
 	if req.Payload == nil {
 		req.Payload = map[string]any{}
 	}
-	if err := s.modules.EmitModuleEvent(id, strings.TrimSpace(req.Topic), req.Payload, s.actorFromRequest(r)); err != nil {
+	audience := modules.EventAudience{Scope: "self"}
+	if req.Audience != nil {
+		audience = *req.Audience
+	} else if strings.TrimSpace(req.ChannelID) != "" {
+		audience = modules.EventAudience{Scope: "channel", ChannelID: strings.TrimSpace(req.ChannelID)}
+	}
+	if err := s.modules.EmitModuleEventWithAudience(id, strings.TrimSpace(req.Topic), req.Payload, audience, s.actorFromRequest(r)); err != nil {
 		writeModuleError(w, err)
 		return
 	}

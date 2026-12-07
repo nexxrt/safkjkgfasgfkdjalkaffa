@@ -48,15 +48,25 @@ export interface ModuleSettingField {
   options?: string[];
   min?: number;
   max?: number;
+  secret?: boolean;
+}
+
+export interface ClientAction {
+  id: string;
+  label: string;
+  server_action?: string;
+  event_topic?: string;
+  input_label?: string;
 }
 
 export interface ClientEntrypoint {
-  slot?: "rail" | "modal" | "panel" | "settings" | "background";
-  view_type?: "builtin" | "declarative" | "iframe";
+  slot?: "rail" | "modal" | "panel" | "widget" | "settings_tab" | "background";
+  view_type?: "builtin" | "declarative";
   builtin_view?: string;
   title?: string;
+  subtitle?: string;
   declarative_markdown?: string;
-  actions?: Array<{ id: string; label: string; server_action?: string }>;
+  actions?: ClientAction[];
 }
 
 export interface ServerEntrypoint {
@@ -64,6 +74,8 @@ export interface ServerEntrypoint {
   ws_events?: string[];
   actions?: string[];
   webhook_url?: string;
+  kv_namespaces?: string[];
+  allow_member_emit?: boolean;
 }
 
 export interface ModuleEntrypoints {
@@ -99,6 +111,7 @@ export interface ModuleState {
   last_error?: string;
   manifest: ModuleManifest;
   settings: Record<string, unknown>;
+  secret_keys?: string[];
   installed_by?: string;
   installed_at?: number;
   updated_at?: number;

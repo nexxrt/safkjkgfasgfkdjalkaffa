@@ -475,6 +475,15 @@ CREATE TABLE IF NOT EXISTS module_kv (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (module_id, scope, key)
 );
+
+CREATE TABLE IF NOT EXISTS module_secrets (
+  module_id  TEXT NOT NULL REFERENCES modules(module_id) ON DELETE CASCADE,
+  key        TEXT NOT NULL,
+  value      TEXT NOT NULL,
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (module_id, key)
+);
 `
 	if _, err := s.DB.Exec(schema); err != nil {
 		return err

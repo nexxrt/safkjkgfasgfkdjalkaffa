@@ -101,6 +101,84 @@ func validatePublicURL(ctx context.Context, target *url.URL, resolver ipResolver
 	return err
 }
 
+// validateHTTPSPublicURL enforces strict HTTPS-only public destinations with no embedded credentials,
+// query strings, or fragments (used by module server:webhook dispatch).
+func validateHTTPSPublicURL(ctx context.Context, target *url.URL, resolver ipResolver) error {
+	if target == nil || target.Opaque != "" || target.User != nil {
+		return errors.New("invalid URL")
+	}
+	if !strings.EqualFold(target.Scheme, "https") {
+		return errors.New("HTTPS scheme required")
+	}
+	if target.Hostname() == "" {
+		return errors.New("URL host is required")
+	}
+	if target.RawQuery != "" || target.Fragment != "" {
+		return errors.New("webhook URL must not contain query parameters or fragments")
+	}
+	if port := target.Port(); port != "" && port != "443" {
+		return errors.New("non-standard HTTPS port blocked")
+	}
+	_, err := resolvePublicIPs(ctx, resolver, target.Hostname())
+	return err
+}
+
+func newSafeHTTPSOnlyHTTPClient(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}
+	return newSafeHTTPSOnlyHTTPClientWithDial(timeout, net.DefaultResolver, dialer.DialContext)
+}
+
+func newSafeHTTPSOnlyHTTPClientWithDial(timeout time.Duration, resolver ipResolver, dial contextDialFunc) *http.Client {
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			if port != "443" {
+				return nil, errors.New("non-HTTPS destination port blocked")
+			}
+			ips, err := resolvePublicIPs(ctx, resolver, host)
+			if err != nil {
+				return nil, err
+			}
+			var lastErr error
+			for _, candidate := range ips {
+				pinnedAddress := net.JoinHostPort(candidate.IP.String(), port)
+				conn, dialErr := dial(ctx, network, pinnedAddress)
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			if lastErr == nil {
+				lastErr = errors.New("no usable public address")
+			}
+			return nil, lastErr
+		},
+		TLSHandshakeTimeout:   3 * time.Second,
+		ResponseHeaderTimeout: 3 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		MaxIdleConns:          4,
+		MaxIdleConnsPerHost:   2,
+		IdleConnTimeout:       15 * time.Second,
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("too many redirects")
+			}
+			if !strings.EqualFold(req.URL.Scheme, "https") {
+				return errors.New("HTTPS downgrade redirect blocked")
+			}
+			return validateHTTPSPublicURL(req.Context(), req.URL, resolver)
+		},
+	}
+}
+
 func newSafeHTTPClient(timeout time.Duration) *http.Client {
 	dialer := &net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}
 	return newSafeHTTPClientWithDial(timeout, net.DefaultResolver, dialer.DialContext)
