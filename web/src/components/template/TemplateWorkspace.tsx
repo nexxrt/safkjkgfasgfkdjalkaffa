@@ -46,7 +46,13 @@ import {
   type ChannelComposerState,
 } from "@/lib/composer-channel-state";
 import { copyToClipboard } from "@/lib/sound";
-import { TemplateAvatar, memberDisplayName } from "./TemplateAvatar";
+import { saveChannelNotifyMode } from "@/lib/channel-notifications";
+import {
+  TemplateAvatar,
+  describeMemberPresenceStatus,
+  memberDisplayName,
+  resolveMemberPresenceStatus,
+} from "./TemplateAvatar";
 import { TIcon, TemplateSvgDefs, WINTER_CAP_PATH, WINTER_FLAKES } from "./TemplateIcons";
 import { TemplateCallSurface } from "./TemplateCallSurface";
 import { TemplateFilesDialog } from "./TemplateFilesDialog";
@@ -142,6 +148,9 @@ export interface TemplateWorkspaceProps {
   // Messages & Files
   messages: ChatMessage[];
   feedRef: React.MutableRefObject<HTMLDivElement | null>;
+  feedContentRef?: React.MutableRefObject<HTMLDivElement | null>;
+  msgRefs?: React.MutableRefObject<Record<string, HTMLDivElement | null>>;
+  onFeedScroll?: () => void;
   hasMore: boolean;
   loadingOlder: boolean;
   onLoadOlder: () => void;
@@ -269,10 +278,13 @@ export interface TemplateWorkspaceProps {
   onOpenMediaPlayer?: () => void;
   onOpenSoundpad: () => void;
   // Unified Graphite Files & Settings props (HC-06, HC-07, HC-14)
+  activeUploadProgress?: FileTransferProgress | null;
+  onDismissUploadProgress?: () => void;
   fileTransfers?: Record<string, FileTransferProgress>;
   allFilesDeleted?: boolean;
   deletedBlobIds?: Set<string>;
   onFetchDecryptedFile?: (msg: ChatMessage, maxBytes?: number, trackProgress?: boolean) => Promise<Uint8Array | null>;
+  onLoadAllFiles?: (channelFilter?: string | null) => Promise<ChatMessage[]>;
   safetyCodeStr?: string;
   currentEpoch?: number;
   onGrantMcpKeyRoomKeys?: (keyId: string, e2eePubkeyB64: string) => Promise<number>;
@@ -302,6 +314,9 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     unreadByChannel,
     messages,
     feedRef,
+    feedContentRef,
+    msgRefs,
+    onFeedScroll,
     hasMore,
     loadingOlder,
     onLoadOlder,
@@ -410,10 +425,13 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     onCreateKanbanFromMessage,
     onSendThreadReply,
     onOpenSoundpad,
+    activeUploadProgress = null,
+    onDismissUploadProgress,
     fileTransfers,
     allFilesDeleted = false,
     deletedBlobIds,
     onFetchDecryptedFile,
+    onLoadAllFiles,
     safetyCodeStr,
     currentEpoch,
     onGrantMcpKeyRoomKeys,
@@ -533,6 +551,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
       try {
         localStorage.setItem(MUTED_CHANNELS_PREF, JSON.stringify(Array.from(next)));
       } catch {}
+      saveChannelNotifyMode(channelKey, willMute ? "muted" : "all");
       return next;
     });
   }, []);
@@ -1196,14 +1215,39 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     }
   };
 
-  const jumpToMessage = useCallback((msg: ChatMessage) => {
-    const el = msgDomMapRef.current.get(msg.message_id);
-    if (el) {
-      el.scrollIntoView({ block: "center", behavior: uiPrefs.smoothScroll ? "smooth" : "instant" });
-      setHighlightedMsgId(msg.message_id);
-      setTimeout(() => setHighlightedMsgId((cur) => (cur === msg.message_id ? null : cur)), 2000);
-    }
-  }, [uiPrefs.smoothScroll]);
+  const pendingJumpMsgRef = useRef<string | null>(null);
+
+  const jumpToMessage = useCallback(
+    (msg: ChatMessage) => {
+      if (msg.channel_id && msg.channel_id !== activeChannelId) {
+        pendingJumpMsgRef.current = msg.message_id;
+        onSelectChannel(msg.channel_id);
+        return;
+      }
+      const el = msgDomMapRef.current.get(msg.message_id);
+      if (el) {
+        el.scrollIntoView({ block: "center", behavior: uiPrefs.smoothScroll ? "smooth" : "instant" });
+        setHighlightedMsgId(msg.message_id);
+        setTimeout(() => setHighlightedMsgId((cur) => (cur === msg.message_id ? null : cur)), 2000);
+      } else {
+        pendingJumpMsgRef.current = msg.message_id;
+      }
+    },
+    [activeChannelId, onSelectChannel, uiPrefs.smoothScroll],
+  );
+
+  useEffect(() => {
+    const targetId = pendingJumpMsgRef.current;
+    if (!targetId) return;
+    const el = msgDomMapRef.current.get(targetId);
+    if (!el) return;
+    pendingJumpMsgRef.current = null;
+    requestAnimationFrame(() => {
+      el.scrollIntoView({ block: "center", behavior: "instant" as ScrollBehavior });
+      setHighlightedMsgId(targetId);
+      setTimeout(() => setHighlightedMsgId((cur) => (cur === targetId ? null : cur)), 2000);
+    });
+  }, [activeChannelId, messages]);
 
   const handleSideToggle = () => {
     if (typeof window !== "undefined" && window.matchMedia("(max-width:760px)").matches) {
@@ -1342,7 +1386,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                         else if (!m.is_bot) void onOpenOrCreateDM(m.user_id);
                       }}
                     >
-                      <TemplateAvatar member={m} className="member-avatar" />
+                      <TemplateAvatar member={m} className="member-avatar" showStatus />
                       <span>
                         {memberDisplayName(m)}
                         {isSelf ? " (Вы)" : ""}
@@ -1381,15 +1425,16 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     const dmKey = activeChannel?.channel_id || `dm:${dmPeerMember.user_id}`;
     const dmIsMuted = mutedChannels.has(dmKey);
     const peerName = memberDisplayName(dmPeerMember);
+    const peerPresence = resolveMemberPresenceStatus(dmPeerMember);
     return (
       <section className="dm-card" aria-label="О собеседнике">
         <div className="dm-card-head">
-          <TemplateAvatar member={dmPeerMember} className="dm-avatar" />
+          <TemplateAvatar member={dmPeerMember} className="dm-avatar" showStatus />
           <div>
             <strong title={peerName}>{peerName}</strong>
             <small>
-              <i className={`dm-dot${dmPeerMember.online ? "" : " offline"}`} aria-hidden="true" />
-              {dmPeerMember.online ? "В сети" : "Не в сети"}
+              <i className={`dm-dot ${peerPresence}`} aria-hidden="true" />
+              {describeMemberPresenceStatus(peerPresence)}
             </small>
           </div>
         </div>
@@ -1868,59 +1913,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
               })}
             </section>
 
-            {/* DIRECT MESSAGES */}
-            <section className="nav-group" id="direct-chats" aria-labelledby="direct-heading">
-              <h2 id="direct-heading">ЛИЧНЫЕ СООБЩЕНИЯ</h2>
-              <div id="direct-list">
-                {filteredHumanPeers.map((peer) => {
-                  const existingDm = dmChannels.find(
-                    (c) =>
-                      (c.allowed_users || []).includes(peer.user_id) ||
-                      (c.dm_peer_key || "").includes(peer.user_id),
-                  );
-                  const isCurrent = Boolean(existingDm && activeChannelId === existingDm.channel_id);
-                  const unread = existingDm ? unreadByChannel[existingDm.channel_id] || 0 : 0;
-                  const touchHandlers = makeTouchLongPressHandlers((x, y, el) => ({
-                    kind: "dm",
-                    peer,
-                    channel: existingDm,
-                    x,
-                    y,
-                    trigger: el,
-                  }));
-                  return (
-                    <button
-                      key={peer.user_id}
-                      type="button"
-                      data-view={`dm:${peer.user_id}`}
-                      className={`nav-item${unread > 0 ? " marked" : ""}`}
-                      aria-current={isCurrent ? "true" : undefined}
-                      onClick={() => {
-                        setNavOpenMobile(false);
-                        void onOpenOrCreateDM(peer.user_id);
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        openCtxForTarget({ kind: "dm", peer, channel: existingDm, x: e.clientX, y: e.clientY, trigger: e.currentTarget });
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
-                          e.preventDefault();
-                          const r = e.currentTarget.getBoundingClientRect();
-                          openCtxForTarget({ kind: "dm", peer, channel: existingDm, x: r.left + 16, y: r.top + 18, trigger: e.currentTarget });
-                        }
-                      }}
-                      {...touchHandlers}
-                    >
-                      <TemplateAvatar member={peer} className="member-avatar" />
-                      <span>{memberDisplayName(peer)}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-
-            {/* VOICE CHANNELS (DISCORD-STYLE MULTI-USER GO-SFU DIRECTLY UNDER TEXT/DMS) */}
+            {/* VOICE CHANNELS (DISCORD-STYLE MULTI-USER GO-SFU DIRECTLY UNDER TEXT CHANNELS) */}
             <section className="nav-group voice-channels" id="voice-channels" aria-labelledby="voice-heading">
               <h2 id="voice-heading" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                 <span>ГОЛОСОВЫЕ КАНАЛЫ</span>
@@ -2056,6 +2049,58 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                         )}
                       </div>
                     </div>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* DIRECT MESSAGES (UNDER VOICE CHANNELS) */}
+            <section className="nav-group" id="direct-chats" aria-labelledby="direct-heading">
+              <h2 id="direct-heading">ЛИЧНЫЕ СООБЩЕНИЯ</h2>
+              <div id="direct-list">
+                {filteredHumanPeers.map((peer) => {
+                  const existingDm = dmChannels.find(
+                    (c) =>
+                      (c.allowed_users || []).includes(peer.user_id) ||
+                      (c.dm_peer_key || "").includes(peer.user_id),
+                  );
+                  const isCurrent = Boolean(existingDm && activeChannelId === existingDm.channel_id);
+                  const unread = existingDm ? unreadByChannel[existingDm.channel_id] || 0 : 0;
+                  const touchHandlers = makeTouchLongPressHandlers((x, y, el) => ({
+                    kind: "dm",
+                    peer,
+                    channel: existingDm,
+                    x,
+                    y,
+                    trigger: el,
+                  }));
+                  return (
+                    <button
+                      key={peer.user_id}
+                      type="button"
+                      data-view={`dm:${peer.user_id}`}
+                      className={`nav-item${unread > 0 ? " marked" : ""}`}
+                      aria-current={isCurrent ? "true" : undefined}
+                      onClick={() => {
+                        setNavOpenMobile(false);
+                        void onOpenOrCreateDM(peer.user_id);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        openCtxForTarget({ kind: "dm", peer, channel: existingDm, x: e.clientX, y: e.clientY, trigger: e.currentTarget });
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
+                          e.preventDefault();
+                          const r = e.currentTarget.getBoundingClientRect();
+                          openCtxForTarget({ kind: "dm", peer, channel: existingDm, x: r.left + 16, y: r.top + 18, trigger: e.currentTarget });
+                        }
+                      }}
+                      {...touchHandlers}
+                    >
+                      <TemplateAvatar member={peer} className="member-avatar" showStatus />
+                      <span>{memberDisplayName(peer)}</span>
+                    </button>
                   );
                 })}
               </div>
@@ -2324,8 +2369,8 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
           />
 
           {/* MESSAGE FEED */}
-          <div className="scroll" ref={feedRef} tabIndex={0} aria-label="Прокрутить историю">
-            <div className="messages" id="messages" role="log" aria-label="Сообщения">
+          <div className="scroll" ref={feedRef} onScroll={onFeedScroll} tabIndex={0} aria-label="Прокрутить историю">
+            <div className="messages" id="messages" ref={feedContentRef} role="log" aria-label="Сообщения">
               {hasMore && (
                 <button
                   type="button"
@@ -2391,9 +2436,16 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                     {showDate && <div className="date">{formatDayLabel(m.created_at)}</div>}
                     <div
                       ref={(el) => {
-                        if (el) msgDomMapRef.current.set(m.message_id, el);
-                        else msgDomMapRef.current.delete(m.message_id);
+                        if (el) {
+                          msgDomMapRef.current.set(m.message_id, el);
+                          if (msgRefs) msgRefs.current[m.message_id] = el;
+                        } else {
+                          msgDomMapRef.current.delete(m.message_id);
+                          if (msgRefs) delete msgRefs.current[m.message_id];
+                        }
                       }}
+                      data-message-id={m.message_id}
+                      data-message-seq={m.seq > 0 ? m.seq : undefined}
                       className={`entry${isOwn ? " own" : ""}${sameAuthor ? " cont" : ""}${highlightedMsgId === m.message_id ? " match" : ""}`}
                       onContextMenu={(e) => {
                         e.preventDefault();
@@ -2421,7 +2473,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                       {...msgTouchHandlers}
                     >
                       {!sameAuthor ? (
-                        <TemplateAvatar member={sender} className="entry-avatar" />
+                        <TemplateAvatar member={sender} className="entry-avatar" showStatus />
                       ) : (
                         <span className="entry-gutter" aria-hidden="true" />
                       )}
@@ -2498,6 +2550,43 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                                   {m.file_size ? ` · ${formatBytes(m.file_size)}` : ""}
                                 </span>
                               </button>
+                              {fileTransfers?.[m.message_id] && (
+                                <div
+                                  className="chat-transfer-progress inline"
+                                  data-testid="chat-download-progress"
+                                  role="progressbar"
+                                  aria-valuenow={Math.round(fileTransfers[m.message_id].percent)}
+                                  aria-valuemin={0}
+                                  aria-valuemax={100}
+                                >
+                                  <div className="chat-transfer-progress-head">
+                                    <span className="chat-transfer-progress-name">
+                                      {fileTransfers[m.message_id].phase === "decrypting"
+                                        ? "Расшифровка E2EE…"
+                                        : fileTransfers[m.message_id].phase === "done"
+                                          ? "Сохранено"
+                                          : fileTransfers[m.message_id].phase === "error"
+                                            ? fileTransfers[m.message_id].error || "Ошибка скачивания"
+                                            : "Скачивание…"}
+                                    </span>
+                                    <span className="chat-transfer-progress-meta">
+                                      {Math.round(fileTransfers[m.message_id].percent)}%
+                                    </span>
+                                  </div>
+                                  <div className="chat-transfer-progress-track">
+                                    <div
+                                      className={`chat-transfer-progress-fill${
+                                        fileTransfers[m.message_id].phase === "done"
+                                          ? " done"
+                                          : fileTransfers[m.message_id].phase === "error"
+                                            ? " error"
+                                            : ""
+                                      }`}
+                                      style={{ width: `${Math.min(100, Math.max(0, fileTransfers[m.message_id].percent))}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              )}
                               {showFileCaption && (
                                 <ChatMessageBody
                                   message={m}
@@ -2528,6 +2617,23 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                               onVotePoll={onVotePoll}
                               onOpenKanbanTask={onOpenKanbanTask}
                             />
+                          )}
+
+                          {sameAuthor && isOwn && (
+                            <span className="entry-cont-meta">
+                              <span
+                                className="receipt cont-receipt"
+                                aria-label={isRead ? "Прочитано" : "Отправлено"}
+                              >
+                                {m.delivery_status === "sending"
+                                  ? "…"
+                                  : m.delivery_status === "failed"
+                                    ? "!"
+                                    : isRead
+                                      ? "✓✓"
+                                      : "✓"}
+                              </span>
+                            </span>
                           )}
 
                           {/* Failed delivery inline retry (Kanban 198899c6 safe fallback) */}
@@ -2607,6 +2713,57 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
 
           {/* COMPOSER FOOTER */}
           <footer className="foot">
+            {activeUploadProgress && (
+              <div
+                id="chat-upload-progress"
+                className="chat-transfer-progress"
+                data-testid="chat-upload-progress"
+                role="progressbar"
+                aria-valuenow={Math.round(activeUploadProgress.percent)}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <div className="chat-transfer-progress-head">
+                  <span className="chat-transfer-progress-name">
+                    {activeUploadProgress.phase === "encrypting"
+                      ? `Шифрование: ${activeUploadProgress.fileName}`
+                      : activeUploadProgress.phase === "done"
+                        ? `Загружено: ${activeUploadProgress.fileName}`
+                        : activeUploadProgress.phase === "error"
+                          ? activeUploadProgress.error || `Ошибка загрузки: ${activeUploadProgress.fileName}`
+                          : `Загрузка: ${activeUploadProgress.fileName}`}
+                  </span>
+                  <span className="chat-transfer-progress-meta">
+                    {activeUploadProgress.totalBytes > 0
+                      ? `${formatBytes(activeUploadProgress.loadedBytes)} / ${formatBytes(activeUploadProgress.totalBytes)} · `
+                      : ""}
+                    {Math.round(activeUploadProgress.percent)}%
+                    {onDismissUploadProgress && (activeUploadProgress.phase === "done" || activeUploadProgress.phase === "error") && (
+                      <button
+                        type="button"
+                        style={{ marginLeft: "6px", background: "none", border: 0, color: "inherit", cursor: "pointer" }}
+                        aria-label="Скрыть статус загрузки"
+                        onClick={onDismissUploadProgress}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </span>
+                </div>
+                <div className="chat-transfer-progress-track">
+                  <div
+                    className={`chat-transfer-progress-fill${
+                      activeUploadProgress.phase === "done"
+                        ? " done"
+                        : activeUploadProgress.phase === "error"
+                          ? " error"
+                          : ""
+                    }`}
+                    style={{ width: `${Math.min(100, Math.max(0, activeUploadProgress.percent))}%` }}
+                  />
+                </div>
+              </div>
+            )}
             <div className="winter-flakes" aria-hidden="true">
               {WINTER_FLAKES.map((vars, idx) => (
                 <i key={idx} style={vars as React.CSSProperties} />
@@ -3241,6 +3398,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         allFilesDeleted={allFilesDeleted}
         deletedBlobIds={deletedBlobIds}
         onFetchDecryptedFile={onFetchDecryptedFile}
+        onLoadAllFiles={onLoadAllFiles}
         onSaveFileAs={onDownloadFile}
         onJumpToMessage={jumpToMessage}
         onUploadFile={onUploadFile}

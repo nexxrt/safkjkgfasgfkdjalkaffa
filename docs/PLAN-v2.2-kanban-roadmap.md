@@ -25,17 +25,17 @@
 - [x] `4a54cb7a`: Offer one-click accept (`"Принять (включить E2EE)"`) with automatic Media E2EE v4 enablement when receiving an encrypted call while local `mediaE2EE=false` (when browser supports Encoded Transform).
 - [x] `280da1f5`: Proper 2nd incoming call handling while already in a P2P call (accept switches cleanly; reject keeps current call alive; removed silent `extraPeersRef` auto-merge and cross-call E2EE drop), multi-step ICE/connectionstate reconnect + one-click reconnect banner on drop, and duplicate same-user device eviction in both SFU (`RemoveUserInRoomExcept` + `voice.evicted` across rooms) and P2P (`call.claimed` + `to_device_id` pinning + `answered_elsewhere`).
 
-## PR 3 — `feat/v2.2-active-call-hud-settings-and-hideable-pip` (READY FOR PR)
+## PR 3 — `feat/v2.2-active-call-hud-settings-and-hideable-pip` (MERGED — PR #63 @ `4be4e60`)
 - [x] `aab75257`: Uncropped video/screenshare (`object-fit: contain` + `#121216` stage), responsive SFU video tiles (`has-video` 16:9), keep local cam visible alongside remote video/screenshare, multi-stream P2P video tiles, live telemetry HUD (RTT, packet loss, outbound/inbound bitrate, FPS, resolution, codec) visible to both broadcasters & viewers, inline in-call settings popover (mic/cam/speaker devices, screen/cam resolution, FPS, bitrate, per-stream volume), and P2P local & remote speaking indicators.
 - [x] `8fc82acd`: Hideable PiP active call collapsed into a persistent top status bar (`#call-hidden-bar` with speaking pulse, timer, E2EE, click-to-jump to call chat, mute, hangup, expand PIP); stays hidden across chat switches without popping back open; keeps remote audio alive.
 
-## PR 4 — `feat/v2.2-chat-ux-files-presence-and-dnd` (PENDING)
-- [ ] `77b81f6b`: Instant scroll positioning on channel/DM switch (`behavior: "instant"` in `useLayoutEffect`), persisted per-channel scroll position + `data-message-id` anchor + `ResizeObserver`; reorder sidebar sections to Text → Voice → DMs.
-- [ ] `1a2a3ce9`: Wire `data-message-seq`, throttled scroll/focus `syncVisibleReadReceipts()`, and `✓`/`✓✓` receipts on grouped continuation own messages.
-- [ ] `0f93aa02`: Wire `activeUploadProgress` bar above composer + per-attachment download/decrypt progress bar in chat feed (Graphite style).
-- [ ] `daaa4128`: Cross-channel E2EE File Manager search across all accessible channels & DMs (`has_file` flag + `GET /api/messages/files` + channel/DM filter + cross-channel jump-to-message).
-- [ ] `66ad69e1`: Server-hydrated `myPresenceStatus` (including `presence.snapshot`), 5-min AFK auto-idle without clobbering `dnd`, multi-tab `idle` sync, CSS `idle` color fix, and strict DND suppression (chat, P2P call ringtone/notifications, Soundpad FX, offline FCM call pushes).
-- [ ] `7f8da307`: Presence status dots (`online`/`idle`/`dnd`/`offline`) on `TemplateAvatar` across DM menu, roster, chat messages, and DM card.
+## PR 4 — `feat/v2.2-chat-ux-files-presence-and-dnd` (READY FOR PR)
+- [x] `77b81f6b`: Instant scroll positioning on channel/DM switch (`behavior: "instant"` in `useLayoutEffect`), persisted per-channel scroll position + `data-message-id` anchor + `ResizeObserver` on `#messages`; reordered sidebar sections to Text → Voice → DMs.
+- [x] `1a2a3ce9`: Wired `data-message-seq`, throttled scroll/focus/switch `syncVisibleReadReceipts()`, and `✓`/`✓✓` receipts on grouped continuation own messages.
+- [x] `0f93aa02`: Wired `activeUploadProgress` bar above composer + per-attachment download/decrypt progress bar in chat feed (Graphite style).
+- [x] `daaa4128`: Cross-channel E2EE File Manager across all accessible channels & DMs (`has_file` expand-only migration + ACL-checked `GET /api/messages/files` + channel/DM `<select>` filter + cross-channel jump-to-message).
+- [x] `66ad69e1`: Server-hydrated `myPresenceStatus` via `presence.snapshot` (`self_status`), 5-min AFK auto-idle without clobbering `dnd`, multi-tab `idle` server resync, CSS `.idle` amber color fix, channel mute alignment (`hc_channel_notify_v1`), and strict DND suppression (chat, P2P call ringtone/notifications, Soundpad FX, offline FCM call pushes).
+- [x] `7f8da307`: Presence status dots (`online`/`idle`/`dnd`/`offline`) on `TemplateAvatar` across DM menu, roster, chat messages, and DM card.
 
 ## PR 5 — `feat/v2.2-graphite-modals-autosave-and-true-modules` (PENDING)
 - [ ] `7b7f32fc`: Unify all embedded panels (`SecurityV2Panel`, `AdminMcpKeysTab`, `AdminBotsTab`, `FileTransferBar`, `cipher-modal`) to Graphite tokens; auto-save Settings (remove Save/Cancel); smooth modal height/resize transitions; remove redundant desktop footer Close buttons (keep mobile-friendly close); compact `+` add button in Plugins header.

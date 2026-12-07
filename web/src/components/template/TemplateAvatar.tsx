@@ -33,18 +33,43 @@ export function memberInitials(name: string): string {
   return (parts[0][0] + parts[1][0]).toUpperCase();
 }
 
+export type EffectivePresenceStatus = "online" | "idle" | "dnd" | "offline";
+
+export function resolveMemberPresenceStatus(member?: Partial<Member> | null): EffectivePresenceStatus {
+  if (!member || !member.online) return "offline";
+  if (member.presence_status === "dnd") return "dnd";
+  if (member.presence_status === "idle") return "idle";
+  return "online";
+}
+
+export function describeMemberPresenceStatus(status: EffectivePresenceStatus): string {
+  switch (status) {
+    case "online":
+      return "В сети";
+    case "idle":
+      return "Не на месте";
+    case "dnd":
+      return "Не беспокоить";
+    case "offline":
+    default:
+      return "Не в сети";
+  }
+}
+
 export function TemplateAvatar({
   member,
   name,
   className = "member-avatar",
   title,
   speaking = false,
+  showStatus = false,
 }: {
   member?: Partial<Member> | null;
   name?: string;
   className?: string;
   title?: string;
   speaking?: boolean;
+  showStatus?: boolean;
 }) {
   const label = name || memberDisplayName(member);
   const bg = member?.avatar_color || FALLBACK_TONES[hashString(label) % FALLBACK_TONES.length];
@@ -52,20 +77,16 @@ export function TemplateAvatar({
     ? { boxShadow: "0 0 0 2px #4cc38a, 0 0 10px rgba(76, 195, 138, 0.45)" }
     : undefined;
 
-  if (member?.avatar_url) {
-    return (
-      <img
-        className={className}
-        src={member.avatar_url}
-        alt=""
-        title={title}
-        draggable={false}
-        style={ringStyle}
-      />
-    );
-  }
-
-  return (
+  const avatarEl = member?.avatar_url ? (
+    <img
+      className={className}
+      src={member.avatar_url}
+      alt=""
+      title={title}
+      draggable={false}
+      style={ringStyle}
+    />
+  ) : (
     <span
       className={className}
       title={title}
@@ -83,6 +104,26 @@ export function TemplateAvatar({
       }}
     >
       {memberInitials(label)}
+    </span>
+  );
+
+  if (!showStatus) {
+    return avatarEl;
+  }
+
+  const presence = resolveMemberPresenceStatus(member);
+  const statusTitle = describeMemberPresenceStatus(presence);
+  const isLarge = className.includes("dm-avatar") || className.includes("entry-avatar");
+
+  return (
+    <span className={`avatar-wrap${isLarge ? " is-large" : ""}`} data-presence={presence}>
+      {avatarEl}
+      <i
+        className={`avatar-presence-dot ${presence}`}
+        data-presence-dot={presence}
+        title={statusTitle}
+        aria-label={statusTitle}
+      />
     </span>
   );
 }

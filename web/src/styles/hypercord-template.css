@@ -183,7 +183,30 @@ html[data-layout="tabs"] .messages{padding-top:17px}
 .account-status #status-popup{top:38px;left:0}
 .mock-popup .nav-item{gap:9px;color:#ddd}
 .status-dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex:none;background:var(--status-color)}
-.online,.status-button[data-value=online]{--status-color:#30b493}.dnd,.status-button[data-value=dnd]{--status-color:#d76580}.away,.status-button[data-value=away]{--status-color:#d2a35c}.invisible,.status-button[data-value=invisible]{--status-color:#828892}
+.online,.status-button[data-value=online]{--status-color:#30b493}.dnd,.status-button[data-value=dnd]{--status-color:#d76580}.away,.idle,.status-button[data-value=away],.status-button[data-value=idle]{--status-color:#d2a35c}.invisible,.offline,.status-button[data-value=invisible]{--status-color:#70757c}
+.avatar-wrap{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none}
+.avatar-presence-dot{
+ position:absolute;right:-2px;bottom:-2px;width:9px;height:9px;border-radius:50%;
+ background:var(--status-color,#70757c);box-shadow:0 0 0 2px var(--side,#1c1c1f);pointer-events:none;
+}
+.avatar-wrap.is-large .avatar-presence-dot{width:11px;height:11px;right:-1px;bottom:-1px;box-shadow:0 0 0 2px var(--base,#171719)}
+.entry-cont-meta{display:inline-flex;align-items:center;gap:4px;margin-left:6px;vertical-align:baseline}
+.chat-transfer-progress{
+ display:grid;gap:4px;padding:7px 10px;border-radius:9px;margin-bottom:6px;
+ background:#232328;border:1px solid rgba(255,255,255,.08);font-size:11.5px;color:#e6e6e8;
+}
+.chat-transfer-progress.inline{margin:6px 0 2px;max-width:320px;background:rgba(28,28,32,.9)}
+.chat-transfer-progress-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.chat-transfer-progress-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.chat-transfer-progress-meta{color:#a8a8b2;font-variant-numeric:tabular-nums;white-space:nowrap;font-size:11px}
+.chat-transfer-progress-track{height:5px;border-radius:999px;background:rgba(255,255,255,.1);overflow:hidden}
+.chat-transfer-progress-fill{height:100%;border-radius:999px;background:#8eb2d9;transition:width .15s linear}
+.chat-transfer-progress-fill.done{background:#4cc38a}
+.chat-transfer-progress-fill.error{background:#d76580}
+.file-channel-select{
+ background:var(--field-lit,#2c2c32);color:var(--ink,#ececef);border:0;border-radius:999px;
+ padding:4px 10px;font-size:11.5px;max-width:210px;cursor:pointer;
+}
 .status-button .account-dot{background:var(--status-color,#30b493)}
 #status-popup [aria-pressed=true]{background:#303030;color:#fff}
 .rail-functions svg{color:#d2d2d2}

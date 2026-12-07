@@ -178,6 +178,8 @@ export default function HyperCordPage() {
   });
   reconcileRef.current = outbox.reconcileDeliveredMessages;
 
+  const myPresenceStatusRef = useRef<"online" | "idle" | "dnd">("online");
+
   const call = useCallManager({
     sessionRef: auth.sessionRef,
     wsRef,
@@ -190,6 +192,7 @@ export default function HyperCordPage() {
     setupFileDataChannel: p2p.setupFileDataChannel,
     resetP2POnCallCleanup: p2p.resetP2POnCallCleanup,
     membersRef: chat.membersRef,
+    myPresenceStatusRef,
   });
 
   const revokeInlineImages = useCallback(() => {
@@ -271,6 +274,7 @@ export default function HyperCordPage() {
     setMegadoodooActive,
     setGoydaActive,
   });
+  myPresenceStatusRef.current = wsConn.myPresenceStatus;
 
   // Register static-only PWA Service Worker + Android Share Sheet text handoff
   useEffect(() => {
@@ -542,6 +546,9 @@ export default function HyperCordPage() {
         unreadByChannel={chat.unreadByChannel}
         messages={chat.channelMsgs}
         feedRef={chat.feedRef}
+        feedContentRef={chat.feedContentRef}
+        msgRefs={chat.msgRefs}
+        onFeedScroll={chat.handleFeedScroll}
         hasMore={Boolean(chat.hasMoreByChannel[activeChannelId])}
         loadingOlder={chat.loadingOlder}
         onLoadOlder={() => {
@@ -691,10 +698,13 @@ export default function HyperCordPage() {
           await chat.sendThreadReply(rootMessageId, text, outbox);
         }}
         onOpenSoundpad={() => setShowSoundpad(true)}
+        activeUploadProgress={chat.activeUploadProgress}
+        onDismissUploadProgress={chat.dismissUploadProgress}
         fileTransfers={chat.fileTransfers}
         allFilesDeleted={chat.allFilesDeleted}
         deletedBlobIds={chat.deletedBlobIds}
         onFetchDecryptedFile={chat.fetchDecryptedFile}
+        onLoadAllFiles={chat.loadAllFileMessages}
         safetyCodeStr={auth.currentRoomKey ? safetyCode(auth.currentRoomKey.key) : ""}
         currentEpoch={auth.currentRoomKey?.epoch || 1}
         onMembersChanged={async () => {

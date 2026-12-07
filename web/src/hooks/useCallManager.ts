@@ -123,6 +123,7 @@ export interface UseCallManagerParams {
   setupFileDataChannel: (dc: RTCDataChannel) => void;
   resetP2POnCallCleanup: () => void;
   membersRef?: React.MutableRefObject<Member[]>;
+  myPresenceStatusRef?: React.MutableRefObject<"online" | "idle" | "dnd">;
 }
 
 /**
@@ -141,6 +142,7 @@ export function useCallManager({
   setupFileDataChannel,
   resetP2POnCallCleanup,
   membersRef,
+  myPresenceStatusRef,
 }: UseCallManagerParams) {
   const [callStatus, setCallStatus] = useState<"idle" | "calling" | "ringing" | "connected">("idle");
   const [callConnectedAt, setCallConnectedAt] = useState<number | null>(null);
@@ -2603,8 +2605,9 @@ export function useCallManager({
                 requiresE2EEEnable: mediaDecision.status === "prompt_enable",
                 replacesActiveCall: hasActiveP2P,
               });
-              if (clientSettingsRef.current.callSounds) soundManager.startRingtone();
-              if (document.hidden || !document.hasFocus()) {
+              const isDnd = myPresenceStatusRef?.current === "dnd";
+              if (!isDnd && clientSettingsRef.current.callSounds) soundManager.startRingtone();
+              if (!isDnd && (document.hidden || !document.hasFocus())) {
                 showBrowserNotification(
                   hasActiveP2P ? "Второй входящий звонок HyperCord" : "Входящий звонок HyperCord",
                   hasActiveP2P

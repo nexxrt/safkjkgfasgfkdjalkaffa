@@ -35,6 +35,7 @@ export interface TemplateFilesDialogProps {
   allFilesDeleted?: boolean;
   deletedBlobIds?: Set<string>;
   onFetchDecryptedFile?: (msg: ChatMessage, maxBytes?: number, trackProgress?: boolean) => Promise<Uint8Array | null>;
+  onLoadAllFiles?: (channelFilter?: string | null) => Promise<ChatMessage[]>;
   onSaveFileAs: (msg: ChatMessage) => Promise<void> | void;
   onJumpToMessage: (msg: ChatMessage) => void;
   onUploadFile: (file: File) => Promise<void>;
@@ -54,6 +55,7 @@ export function TemplateFilesDialog({
   allFilesDeleted = false,
   deletedBlobIds,
   onFetchDecryptedFile,
+  onLoadAllFiles,
   onSaveFileAs,
   onJumpToMessage,
   onUploadFile,
@@ -65,6 +67,8 @@ export function TemplateFilesDialog({
   const [channelFilter, setChannelFilter] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [crossChannelFiles, setCrossChannelFiles] = useState<ChatMessage[]>([]);
+  const [loadingFiles, setLoadingFiles] = useState(false);
 
   // Decrypted preview state for selected file
   const [previewState, setPreviewState] = useState<{
@@ -87,7 +91,20 @@ export function TemplateFilesDialog({
     setChannelFilter(initialChannelFilter ?? null);
     setSelectedId(initialSelectedMessageId ?? null);
     setTimeout(() => searchInputRef.current?.focus({ preventScroll: true }), 25);
-  }, [open, initialChannelFilter, initialSelectedMessageId]);
+    if (!onLoadAllFiles) return;
+    let alive = true;
+    setLoadingFiles(true);
+    void onLoadAllFiles(null)
+      .then((list) => {
+        if (alive) setCrossChannelFiles(list);
+      })
+      .finally(() => {
+        if (alive) setLoadingFiles(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [open, initialChannelFilter, initialSelectedMessageId, onLoadAllFiles]);
 
   useEffect(() => {
     return () => {
@@ -105,9 +122,20 @@ export function TemplateFilesDialog({
     return `# ${ch.name}`;
   };
 
+  const allAvailableFileMessages = useMemo(() => {
+    const byId = new Map<string, ChatMessage>();
+    for (const m of crossChannelFiles) {
+      if (m.file_blob_id && m.file_name) byId.set(m.message_id, m);
+    }
+    for (const m of messages) {
+      if (m.file_blob_id && m.file_name) byId.set(m.message_id, m);
+    }
+    return Array.from(byId.values());
+  }, [crossChannelFiles, messages]);
+
   const fileMessages = useMemo(() => {
     const q = search.trim().toLocaleLowerCase("ru");
-    const list = messages.filter((m) => {
+    const list = allAvailableFileMessages.filter((m) => {
       if (!m.file_blob_id || !m.file_name) return false;
       if (channelFilter && m.channel_id !== channelFilter) return false;
       if (category !== "all" && classifyFileCategory(m.file_name) !== category) return false;
@@ -128,7 +156,7 @@ export function TemplateFilesDialog({
       sorted.sort((a, b) => b.created_at - a.created_at);
     }
     return sorted;
-  }, [messages, channelFilter, category, search, sortBy, members, channels, activeChannelId]);
+  }, [allAvailableFileMessages, channelFilter, category, search, sortBy, members, channels, activeChannelId]);
 
   const selectedFile = useMemo(() => {
     if (fileMessages.length === 0) return null;
@@ -224,7 +252,9 @@ export function TemplateFilesDialog({
               <p>
                 {channelFilter
                   ? `Фильтр: ${channelLabel(channelFilter)} · зашифрованные вложения E2EE`
-                  : "Вложения из открытой переписки (сквозное шифрование E2EE)."}
+                  : loadingFiles
+                    ? "Загрузка зашифрованных вложений из всех каналов и ЛС…"
+                    : "Все зашифрованные вложения по доступным каналам и ЛС (E2EE)."}
               </p>
             </div>
           </div>
@@ -268,6 +298,23 @@ export function TemplateFilesDialog({
                 {label}
               </button>
             ))}
+            <select
+              id="file-channel-filter"
+              data-testid="file-channel-filter"
+              className="file-channel-select"
+              aria-label="Фильтр по каналу или личным сообщениям"
+              value={channelFilter || ""}
+              onChange={(e) => setChannelFilter(e.target.value || null)}
+            >
+              <option value="">Все каналы и ЛС</option>
+              {channels
+                .filter((c) => c.kind !== "voice")
+                .map((c) => (
+                  <option key={c.channel_id} value={c.channel_id}>
+                    {c.kind === "dm" ? `ЛС · ${c.name}` : `# ${c.name}`}
+                  </option>
+                ))}
+            </select>
             {channelFilter && (
               <button
                 type="button"

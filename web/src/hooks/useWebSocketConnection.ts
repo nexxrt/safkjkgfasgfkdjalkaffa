@@ -185,6 +185,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
   const [myPresenceStatus, setMyPresenceStatus] = useState<"online" | "idle" | "dnd">("online");
 
   const myPresenceStatusRef = useRef<"online" | "idle" | "dnd">("online");
+  const hydratedPresenceRef = useRef(false);
   const lastWsPongRef = useRef<number>(Date.now());
   const lastWsProbeRef = useRef<number>(0);
   const wbSeqRef = useRef(0);
@@ -192,6 +193,12 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
   useEffect(() => {
     myPresenceStatusRef.current = myPresenceStatus;
   }, [myPresenceStatus]);
+
+  useEffect(() => {
+    if (!session) {
+      hydratedPresenceRef.current = false;
+    }
+  }, [session]);
 
   useEffect(() => {
     if (wsConnected) {
@@ -549,11 +556,20 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
                 if (m.channel_id === activeChannelRef.current) {
                   if (m.sender_user_id === sess.userId || isAtBottomRef.current) {
                     setTimeout(() => {
-                      if (feedRef.current) {
-                        feedRef.current.scrollTop = feedRef.current.scrollHeight;
+                      const feed = feedRef.current;
+                      if (feed) {
+                        if (typeof feed.scrollTo === "function") {
+                          try {
+                            feed.scrollTo({ top: feed.scrollHeight, behavior: "instant" as ScrollBehavior });
+                          } catch {
+                            feed.scrollTop = feed.scrollHeight;
+                          }
+                        } else {
+                          feed.scrollTop = feed.scrollHeight;
+                        }
                         wsHandlersRef.current.syncVisibleReadReceipts();
                       }
-                    }, 40);
+                    }, 20);
                   } else {
                     setUnreadBelow((n) => n + 1);
                   }
@@ -775,9 +791,18 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
               break;
             }
             case "presence":
-            case "presence.snapshot":
               wsHandlersRef.current.refreshMembers(sess.token).catch(() => {});
               break;
+            case "presence.snapshot": {
+              const selfSt = p.self_status;
+              if (selfSt === "online" || selfSt === "idle" || selfSt === "dnd") {
+                hydratedPresenceRef.current = true;
+                myPresenceStatusRef.current = selfSt;
+                setMyPresenceStatus(selfSt);
+              }
+              wsHandlersRef.current.refreshMembers(sess.token).catch(() => {});
+              break;
+            }
             case "channel.updated":
               wsHandlersRef.current.refreshChannels(sess.token).catch(() => {});
               break;
@@ -812,6 +837,8 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
               );
               break;
             case "fx.trigger":
+              // Strict DND: silence Soundpad audio and visual FX notifications completely while in DND.
+              if (myPresenceStatusRef.current === "dnd") break;
               if (p.effect === "soundpad" && p.sound_id) {
                 playSoundpadEffect(String(p.sound_id), sess.token);
                 break;
@@ -1029,6 +1056,8 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
 
   const changePresenceStatus = useCallback(
     (st: "online" | "idle" | "dnd") => {
+      hydratedPresenceRef.current = true;
+      myPresenceStatusRef.current = st;
       setMyPresenceStatus(st);
       sendWsEvent(wsRef.current, "presence.status", { status: st });
     },
@@ -1041,6 +1070,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     pingMs,
     serverMetrics,
     myPresenceStatus,
+    myPresenceStatusRef,
     changePresenceStatus,
   };
 }
