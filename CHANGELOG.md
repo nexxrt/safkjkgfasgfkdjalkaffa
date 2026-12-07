@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.1.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v2.0.0...v2.1.0) (2026-12-07)
+
+
+### Features
+
+* **modules:** harden module runtime, built-in adapters, shared Kanban slice, and events API ([#59](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/59)) ([7188fcf](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/7188fcf3dbc324782f5fd39ba72010748a54bc3e))
+* **ui:** achieve v14 resizable layout, unified Graphite dialogs, and full context menus ([#58](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/58)) ([861d12f](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/861d12f5c2aedb0bb0d85f9df2d304882283f07d))
+
+
+### Bug Fixes
+
+* **security:** harden module ACLs, atomic KV quotas, and MCP boundaries ([#55](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/55)) ([c34e45c](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/c34e45cae021961efe820375e9c6d33c0024508b))
+* **voice:** fix SFU audio/E2EE, group P2P files, and core chat UX ([#57](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/57)) ([5eef98c](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/5eef98c6bb9bb5b0603d62e60bb246a22a621e2e))
+
 ## [2.0.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.6.1...v2.0.0) (2026-12-06)
 
 
