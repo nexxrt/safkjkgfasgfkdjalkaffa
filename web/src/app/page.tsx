@@ -20,6 +20,7 @@ import type { SharedMediaState } from "@/lib/shared-media-types";
 import { sendWsEvent } from "@/lib/ws-send";
 import {
   DEFAULT_CLIENT_SETTINGS,
+  formatDuration,
   isImageName,
   type Channel,
 } from "@/lib/app-types";
@@ -30,7 +31,7 @@ import type { ClientSettings } from "@/components/SettingsModal";
 import type { BoardStroke } from "@/components/WhiteboardModal";
 import { VideoTile } from "@/components/call/MediaTiles";
 import { TotpResetSetupModal } from "@/components/auth/TotpResetSetupModal";
-import type { TelemetryPoint } from "@/components/ServerMonitorModal";
+import { ServerMonitorModal, type TelemetryPoint } from "@/components/ServerMonitorModal";
 import { TemplateWorkspace } from "@/components/template/TemplateWorkspace";
 import { BUILTIN_MODULE_IDS, useModules } from "@/modules/registry";
 import { createBuiltinClientAdapters } from "@/modules/builtin-adapters";
@@ -71,6 +72,7 @@ export default function HyperCordPage() {
   const [showSoundpad, setShowSoundpad] = useState(false);
   const [showBoard, setShowBoard] = useState(false);
   const [showKanban, setShowKanban] = useState(false);
+  const [showServerMonitor, setShowServerMonitor] = useState(false);
   const [kanbanFocusTaskId, setKanbanFocusTaskId] = useState<string | null>(null);
   const [kanbanInitialDraft, setKanbanInitialDraft] = useState<{ title?: string; description?: string } | null>(null);
   const [kanbanSyncNonce, setKanbanSyncNonce] = useState(0);
@@ -800,9 +802,24 @@ export default function HyperCordPage() {
           auth.persistSession({ ...session, bundle: nextBundle });
         }}
         onSavePqcSeed={auth.handleSavePqcSeed}
+        onOpenTamagotchi={() => setShowServerMonitor(true)}
+        lastMessageAt={lastMessageAt}
+        tamagotchiEnabled={tamagotchiEnabled}
         serverMetrics={wsConn.serverMetrics}
         clientVersion={packageJson.version}
         telemetryHistory={telemetryHistory}
+      />
+
+      <ServerMonitorModal
+        isOpen={showServerMonitor}
+        onClose={() => setShowServerMonitor(false)}
+        wsConnected={wsConnected}
+        pingMs={wsConn.pingMs}
+        packetLossPct={call.packetLossPct}
+        serverMetrics={wsConn.serverMetrics}
+        clientVersion={packageJson.version}
+        telemetryHistory={telemetryHistory}
+        formatDuration={formatDuration}
       />
 
       {/* Fullscreen video / screen share overlay */}

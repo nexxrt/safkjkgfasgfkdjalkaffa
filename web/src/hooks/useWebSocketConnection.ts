@@ -30,6 +30,10 @@ export interface ServerMetricsState {
   num_cpu: number;
   alloc_mb: number;
   sys_mb: number;
+  ram_available?: boolean;
+  ram_used_mb?: number;
+  ram_total_mb?: number;
+  ram_percent?: number;
   ws_clients: number;
   db_messages: number;
   load_high: boolean;
@@ -41,6 +45,9 @@ export interface ServerMetricsState {
   active_bots?: number;
   active_mcp_keys?: number;
   fips140_enabled?: boolean;
+  sfu_rooms?: number;
+  sfu_peers?: number;
+  tamagotchi_enabled?: boolean;
 }
 
 export interface WbRemoteEventState {

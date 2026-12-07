@@ -81,7 +81,8 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wsClients := len(s.hub.OnlineDeviceIDs())
-	loadHigh := goroutines > 500 || allocMB > 512
+	ram := readHostRAMMetrics()
+	loadHigh := goroutines > 500 || allocMB > 512 || (ram.Available && ram.Percent >= 90)
 	sshStats := s.getSSHFailureMetrics()
 	usedBytes, _ := s.store.TotalStoredBytesAt(time.Now().Unix())
 	botCount, _ := s.store.BotCount()
@@ -102,6 +103,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		"num_cpu":                runtime.NumCPU(),
 		"alloc_mb":               float64(int(allocMB*10)) / 10,
 		"sys_mb":                 float64(int(sysMB*10)) / 10,
+		"ram_available":          ram.Available,
+		"ram_used_mb":            ram.UsedMB,
+		"ram_total_mb":           ram.TotalMB,
+		"ram_percent":            ram.Percent,
 		"ws_clients":             wsClients,
 		"db_messages":            msgCount,
 		"legacy_bundle_accounts": legacyBundles,
@@ -133,7 +138,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wsClients := len(s.hub.OnlineDeviceIDs())
-	loadHigh := goroutines > 500 || allocMB > 512
+	ram := readHostRAMMetrics()
+	loadHigh := goroutines > 500 || allocMB > 512 || (ram.Available && ram.Percent >= 90)
 	sshStats := s.getSSHFailureMetrics()
 	sfuStats := s.hub.SFUMetrics()
 	tamagotchiEnabled := s.modules == nil || s.modules.IsEnabled("builtin.tamagotchi")
@@ -144,6 +150,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"num_cpu":               runtime.NumCPU(),
 		"alloc_mb":              float64(int(allocMB*10)) / 10,
 		"sys_mb":                float64(int(sysMB*10)) / 10,
+		"ram_available":         ram.Available,
+		"ram_used_mb":           ram.UsedMB,
+		"ram_total_mb":          ram.TotalMB,
+		"ram_percent":           ram.Percent,
 		"ws_clients":            wsClients,
 		"db_messages":           msgCount,
 		"load_high":             loadHigh,

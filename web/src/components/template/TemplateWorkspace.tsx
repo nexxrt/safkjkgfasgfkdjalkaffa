@@ -14,6 +14,7 @@ import {
 } from "@/lib/app-types";
 import type { ClientSettings } from "@/components/SettingsModal";
 import type { TelemetryPoint } from "@/components/ServerMonitorModal";
+import { TamagotchiPet } from "@/components/TamagotchiPet";
 import type { ServerMetricsState } from "@/hooks/useWebSocketConnection";
 import type { FileTransferProgress } from "@/lib/file-transfer-v3";
 import { ChatMessageBody } from "@/components/ChatMessageBody";
@@ -277,6 +278,8 @@ export interface TemplateWorkspaceProps {
   onCreateKanbanFromMessage?: (draft: { title: string; description: string }) => void;
   onSendThreadReply?: (rootMessageId: string, text: string) => Promise<void>;
   onOpenTamagotchi?: () => void;
+  lastMessageAt?: number;
+  tamagotchiEnabled?: boolean;
   onOpenMediaPlayer?: () => void;
   onOpenSoundpad?: () => void;
   // Unified Graphite Files & Settings props (HC-06, HC-07, HC-14)
@@ -428,6 +431,9 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     onOpenKanbanTask,
     onCreateKanbanFromMessage,
     onSendThreadReply,
+    onOpenTamagotchi,
+    lastMessageAt = 0,
+    tamagotchiEnabled = true,
     onOpenSoundpad,
     activeUploadProgress = null,
     onDismissUploadProgress,
@@ -1733,6 +1739,19 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
           </div>
 
           <div className="rail-footer">
+            {tamagotchiEnabled && isModuleEnabled("builtin.tamagotchi") && onOpenTamagotchi && (
+              <TamagotchiPet
+                compact
+                lastMessageAt={lastMessageAt}
+                wsConnected={wsConnected}
+                pingMs={pingMs ?? 0}
+                serverLoadHigh={Boolean(serverMetrics?.load_high)}
+                clientVersion={clientVersion || ""}
+                serverVersion={serverMetrics?.version || ""}
+                ramPercent={serverMetrics?.ram_available ? serverMetrics.ram_percent : undefined}
+                onClick={onOpenTamagotchi}
+              />
+            )}
             <button
               type="button"
               className="icon"
@@ -2125,6 +2144,19 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
               <TIcon id="search" />
               <span>Команды</span>
             </button>
+            {tamagotchiEnabled && isModuleEnabled("builtin.tamagotchi") && onOpenTamagotchi && (
+              <button
+                type="button"
+                data-open-tamagotchi=""
+                onClick={() => {
+                  setNavOpenMobile(false);
+                  onOpenTamagotchi();
+                }}
+              >
+                <TIcon id="activity" />
+                <span>Монитор</span>
+              </button>
+            )}
             <button
               type="button"
               data-open-settings=""
