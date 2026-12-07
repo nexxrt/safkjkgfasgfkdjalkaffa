@@ -317,7 +317,6 @@ func TestMCPFullPlatformE2E(t *testing.T) {
 		"HYPERCORD_MCP_KEY="+adminMCPKey,
 		"HYPERCORD_ROOM_KEY="+base64.RawURLEncoding.EncodeToString(roomKey),
 		"HYPERCORD_ROOM_EPOCH=1",
-		"HYPERCORD_DEVICE_ID=stdio-e2e-dev",
 	)
 	cmd.Stdin = strings.NewReader(stdioInput)
 	stdioOut, err := cmd.CombinedOutput()
