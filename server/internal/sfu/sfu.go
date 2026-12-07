@@ -78,13 +78,14 @@ type room struct {
 // packets, preserving client-side WebRTC Encoded Transform (Insertable Streams)
 // Media E2EE v4 without server access to plaintext audio/video.
 type Manager struct {
-	mu       sync.Mutex
-	rooms    map[string]*room
-	byDevice map[string]string // deviceID -> roomID
-	signal   SignalFunc
-	log      *slog.Logger
-	ice      []webrtc.ICEServer
-	api      *webrtc.API
+	mu          sync.Mutex
+	rooms       map[string]*room
+	byDevice    map[string]string // deviceID -> roomID
+	signal      SignalFunc
+	log         *slog.Logger
+	ice         []webrtc.ICEServer
+	iceProvider func() []webrtc.ICEServer
+	api         *webrtc.API
 
 	forwardedPackets atomic.Uint64
 	forwardedBytes   atomic.Uint64
@@ -129,6 +130,7 @@ func buildDefaultWebRTCAPI(log *slog.Logger) *webrtc.API {
 func (m *Manager) SetICEServers(servers []webrtc.ICEServer) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.iceProvider = nil
 	if len(servers) == 0 {
 		m.ice = []webrtc.ICEServer{}
 		return
@@ -136,6 +138,27 @@ func (m *Manager) SetICEServers(servers []webrtc.ICEServer) {
 	cp := make([]webrtc.ICEServer, len(servers))
 	copy(cp, servers)
 	m.ice = cp
+}
+
+// SetICEServersProvider registers a callback that produces fresh STUN/TURN ICE servers
+// (including short-lived HMAC-SHA1 TURN credentials) for every newly created SFU PeerConnection.
+func (m *Manager) SetICEServersProvider(fn func() []webrtc.ICEServer) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.iceProvider = fn
+}
+
+func (m *Manager) resolveICEServersLocked() []webrtc.ICEServer {
+	if m.iceProvider != nil {
+		if provided := m.iceProvider(); len(provided) > 0 {
+			cp := make([]webrtc.ICEServer, len(provided))
+			copy(cp, provided)
+			return cp
+		}
+	}
+	cp := make([]webrtc.ICEServer, len(m.ice))
+	copy(cp, m.ice)
+	return cp
 }
 
 // SetWebRTCAPI allows tests or deployment configs to inject a custom Pion WebRTC API (e.g., VNet / SettingEngine).
@@ -202,8 +225,7 @@ func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPe
 		m.mu.Unlock()
 		return "", 0, ErrTooManyRoom
 	}
-	ice := make([]webrtc.ICEServer, len(m.ice))
-	copy(ice, m.ice)
+	ice := m.resolveICEServersLocked()
 	m.mu.Unlock()
 
 	pc, err := m.newPeerConnection(ice)

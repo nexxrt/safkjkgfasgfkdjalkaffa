@@ -51,6 +51,12 @@ func (h *Hub) SetSFUICEServers(servers []webrtc.ICEServer) {
 	}
 }
 
+func (h *Hub) SetSFUICEServersProvider(fn func() []webrtc.ICEServer) {
+	if h.sfu != nil {
+		h.sfu.SetICEServersProvider(fn)
+	}
+}
+
 func (h *Hub) SFUMetrics() sfu.MetricsSnapshot {
 	if h.sfu == nil {
 		return sfu.MetricsSnapshot{}

@@ -2,9 +2,12 @@ package api
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -59,43 +62,44 @@ func NewServer(cfg config.Config, st *store.Store, am *auth.Manager, hub *ws.Hub
 	return s
 }
 
+func (s *Server) buildSFUICEServers() []webrtc.ICEServer {
+	isLocalHost := s.cfg.TurnHost == "" || s.cfg.TurnHost == "localhost" || s.cfg.TurnHost == "127.0.0.1"
+	if isLocalHost {
+		return []webrtc.ICEServer{
+			{URLs: []string{"stun:stun.l.google.com:19302"}},
+		}
+	}
+	servers := []webrtc.ICEServer{
+		{URLs: []string{"stun:stun.l.google.com:19302", fmt.Sprintf("stun:%s:%d", s.cfg.TurnHost, s.cfg.TurnPort)}},
+	}
+	if s.cfg.TurnSecret != "" {
+		ttlHours := s.cfg.TurnTTLHours
+		if ttlHours <= 0 {
+			ttlHours = 12
+		}
+		exp := time.Now().Add(time.Duration(ttlHours) * time.Hour).Unix()
+		username := fmt.Sprintf("%d:sfu", exp)
+		mac := hmac.New(sha1.New, []byte(s.cfg.TurnSecret))
+		mac.Write([]byte(username))
+		credential := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		servers = append(servers, webrtc.ICEServer{
+			URLs: []string{
+				fmt.Sprintf("turn:%s:%d?transport=udp", s.cfg.TurnHost, s.cfg.TurnPort),
+				fmt.Sprintf("turn:%s:%d?transport=tcp", s.cfg.TurnHost, s.cfg.TurnPort),
+			},
+			Username:       username,
+			Credential:     credential,
+			CredentialType: webrtc.ICECredentialTypePassword,
+		})
+	}
+	return servers
+}
+
 func (s *Server) configureSFUICE() {
 	if s.hub == nil {
 		return
 	}
-	isLocalHost := s.cfg.TurnHost == "" || s.cfg.TurnHost == "localhost" || s.cfg.TurnHost == "127.0.0.1"
-	if isLocalHost {
-		s.hub.SetSFUICEServers([]webrtc.ICEServer{
-			{URLs: []string{"stun:stun.l.google.com:19302"}},
-		})
-		return
-	}
-	servers := []webrtc.ICEServer{
-		{URLs: []string{"stun:stun.l.google.com:19302", "stun:" + s.cfg.TurnHost + ":" + strconvItoa(s.cfg.TurnPort)}},
-	}
-	s.hub.SetSFUICEServers(servers)
-}
-
-func strconvItoa(v int) string {
-	if v == 0 {
-		return "0"
-	}
-	neg := v < 0
-	if neg {
-		v = -v
-	}
-	var buf [20]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
+	s.hub.SetSFUICEServersProvider(s.buildSFUICEServers)
 }
 
 func (s *Server) acquireExternalFetch() bool {
