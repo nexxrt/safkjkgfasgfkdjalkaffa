@@ -1,0 +1,953 @@
+<!doctype html>
+<html lang="ru" data-season="winter">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HyperCord — Design Lab (Track B Preview)</title>
+  <link rel="icon" href="/favicon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Inline SVG Icons -->
+  <svg aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden">
+    <defs>
+      <symbol id="i-hash" viewBox="0 0 24 24"><path d="M5 9h14M4 15h14M10 3 8 21M16 3l-2 18"/></symbol>
+      <symbol id="i-vol" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></symbol>
+      <symbol id="i-people" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+      <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z"/></symbol>
+      <symbol id="i-tiles" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+      <symbol id="i-phone" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.8 19.8 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92Z"/></symbol>
+      <symbol id="i-hangup" viewBox="0 0 24 24"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92v3a2 2 0 0 1-2.18 2A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91"/><path d="m2 2 20 20"/></symbol>
+      <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8"/></symbol>
+      <symbol id="i-mic-off" viewBox="0 0 24 24"><path d="M12 19v3M8 22h8M5 10a7 7 0 0 0 11.4 5.4M15 9.3V5a3 3 0 0 0-5.7-1.3M9 9v1a3 3 0 0 0 5.1 2.1M2 2l20 20"/></symbol>
+      <symbol id="i-headphones" viewBox="0 0 24 24"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3ZM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3Z"/></symbol>
+      <symbol id="i-video" viewBox="0 0 24 24"><rect x="2" y="6" width="14" height="12" rx="2"/><path d="m16 10 6-3v10l-6-3Z"/></symbol>
+      <symbol id="i-screen" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></symbol>
+      <symbol id="i-music" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></symbol>
+      <symbol id="i-pip" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="11" y="11" width="7" height="6" rx="1"/></symbol>
+      <symbol id="i-min" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+      <symbol id="i-clip" viewBox="0 0 24 24"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></symbol>
+      <symbol id="i-smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01"/></symbol>
+      <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+      <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10M18.36 6.64a9 9 0 1 1-12.73 0"/></symbol>
+      <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></symbol>
+      <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1h1V3H7v2h1a1 1 0 0 1 1 1Z"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6"/></symbol>
+      <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></symbol>
+      <symbol id="i-board" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3M7 12l3-3 3 2 4-4"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m8.5 12.5 2.5 2.5 4.5-5.5"/></symbol>
+      <symbol id="i-puzzle" viewBox="0 0 24 24"><path d="M19.4 13H17a1 1 0 0 1-1-1 2 2 0 1 0-4 0 1 1 0 0 1-1 1H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h2.5a1 1 0 0 0 1-1 2 2 0 1 1 4 0 1 1 0 0 0 1 1H17a2 2 0 0 1 2 2v2.5a1 1 0 0 0 1 1 2 2 0 1 1 0 4"/></symbol>
+    </defs>
+  </svg>
+
+  <button type="button" id="lab-reopen" class="lab-reopen-btn" hidden>Показать панель Design Lab</button>
+
+  <div class="lab-wrap">
+    <!-- INTERACTIVE LAB TOOLBAR FOR CHECKING ALL 6 DESIGN TASKS -->
+    <header class="lab-bar" id="lab-bar">
+      <span class="lab-badge">Design Lab · Track B (6 задач)</span>
+      <button type="button" class="lab-chip is-active" data-preset="channel">1. Канал + Статусы</button>
+      <button type="button" class="lab-chip" data-preset="dm">1b. ЛС (Боб · Нет на месте)</button>
+      <button type="button" class="lab-chip" id="btn-toggle-right" aria-pressed="true">Правое меню: откр.</button>
+      <button type="button" class="lab-chip" id="btn-toggle-typing" aria-pressed="true">2. «печатает»</button>
+      <button type="button" class="lab-chip" id="btn-open-settings">3a. Настройки (справа + уголок)</button>
+      <button type="button" class="lab-chip" id="btn-open-plugins">3b. Плагины (список + иконки)</button>
+      <button type="button" class="lab-chip" id="btn-toggle-winter" aria-pressed="true">4. Изморозь: вкл.</button>
+      <button type="button" class="lab-chip" id="btn-cycle-call" aria-pressed="false">5. Звонок: выкл.</button>
+      <button type="button" class="lab-chip" id="btn-test-flight">6. Тест отправки</button>
+      <button type="button" class="lab-chip" id="btn-toggle-guide" aria-pressed="false">Линия X</button>
+      <span class="lab-bar-spacer"></span>
+      <button type="button" class="lab-chip" id="lab-hide">Скрыть бар</button>
+    </header>
+
+    <!-- MAIN HYPERCORD SHELL -->
+    <div class="shell" id="shell">
+      <!-- LEFT RAIL -->
+      <aside class="rail" aria-label="Панель навигации">
+        <button type="button" class="icon-btn active" title="Чаты"><svg><use href="#i-hash"/></svg></button>
+        <button type="button" class="icon-btn" title="Доска (Whiteboard)"><svg><use href="#i-board"/></svg></button>
+        <button type="button" class="icon-btn" title="Задачи (Kanban)"><svg><use href="#i-check"/></svg></button>
+        <hr />
+        <button type="button" class="icon-btn" id="rail-plugins" title="Плагины"><svg><use href="#i-tiles"/></svg></button>
+        <div class="rail-footer">
+          <button type="button" class="icon-btn" id="rail-settings" title="Настройки"><svg><use href="#i-gear"/></svg></button>
+          <div class="avatar-wrap" title="Алиса (В сети)">
+            <div class="avatar-circle" style="background:#56769c;width:28px;height:28px">А</div>
+            <span class="status-dot" data-status="online" style="border-color:var(--rail)"></span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- LEFT SIDEBAR -->
+      <aside class="sidebar" aria-label="Каналы и личные сообщения">
+        <div class="brand">
+          <strong>HyperCord</strong>
+          <span style="font-size:11px;color:var(--sub)">Lab</span>
+        </div>
+        <nav class="nav-scroll">
+          <section class="nav-group">
+            <h2>Текстовые каналы</h2>
+            <button type="button" class="nav-item" data-view="general" aria-current="true">
+              <svg><use href="#i-hash"/></svg>
+              <span class="nav-item-text"><span>общий</span></span>
+            </button>
+            <button type="button" class="nav-item" data-view="design">
+              <svg><use href="#i-hash"/></svg>
+              <span class="nav-item-text"><span>дизайн-ревью</span></span>
+            </button>
+          </section>
+
+          <section class="nav-group">
+            <h2>Голосовые каналы</h2>
+            <button type="button" class="nav-item" id="nav-voice-join">
+              <svg style="color:#78cdb3"><use href="#i-vol"/></svg>
+              <span class="nav-item-text">
+                <span>Гостиная</span>
+                <span class="nav-item-sub">4 участника · SFU E2EE</span>
+              </span>
+            </button>
+          </section>
+
+          <section class="nav-group" id="direct-list">
+            <h2>Личные сообщения</h2>
+            <!-- TASK 1a: Unclipped status dot outside avatar circle -->
+            <button type="button" class="nav-item" data-view="dm-bob">
+              <span class="avatar-wrap">
+                <span class="avatar-circle" style="background:#5c6bc0">Б</span>
+                <span class="status-dot" data-status="away" title="Нет на месте"></span>
+              </span>
+              <span class="nav-item-text">
+                <span>Боб</span>
+                <span class="nav-item-sub">Нет на месте</span>
+              </span>
+            </button>
+            <button type="button" class="nav-item" data-view="dm-kate">
+              <span class="avatar-wrap">
+                <span class="avatar-circle" style="background:#2e8b76">К</span>
+                <span class="status-dot" data-status="online" title="В сети"></span>
+              </span>
+              <span class="nav-item-text">
+                <span>Катя</span>
+                <span class="nav-item-sub">В сети</span>
+              </span>
+            </button>
+            <button type="button" class="nav-item" data-view="dm-max">
+              <span class="avatar-wrap">
+                <span class="avatar-circle" style="background:#9d4c68">М</span>
+                <span class="status-dot" data-status="dnd" title="Не беспокоить"></span>
+              </span>
+              <span class="nav-item-text">
+                <span>Максим</span>
+                <span class="nav-item-sub">Не беспокоить</span>
+              </span>
+            </button>
+            <button type="button" class="nav-item" data-view="dm-oleg">
+              <span class="avatar-wrap">
+                <span class="avatar-circle" style="background:#545863">О</span>
+                <span class="status-dot" data-status="offline" title="Не в сети"></span>
+              </span>
+              <span class="nav-item-text">
+                <span>Олег</span>
+                <span class="nav-item-sub">Не в сети</span>
+              </span>
+            </button>
+          </section>
+        </nav>
+      </aside>
+
+      <!-- MAIN STAGE -->
+      <main class="stage">
+        <div class="stage-top">
+          <div class="peer-pill" id="stage-peer-pill">
+            <svg style="width:15px;height:15px;color:var(--muted)"><use href="#i-hash"/></svg>
+            <span id="stage-title">общий</span>
+          </div>
+          <div class="top-tools">
+            <button type="button" class="icon-btn" id="tool-call" title="Встроенный активный звонок"><svg><use href="#i-phone"/></svg></button>
+            <button type="button" class="icon-btn" id="tool-plugins" title="Плагины"><svg><use href="#i-tiles"/></svg></button>
+            <button type="button" class="icon-btn" id="tool-settings" title="Настройки"><svg><use href="#i-gear"/></svg></button>
+            <button type="button" class="icon-btn active" id="tool-right" aria-pressed="true" title="Показать/скрыть правую панель (автоскрытие статусов в чате)">
+              <svg><use href="#i-people"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- TASK 5: HARMONIOUS INLINE ACTIVE CALL STAGE -->
+        <section class="call-inline-host" id="call-inline-host" hidden>
+          <div class="call-stage-card">
+            <div class="call-stage-header">
+              <div class="call-stage-meta">
+                <span class="call-live-dot"></span>
+                <span class="call-stage-title" id="call-title">Гостиная · Голосовой канал</span>
+                <span class="call-e2ee-pill"><svg style="width:11px;height:11px"><use href="#i-lock"/></svg> E2EE</span>
+                <span class="call-timer" id="call-timer">04:18</span>
+              </div>
+              <div class="call-stage-head-actions">
+                <button type="button" class="lab-chip" id="call-mode-sfu" aria-pressed="true" style="padding:2px 7px">4 уч.</button>
+                <button type="button" class="lab-chip" id="call-mode-duo" aria-pressed="false" style="padding:2px 7px">1-на-1</button>
+                <button type="button" class="lab-chip" id="call-mode-screen" aria-pressed="false" style="padding:2px 7px">Экран</button>
+                <span class="call-stat-pill">18 ms · 0%</span>
+                <button type="button" class="call-head-btn" id="call-min-btn" title="Свернуть в верхнюю строку (как сейчас)"><svg><use href="#i-min"/></svg></button>
+                <button type="button" class="call-head-btn" title="Открепить в PiP (как сейчас)"><svg><use href="#i-pip"/></svg></button>
+              </div>
+            </div>
+
+            <div class="call-stage-body mode-sfu" id="call-stage-body"></div>
+
+            <div class="call-stage-dock-wrap">
+              <div class="call-dock" role="toolbar" aria-label="Управление звонком">
+                <button type="button" class="dock-btn" id="dock-mic" aria-pressed="false" title="Микрофон"><svg><use href="#i-mic"/></svg></button>
+                <button type="button" class="dock-btn" id="dock-deaf" aria-pressed="false" title="Отключить звук"><svg><use href="#i-headphones"/></svg></button>
+                <button type="button" class="dock-btn" id="dock-cam" aria-pressed="false" title="Камера"><svg><use href="#i-video"/></svg></button>
+                <button type="button" class="dock-btn" id="dock-screen" aria-pressed="false" title="Демонстрация экрана"><svg><use href="#i-screen"/></svg></button>
+                <span class="call-dock-sep" aria-hidden="true"></span>
+                <button type="button" class="dock-btn" title="Soundpad"><svg><use href="#i-music"/></svg></button>
+                <button type="button" class="dock-btn" title="Настройки медиа"><svg><use href="#i-sliders"/></svg></button>
+                <span class="call-dock-sep" aria-hidden="true"></span>
+                <button type="button" class="dock-btn is-hangup" id="dock-hangup" title="Завершить звонок"><svg><use href="#i-hangup"/></svg></button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <div class="call-minimized-strip" id="call-minimized-strip" hidden>
+          <span class="call-live-dot"></span>
+          <span>Гостиная · 04:18 · E2EE</span>
+          <button type="button" class="lab-chip" id="call-restore-btn" style="padding:2px 8px">Развернуть</button>
+        </div>
+
+        <!-- SCROLLABLE MESSAGE FEED + FLOATING FROSTED COMPOSER -->
+        <div class="stage-feed-wrap">
+          <div class="scroll" id="feed">
+            <div class="messages" id="messages"></div>
+          </div>
+
+          <footer class="foot">
+            <!-- TASK 2: LEFT-ALIGNED ZERO-JUMP TYPING INDICATOR -->
+            <div class="typing-strip is-visible" id="typing-strip" aria-live="polite">
+              <span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span id="typing-text">Боб печатает…</span>
+            </div>
+
+            <!-- TASK 4: WINTER SNOWFLAKES + FROSTED-GLASS COMPOSER + WINTER FROST CRYSTALS -->
+            <div class="winter-flakes" aria-hidden="true" id="winter-flakes"></div>
+
+            <form class="composer" id="composer">
+              <div class="winter-layer" aria-hidden="true">
+                <svg class="winter-cap" viewBox="0 0 920 8" preserveAspectRatio="none">
+                  <path d="M0 8 L0 7 Q0 7 5 6 Q10 5 15.5 4.6 Q21 4.2 26.5 4.8 Q32 5.4 38 4.5 Q44 3.6 50 4.5 Q56 5.4 62 5.4 Q74 4.7 86 4.4 Q98 4.4 110 5 Q122 5.6 134 4.2 Q146 4.2 158 4.6 Q170 3.5 182 3.3 Q194 3.6 206 4.3 Q218 3.8 230 2.7 Q242 3.7 254 4.2 Q266 3.4 278 3.3 Q290 4.1 302 4.1 Q314 4.5 326 4.3 Q338 4.7 350 5.4 Q362 4.4 374 4.4 Q386 5.7 398 5.5 Q410 4.1 422 4.1 Q434 4 446 3.4 Q458 4.3 470 5.4 Q482 4.6 494 4.5 Q506 4.6 518 3.6 Q530 3.7 542 4.6 Q554 4.6 566 4.1 Q578 4 590 3.2 Q602 3.8 614 4.6 Q626 4.6 638 4.9 Q650 4.8 662 4.5 Q674 4 686 4.2 Q698 4.9 710 5.6 Q722 5 734 4.8 Q746 4.8 758 4.7 Q770 5.4 782 4.1 Q794 4.2 806 5.1 Q818 4.2 830 3.9 Q842 3.7 854 3.4 Q866 3 878 3.3 Q890 4.4 902 4.2 Q909 5 914.5 6 L920 7 V8 Z"/>
+                </svg>
+                <svg class="winter-frost" viewBox="0 0 920 60" preserveAspectRatio="none">
+                  <!-- Left bottom frost crystals -->
+                  <path opacity="0.22" d="M0 60 L0 36 Q10 40 16 48 Q26 44 36 52 Q52 50 68 57 L84 60 Z"/>
+                  <path opacity="0.14" d="M8 60 L16 44 L22 54 L32 42 L38 55 L50 48 L56 60 Z"/>
+                  <!-- Right top frost crystals -->
+                  <path opacity="0.24" d="M920 0 L920 26 Q908 20 900 13 Q888 18 876 9 Q862 11 846 4 L828 0 Z"/>
+                  <path opacity="0.14" d="M910 0 L902 18 L894 8 L884 20 L876 7 L864 13 L856 0 Z"/>
+                </svg>
+              </div>
+              <button type="button" class="icon-btn" title="Прикрепить файл"><svg><use href="#i-clip"/></svg></button>
+              <button type="button" class="icon-btn" title="Эмодзи"><svg><use href="#i-smile"/></svg></button>
+              <textarea id="draft" rows="1" placeholder="Напишите сообщение и нажмите Enter (проверьте изморозь и полёт)…"></textarea>
+              <button type="submit" class="send-btn" id="send-btn" title="Отправить" disabled><svg><use href="#i-up"/></svg></button>
+            </form>
+          </footer>
+        </div>
+      </main>
+
+      <!-- RIGHT PANE (MEMBERS IN CHANNEL / PROFILE CARD IN DM) -->
+      <aside class="right-pane" id="right-pane" aria-label="Правая панель"></aside>
+    </div>
+  </div>
+
+  <!-- TASK 3a & 3c: SETTINGS MODAL (RIGHT-SIDE NAV + EDGE & CORNER RESIZE) -->
+  <div class="modal-backdrop" id="settings-backdrop" hidden>
+    <section class="studio-dialog" id="settings-dialog" role="dialog" aria-modal="true" aria-label="Настройки">
+      <div class="resize-edge" data-dir="n"></div>
+      <div class="resize-edge" data-dir="s"></div>
+      <div class="resize-edge" data-dir="e"></div>
+      <div class="resize-edge" data-dir="w"></div>
+      <div class="resize-edge" data-dir="nw"></div>
+      <div class="resize-edge" data-dir="ne"></div>
+      <div class="resize-edge" data-dir="sw"></div>
+      <div class="resize-edge" data-dir="se" title="Потяните за уголок, чтобы изменить размер окна"></div>
+
+      <header class="studio-dialog-head">
+        <div>
+          <h3>Настройки HyperCord</h3>
+          <p>Разделы вынесены на правую боковую панель · окно тянется за грани и уголки</p>
+        </div>
+        <span class="settings-size-badge" id="settings-size-label">780 × 560</span>
+        <button type="button" class="icon-btn" data-close-modal="settings-backdrop" aria-label="Закрыть"><svg><use href="#i-x"/></svg></button>
+      </header>
+
+      <div class="settings-body">
+        <div class="settings-content" id="settings-content"></div>
+        <nav class="settings-nav-right" id="settings-nav" role="tablist" aria-label="Разделы настроек">
+          <div class="settings-nav-caption">Разделы</div>
+          <button type="button" class="settings-tab-btn" role="tab" data-tab="appearance" aria-selected="true"><svg><use href="#i-sliders"/></svg> Внешний вид</button>
+          <button type="button" class="settings-tab-btn" role="tab" data-tab="messages" aria-selected="false"><svg><use href="#i-hash"/></svg> Сообщения</button>
+          <button type="button" class="settings-tab-btn" role="tab" data-tab="media" aria-selected="false"><svg><use href="#i-mic"/></svg> Голос и медиа</button>
+          <button type="button" class="settings-tab-btn" role="tab" data-tab="security" aria-selected="false"><svg><use href="#i-lock"/></svg> Безопасность</button>
+          <button type="button" class="settings-tab-btn" role="tab" data-tab="admin" aria-selected="false"><svg><use href="#i-people"/></svg> Права и админ</button>
+        </nav>
+      </div>
+    </section>
+  </div>
+
+  <!-- TASK 3b & 3c: PLUGINS MODAL (REGULAR LIST + ICON-ONLY BUTTONS + CORNER RESIZE) -->
+  <div class="modal-backdrop" id="plugins-backdrop" hidden>
+    <section class="studio-dialog" id="plugins-dialog" role="dialog" aria-modal="true" aria-label="Плагины" style="width:740px;height:540px">
+      <div class="resize-edge" data-dir="n"></div>
+      <div class="resize-edge" data-dir="s"></div>
+      <div class="resize-edge" data-dir="e"></div>
+      <div class="resize-edge" data-dir="w"></div>
+      <div class="resize-edge" data-dir="nw"></div>
+      <div class="resize-edge" data-dir="ne"></div>
+      <div class="resize-edge" data-dir="sw"></div>
+      <div class="resize-edge" data-dir="se" title="Потяните за уголок, чтобы изменить размер окна"></div>
+
+      <header class="studio-dialog-head">
+        <div>
+          <h3>Плагины</h3>
+          <p>Список с кнопками-иконками: клиент (питание), сервер, закрепление, настройки, удаление</p>
+        </div>
+        <span class="settings-size-badge" id="plugins-size-label">740 × 540</span>
+        <button type="button" class="icon-btn" data-close-modal="plugins-backdrop" aria-label="Закрыть"><svg><use href="#i-x"/></svg></button>
+      </header>
+
+      <div class="plugins-body">
+        <div class="plugins-toolbar">
+          <input type="search" class="plugins-search" id="plugins-search" placeholder="Найти плагин…" />
+        </div>
+        <div class="plugins-list-scroll" id="plugins-list-scroll"></div>
+        <div class="plugin-toast" id="plugin-toast"></div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const MEMBERS = [
+      { id: "alice", name: "Алиса", initial: "А", color: "#56769c", status: "online", statusLabel: "В сети", bio: "Администратор комнаты · E2EE" },
+      { id: "bob", name: "Боб", initial: "Б", color: "#5c6bc0", status: "away", statusLabel: "Нет на месте", bio: "Отошёл на 10 минут — вернётся к созвону." },
+      { id: "kate", name: "Катя", initial: "К", color: "#2e8b76", status: "online", statusLabel: "В сети", bio: "Дизайн и тестирование HyperCord." },
+      { id: "max", name: "Максим", initial: "М", color: "#9d4c68", status: "dnd", statusLabel: "Не беспокоить", bio: "В глубоком фокусе." },
+      { id: "oleg", name: "Олег", initial: "О", color: "#545863", status: "offline", statusLabel: "Не в сети", bio: "Был в сети вчера." },
+    ];
+
+    const MESSAGES_BY_VIEW = {
+      general: [
+        { author: "kate", time: "18:10", text: "Привет! Посмотри, пожалуйста, все 6 дизайн-правок прямо в этой песочнице." },
+        { author: "bob", time: "18:12", text: "1) Прокрути ленту вверх-вниз: сообщения мягко размываются под полупрозрачной полосой ввода с изморозью.\n2) Нажми на иконку участников справа — статусы на аватарках внутри чата автоматически скроются, а слева в «Личных сообщениях» останутся." },
+        { author: "kate", time: "18:15", text: "Вот ещё карточка с градиентом прямо над полосой ввода — на ней хорошо виден эффект изморози (backdrop-filter + кристаллы).", media: "Градиентная превью-карточка · прокрути под полосу ввода" },
+        { author: "max", time: "18:18", text: "Попробуй отправить короткое сообщение из поля снизу — оно прилетит ровно на левый край аватарки в истории (а не улетит влево в пустоту)." },
+        { author: "alice", time: "18:20", text: "Надпись «печатает…» теперь строго слева и фиксированной высоты — лента не подпрыгивает." },
+      ],
+      design: [
+        { author: "kate", time: "17:40", text: "Открой «Настройки» и «Плагины» — потяни за правый нижний уголок, чтобы проверить ресайз!" },
+        { author: "bob", time: "17:45", text: "В плагинах теперь обычный список с иконками: включение у клиента, включение на сервере, булавка и удаление для неосновных (включая Soundpad)." },
+      ],
+      "dm-bob": [
+        { author: "bob", time: "18:02", text: "Глянь на мой профиль справа → статус «Нет на месте» и огонёк рядом теперь правильного жёлтого цвета, как у аватарки!" },
+        { author: "alice", time: "18:04", text: "И слева в списке ЛС точка статуса больше не обрезается внутри аватарки." },
+        { author: "bob", time: "18:06", text: "Если свернуть правый профиль кнопкой сверху, статус у моих сообщений в чате сразу вернётся." },
+      ],
+      "dm-kate": [
+        { author: "kate", time: "17:50", text: "Привет! Статус «В сети» — зелёный и в списке ЛС, и в профиле справа." },
+      ],
+      "dm-max": [
+        { author: "max", time: "17:20", text: "У меня «Не беспокоить» — красный индикатор." },
+      ],
+      "dm-oleg": [
+        { author: "oleg", time: "Вчера", text: "Статус «Не в сети» — серый индикатор." },
+      ],
+    };
+
+    let PLUGINS = [
+      { id: "builtin.whiteboard", name: "Доска (Whiteboard)", version: "2.0.0", kind: "hybrid", core: true, scope: "server", icon: "i-board", desc: "Совместная бесконечная доска для схем и рисунков в реальном времени.", clientOn: true, serverOn: true, pinned: true, hasSettings: true },
+      { id: "builtin.kanban", name: "Задачи (Kanban)", version: "2.0.0", kind: "hybrid", core: true, scope: "server", icon: "i-check", desc: "Командная Kanban-доска с чек-листами, комментариями и E2EE-файлами.", clientOn: true, serverOn: true, pinned: true, hasSettings: true },
+      { id: "builtin.mcp", name: "MCP Server и боты", version: "2.0.0", kind: "hybrid", core: true, scope: "server", icon: "i-tiles", desc: "Zero-Knowledge E2EE MCP-сервер (Streamable HTTP + stdio) и боты.", clientOn: true, serverOn: true, pinned: false, hasSettings: true },
+      { id: "plugin.soundpad", name: "Soundpad (Звуки)", version: "2.0.0", kind: "hybrid", core: false, scope: "server", icon: "i-music", desc: "Вынесен из встроенных — можно полностью удалить или отключить.", clientOn: true, serverOn: true, pinned: false, hasSettings: true },
+      { id: "community.focus-checklist", name: "Фокус-чеклист", version: "1.0.0", kind: "client", core: false, scope: "local", icon: "i-puzzle", desc: "Личный клиентский плагин, установленный только на ваше устройство.", clientOn: true, serverOn: null, pinned: false, hasSettings: true },
+      { id: "community.standup-assistant", name: "Стендап-помощник", version: "1.0.0", kind: "hybrid", core: false, scope: "server", icon: "i-puzzle", desc: "Ежедневные заметки команды через Core KV + EventBus.", clientOn: false, serverOn: true, pinned: false, hasSettings: false },
+    ];
+
+    const state = {
+      view: "general",
+      rightOpen: true,
+      typingOn: true,
+      winterOn: true,
+      callState: "off", // "off" | "inline" | "minimized"
+      callMode: "sfu",  // "sfu" | "duo" | "screen"
+      micMuted: false,
+      deafened: false,
+      camOn: false,
+      screenOn: false,
+      settingsTab: "appearance",
+      showAlignGuide: false,
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const byId = (id) => MEMBERS.find((m) => m.id === id) || MEMBERS[0];
+
+    // Seed snowflakes
+    const flakeSpecs = [
+      { x: "8%", y: "20%", s: "2.2px", l: "0.55", d: "-12px", dur: "10s", del: "-2s" },
+      { x: "18%", y: "64%", s: "1.8px", l: "0.42", d: "14px", dur: "12s", del: "-5s" },
+      { x: "31%", y: "14%", s: "2.5px", l: "0.60", d: "-16px", dur: "11s", del: "-1s" },
+      { x: "45%", y: "52%", s: "1.7px", l: "0.48", d: "10px", dur: "13s", del: "-7s" },
+      { x: "59%", y: "26%", s: "2.4px", l: "0.52", d: "15px", dur: "9.5s", del: "-3s" },
+      { x: "73%", y: "48%", s: "2.0px", l: "0.45", d: "-14px", dur: "11.5s", del: "-6s" },
+      { x: "87%", y: "18%", s: "2.6px", l: "0.58", d: "-10px", dur: "10.5s", del: "-4s" },
+    ];
+    $("winter-flakes").innerHTML = flakeSpecs
+      .map((f) => `<i style="--x:${f.x};--y:${f.y};--size:${f.s};--light:${f.l};--drift:${f.d};--dur:${f.dur};--del:${f.del}"></i>`)
+      .join("");
+
+    function renderMessages() {
+      const list = MESSAGES_BY_VIEW[state.view] || MESSAGES_BY_VIEW.general;
+      const box = $("messages");
+      box.classList.toggle("show-align-guide", state.showAlignGuide);
+      box.innerHTML =
+        `<div class="day-divider">Сегодня</div>` +
+        list
+          .map((m) => {
+            const u = byId(m.author);
+            return `
+              <article class="entry">
+                <span class="avatar-wrap">
+                  <span class="avatar-circle lg" style="background:${u.color}">${u.initial}</span>
+                  <span class="status-dot" data-status="${u.status}" title="${u.statusLabel}"></span>
+                </span>
+                <div>
+                  <div class="entry-head"><strong>${u.name}</strong><time>${m.time}</time></div>
+                  <div class="entry-text">${m.text.replace(/</g, "&lt;")}</div>
+                  ${m.media ? `<div class="entry-media-card">${m.media}</div>` : ""}
+                </div>
+              </article>
+            `;
+          })
+          .join("");
+      const feed = $("feed");
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    function renderRightPane() {
+      const pane = $("right-pane");
+      if (state.view.startsWith("dm-")) {
+        const peer = byId(state.view.slice(3));
+        pane.innerHTML = `
+          <h3>Профиль собеседника</h3>
+          <div class="dm-profile-card">
+            <div class="dm-profile-head">
+              <span class="avatar-wrap">
+                <span class="avatar-circle xl" style="background:${peer.color}">${peer.initial}</span>
+                <span class="status-dot" data-status="${peer.status}" style="width:12px;height:12px;border-color:var(--surface)"></span>
+              </span>
+              <div>
+                <strong>${peer.name}</strong>
+                <div class="dm-profile-status">
+                  <span class="dm-inline-dot" data-status="${peer.status}"></span>${peer.statusLabel}
+                </div>
+              </div>
+            </div>
+            <p class="dm-profile-bio">${peer.bio}</p>
+            <div class="dm-actions-grid">
+              <button type="button" class="dm-action-btn" id="dm-start-audio"><svg><use href="#i-phone"/></svg> Аудио</button>
+              <button type="button" class="dm-action-btn" id="dm-start-video"><svg><use href="#i-video"/></svg> Видео</button>
+            </div>
+          </div>
+        `;
+        $("dm-start-audio")?.addEventListener("click", () => {
+          state.callState = "inline";
+          state.callMode = "duo";
+          syncUI();
+        });
+        $("dm-start-video")?.addEventListener("click", () => {
+          state.callState = "inline";
+          state.callMode = "screen";
+          syncUI();
+        });
+      } else {
+        pane.innerHTML =
+          `<h3>Участники (${MEMBERS.length})</h3>` +
+          MEMBERS.map(
+            (u) => `
+              <div class="roster-row">
+                <span class="avatar-wrap">
+                  <span class="avatar-circle" style="background:${u.color};width:28px;height:28px">${u.initial}</span>
+                  <span class="status-dot" data-status="${u.status}"></span>
+                </span>
+                <div>
+                  <strong>${u.name}</strong>
+                  <small>${u.statusLabel}</small>
+                </div>
+              </div>
+            `,
+          ).join("");
+      }
+    }
+
+    function renderCallStage() {
+      const host = $("call-inline-host");
+      const minStrip = $("call-minimized-strip");
+      const shell = $("shell");
+      host.hidden = state.callState !== "inline";
+      minStrip.hidden = state.callState !== "minimized";
+      shell.classList.toggle("call-inline-open", state.callState === "inline");
+
+      const body = $("call-stage-body");
+      body.className = `call-stage-body mode-${state.callMode}`;
+      $("call-mode-sfu").setAttribute("aria-pressed", String(state.callMode === "sfu"));
+      $("call-mode-duo").setAttribute("aria-pressed", String(state.callMode === "duo"));
+      $("call-mode-screen").setAttribute("aria-pressed", String(state.callMode === "screen"));
+
+      const tiles =
+        state.callMode === "duo"
+          ? [
+              { u: byId("alice"), speaking: false, muted: state.micMuted },
+              { u: byId("bob"), speaking: true, muted: false },
+            ]
+          : [
+              { u: byId("alice"), speaking: false, muted: state.micMuted },
+              { u: byId("bob"), speaking: true, muted: false },
+              { u: byId("kate"), speaking: false, muted: false },
+              { u: byId("max"), speaking: false, muted: true },
+            ];
+
+      const tileHtml = (t) => `
+        <div class="call-tile${t.speaking ? " is-speaking" : ""}">
+          <div class="call-tile-avatar" style="background:${t.u.color}">${t.u.initial}</div>
+          <div class="call-tile-footer">
+            <span class="call-tile-name">${t.u.name}${t.u.id === "alice" ? " (Вы)" : ""}</span>
+            ${t.muted ? `<span class="call-tile-badge" title="Микрофон выкл."><svg><use href="#i-mic-off"/></svg></span>` : ""}
+          </div>
+        </div>
+      `;
+
+      if (state.callMode === "screen") {
+        $("call-title").textContent = "Гостиная · Демонстрация экрана (Боб)";
+        body.innerHTML = `
+          <div class="call-screen-hero">
+            <div class="call-screen-mock">
+              <div style="color:#7dd3b2;margin-bottom:6px">● Боб делится экраном · 1080p 60fps · VP8 E2EE</div>
+              <div>server-1 | sfu ICEUDPMux udp_port=50000</div>
+              <div>server-1 | Media E2EE epoch=5 OK (0 drops)</div>
+              <div>web      | RTT 18ms · loss 0.0%</div>
+            </div>
+            <div class="call-tile-footer">
+              <span class="call-tile-name">Экран · Боб</span>
+            </div>
+          </div>
+          <div class="call-filmstrip">${tiles.slice(0, 3).map(tileHtml).join("")}</div>
+        `;
+      } else {
+        $("call-title").textContent =
+          state.callMode === "duo" ? "Личный звонок · Боб (P2P)" : "Гостиная · Голосовой канал (SFU)";
+        body.innerHTML = tiles.map(tileHtml).join("");
+      }
+
+      $("dock-mic").classList.toggle("is-muted", state.micMuted);
+      $("dock-mic").innerHTML = `<svg><use href="#${state.micMuted ? "i-mic-off" : "i-mic"}"/></svg>`;
+      $("dock-deaf").classList.toggle("is-muted", state.deafened);
+      $("dock-cam").setAttribute("aria-pressed", String(state.camOn));
+      $("dock-screen").setAttribute("aria-pressed", String(state.callMode === "screen"));
+    }
+
+    function renderSettingsContent() {
+      const box = $("settings-content");
+      const tabs = {
+        appearance: `
+          <div class="settings-card">
+            <strong style="font-size:13.5px">Оформление и изморозь</strong>
+            <label class="settings-row">
+              <span><strong>Зимняя изморозь на полосе ввода</strong><small>Добавляет снежный край, ледяные кристаллы и снежинки поверх эффекта матового стекла</small></span>
+              <input type="checkbox" id="set-winter" ${state.winterOn ? "checked" : ""} />
+            </label>
+            <label class="settings-row">
+              <span><strong>Плавная прокрутка</strong><small>Мягкая инерционная прокрутка колёсиком и полёт новых сообщений</small></span>
+              <input type="checkbox" checked />
+            </label>
+          </div>
+          <div class="settings-card">
+            <strong style="font-size:13.5px">Статусы в чате</strong>
+            <label class="settings-row">
+              <span><strong>Автоскрытие статусов при открытой правой панели</strong><small>Убирает визуальный дубль точек на аватарках в ленте, оставляя список ЛС слева</small></span>
+              <input type="checkbox" checked disabled />
+            </label>
+          </div>
+        `,
+        messages: `<div class="settings-card"><strong>Сообщения</strong><div class="settings-row"><span>Отправка по Enter</span><input type="checkbox" checked /></div><div class="settings-row"><span>Тихий режим по умолчанию</span><input type="checkbox" /></div></div>`,
+        media: `<div class="settings-card"><strong>Голос и медиа</strong><div class="settings-row"><span>Шумоподавление RNNoise</span><input type="checkbox" checked /></div><div class="settings-row"><span>Media E2EE (Insertable Streams)</span><input type="checkbox" checked /></div></div>`,
+        security: `<div class="settings-card"><strong>Безопасность E2EE</strong><p style="margin:0;font-size:12.5px;color:var(--muted)">Эпоха ключа комнаты: #5 · Защита от cross-user key poisoning и явное согласие P2P DataChannel активны.</p></div>`,
+        admin: `<div class="settings-card"><strong>Администрирование и права</strong><p style="margin:0;font-size:12.5px;color:var(--muted)">Точечная настройка 13 прав пользователей, MCP-ключи и боты.</p></div>`,
+      };
+      box.innerHTML = tabs[state.settingsTab] || tabs.appearance;
+      $("set-winter")?.addEventListener("change", (e) => {
+        state.winterOn = e.target.checked;
+        syncUI();
+      });
+      document.querySelectorAll("#settings-nav .settings-tab-btn").forEach((btn) => {
+        btn.setAttribute("aria-selected", String(btn.dataset.tab === state.settingsTab));
+      });
+    }
+
+    function renderPlugins() {
+      const q = ($("plugins-search").value || "").trim().toLowerCase();
+      const filtered = PLUGINS.filter(
+        (p) => !q || p.name.toLowerCase().includes(q) || p.desc.toLowerCase().includes(q) || p.id.includes(q),
+      );
+      const coreList = filtered.filter((p) => p.core);
+      const extList = filtered.filter((p) => !p.core);
+
+      const renderRow = (p) => {
+        const effectiveOff = !p.clientOn || p.serverOn === false;
+        return `
+          <div class="plugin-row${effectiveOff ? " is-disabled" : ""}" data-pid="${p.id}">
+            <div class="plugin-row-icon"><svg><use href="#${p.icon}"/></svg></div>
+            <div class="plugin-row-info">
+              <div class="plugin-row-title">
+                <strong>${p.name}</strong>
+                <span class="plugin-pill">v${p.version} · ${p.kind}</span>
+                ${p.core ? `<span class="plugin-pill is-core">Core</span>` : ""}
+                ${p.scope === "local" ? `<span class="plugin-pill is-local">Личный</span>` : ""}
+              </div>
+              <div class="plugin-row-desc">${p.desc}</div>
+            </div>
+            <div class="plugin-icon-actions">
+              <button type="button" class="p-ico-btn${p.clientOn ? " is-client-on" : ""}" data-act="client" data-id="${p.id}"
+                aria-label="Включить/выключить на клиенте" title="${p.clientOn ? "Включён на клиенте (нажмите, чтобы скрыть)" : "Отключён на клиенте (нажмите, чтобы включить)"}">
+                <svg><use href="#i-power"/></svg>
+              </button>
+              ${
+                p.serverOn !== null
+                  ? `<button type="button" class="p-ico-btn${p.serverOn ? " is-server-on" : ""}" data-act="server" data-id="${p.id}"
+                      aria-label="Включить/выключить на сервере" title="${p.serverOn ? "Включён на сервере для всех" : "Отключён на сервере"}">
+                      <svg><use href="#i-server"/></svg>
+                    </button>`
+                  : ""
+              }
+              <button type="button" class="p-ico-btn${p.pinned ? " is-pinned" : ""}" data-act="pin" data-id="${p.id}"
+                aria-label="Закрепить на панели" title="${p.pinned ? "Открепить с левой панели" : "Закрепить на левой панели"}">
+                <svg><use href="#i-pin"/></svg>
+              </button>
+              ${
+                p.hasSettings
+                  ? `<button type="button" class="p-ico-btn" data-act="settings" data-id="${p.id}"
+                      aria-label="Настройки плагина" title="Настройки плагина">
+                      <svg><use href="#i-sliders"/></svg>
+                    </button>`
+                  : ""
+              }
+              ${
+                !p.core
+                  ? `<button type="button" class="p-ico-btn is-danger" data-act="delete" data-id="${p.id}"
+                      aria-label="Удалить плагин" title="Удалить плагин">
+                      <svg><use href="#i-trash"/></svg>
+                    </button>`
+                  : ""
+              }
+            </div>
+          </div>
+        `;
+      };
+
+      const container = $("plugins-list-scroll");
+      container.innerHTML = `
+        ${coreList.length ? `<div><p class="plugins-section-title">Встроенные модули ядра (защищены от удаления)</p><div class="plugin-list">${coreList.map(renderRow).join("")}</div></div>` : ""}
+        ${extList.length ? `<div><p class="plugins-section-title">Установленные и съёмные плагины (включая Soundpad и личные client)</p><div class="plugin-list">${extList.map(renderRow).join("")}</div></div>` : ""}
+      `;
+    }
+
+    function syncUI() {
+      document.documentElement.dataset.season = state.winterOn ? "winter" : "off";
+      $("shell").classList.toggle("right-collapsed", !state.rightOpen);
+      $("tool-right").classList.toggle("active", state.rightOpen);
+      $("tool-right").setAttribute("aria-pressed", String(state.rightOpen));
+      $("btn-toggle-right").setAttribute("aria-pressed", String(state.rightOpen));
+      $("btn-toggle-right").textContent = state.rightOpen ? "Правое меню: откр." : "Правое меню: закр.";
+      $("typing-strip").classList.toggle("is-visible", state.typingOn);
+      $("btn-toggle-typing").setAttribute("aria-pressed", String(state.typingOn));
+      $("btn-toggle-winter").setAttribute("aria-pressed", String(state.winterOn));
+      $("btn-toggle-winter").textContent = state.winterOn ? "4. Изморозь: вкл." : "4. Изморозь: стекло";
+      $("btn-cycle-call").setAttribute("aria-pressed", String(state.callState !== "off"));
+      $("btn-cycle-call").textContent =
+        state.callState === "off"
+          ? "5. Звонок: выкл."
+          : state.callState === "inline"
+            ? `5. Звонок: ${state.callMode.toUpperCase()}`
+            : "5. Звонок: свёрнут";
+      $("btn-toggle-guide").setAttribute("aria-pressed", String(state.showAlignGuide));
+
+      document.querySelectorAll(".sidebar .nav-item[data-view]").forEach((btn) => {
+        btn.setAttribute("aria-current", btn.dataset.view === state.view ? "true" : "false");
+      });
+      const isDm = state.view.startsWith("dm-");
+      const pill = $("stage-peer-pill");
+      if (isDm) {
+        const peer = byId(state.view.slice(3));
+        pill.innerHTML = `<span class="dm-inline-dot" data-status="${peer.status}" style="margin-right:0"></span><span>${peer.name}</span>`;
+        $("typing-text").textContent = `${peer.name} печатает…`;
+      } else {
+        pill.innerHTML = `<svg style="width:15px;height:15px;color:var(--muted)"><use href="#i-hash"/></svg><span>${state.view === "general" ? "общий" : "дизайн-ревью"}</span>`;
+        $("typing-text").textContent = "Боб печатает…";
+      }
+
+      document.querySelectorAll("[data-preset]").forEach((b) => {
+        b.classList.toggle(
+          "is-active",
+          (b.dataset.preset === "channel" && !isDm) || (b.dataset.preset === "dm" && isDm),
+        );
+      });
+
+      renderCallStage();
+      renderRightPane();
+      renderMessages();
+    }
+
+    /* TASK 6 (2319a1a7): ALIGNED SEND-FLIGHT ANIMATION */
+    function triggerAlignedSendFlight(text) {
+      const inputEl = $("draft");
+      const messagesEl = $("messages");
+      const feedEl = $("feed");
+      const from = inputEl.getBoundingClientRect();
+      const msgCol = messagesEl.getBoundingClientRect();
+      const feedRect = feedEl.getBoundingClientRect();
+
+      const ghost = document.createElement("div");
+      ghost.className = "send-flight-text";
+      ghost.textContent = text;
+      const cs = getComputedStyle(inputEl);
+      ghost.style.font = cs.font;
+      ghost.style.color = "#f2f2f5";
+      ghost.style.left = `${from.left}px`;
+      ghost.style.top = `${from.top + 6}px`;
+      ghost.style.maxWidth = `${Math.min(from.width, 520)}px`;
+      document.body.appendChild(ghost);
+
+      // EXACT avatar-level X of the centered .messages column (NOT feedRect.left!)
+      const targetX = msgCol.left;
+      const lastEntry = messagesEl.lastElementChild;
+      const targetY = lastEntry
+        ? Math.min(feedRect.bottom - 110, lastEntry.getBoundingClientRect().bottom + 14)
+        : feedRect.bottom - 130;
+
+      const dx = targetX - from.left;
+      const dy = targetY - (from.top + 6);
+
+      const anim = ghost.animate(
+        [
+          { transform: "translate(0px, 0px) scale(1)", opacity: 0.96 },
+          { transform: `translate(${dx}px, ${dy}px) scale(0.98)`, opacity: 0 },
+        ],
+        { duration: 240, easing: "cubic-bezier(.22,.74,.28,1)" },
+      );
+      anim.onfinish = () => ghost.remove();
+      anim.oncancel = () => ghost.remove();
+    }
+
+    function sendDemoMessage(rawText) {
+      const text = rawText.trim();
+      if (!text) return;
+      triggerAlignedSendFlight(text);
+      const list = MESSAGES_BY_VIEW[state.view] || (MESSAGES_BY_VIEW[state.view] = []);
+      const now = new Date();
+      const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+      list.push({ author: "alice", time: hhmm, text });
+      $("draft").value = "";
+      $("send-btn").disabled = true;
+      renderMessages();
+    }
+
+    /* TASK 3c: EDGE + CORNER DIALOG RESIZING */
+    function enableEdgeAndCornerResize(dialogEl, labelEl) {
+      dialogEl.querySelectorAll(".resize-edge").forEach((handle) => {
+        handle.addEventListener("pointerdown", (e) => {
+          e.preventDefault();
+          const dir = handle.dataset.dir;
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const rect = dialogEl.getBoundingClientRect();
+          handle.setPointerCapture(e.pointerId);
+          const onMove = (ev) => {
+            const dx = ev.clientX - startX;
+            const dy = ev.clientY - startY;
+            let w = rect.width;
+            let h = rect.height;
+            if (dir.includes("e")) w = rect.width + dx * 2;
+            if (dir.includes("w")) w = rect.width - dx * 2;
+            if (dir.includes("s")) h = rect.height + dy * 2;
+            if (dir.includes("n")) h = rect.height - dy * 2;
+            w = Math.round(Math.max(520, Math.min(window.innerWidth - 28, w)));
+            h = Math.round(Math.max(380, Math.min(window.innerHeight - 28, h)));
+            dialogEl.style.width = `${w}px`;
+            dialogEl.style.height = `${h}px`;
+            if (labelEl) labelEl.textContent = `${w} × ${h}`;
+          };
+          const onUp = () => {
+            handle.removeEventListener("pointermove", onMove);
+            handle.removeEventListener("pointerup", onUp);
+          };
+          handle.addEventListener("pointermove", onMove);
+          handle.addEventListener("pointerup", onUp);
+        });
+      });
+    }
+    enableEdgeAndCornerResize($("settings-dialog"), $("settings-size-label"));
+    enableEdgeAndCornerResize($("plugins-dialog"), $("plugins-size-label"));
+
+    // Event wiring
+    document.querySelectorAll(".sidebar .nav-item[data-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.view = btn.dataset.view;
+        syncUI();
+      });
+    });
+    document.querySelectorAll("[data-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.view = btn.dataset.preset === "dm" ? "dm-bob" : "general";
+        syncUI();
+      });
+    });
+    const toggleRight = () => {
+      state.rightOpen = !state.rightOpen;
+      syncUI();
+    };
+    $("tool-right").addEventListener("click", toggleRight);
+    $("btn-toggle-right").addEventListener("click", toggleRight);
+    $("btn-toggle-typing").addEventListener("click", () => {
+      state.typingOn = !state.typingOn;
+      syncUI();
+    });
+    $("btn-toggle-winter").addEventListener("click", () => {
+      state.winterOn = !state.winterOn;
+      syncUI();
+    });
+    $("btn-toggle-guide").addEventListener("click", () => {
+      state.showAlignGuide = !state.showAlignGuide;
+      syncUI();
+    });
+    $("btn-test-flight").addEventListener("click", () => {
+      sendDemoMessage("Проверка траектории отправки — ровно на уровень аватара!");
+    });
+
+    const cycleCall = () => {
+      if (state.callState === "off") { state.callState = "inline"; state.callMode = "sfu"; }
+      else if (state.callState === "inline" && state.callMode === "sfu") state.callMode = "duo";
+      else if (state.callState === "inline" && state.callMode === "duo") state.callMode = "screen";
+      else state.callState = "off";
+      syncUI();
+    };
+    $("btn-cycle-call").addEventListener("click", cycleCall);
+    $("tool-call").addEventListener("click", () => {
+      state.callState = state.callState === "off" ? "inline" : "off";
+      syncUI();
+    });
+    $("nav-voice-join").addEventListener("click", () => {
+      state.callState = "inline";
+      state.callMode = "sfu";
+      syncUI();
+    });
+    $("call-mode-sfu").addEventListener("click", () => { state.callMode = "sfu"; syncUI(); });
+    $("call-mode-duo").addEventListener("click", () => { state.callMode = "duo"; syncUI(); });
+    $("call-mode-screen").addEventListener("click", () => { state.callMode = "screen"; syncUI(); });
+    $("call-min-btn").addEventListener("click", () => { state.callState = "minimized"; syncUI(); });
+    $("call-restore-btn").addEventListener("click", () => { state.callState = "inline"; syncUI(); });
+    $("dock-mic").addEventListener("click", () => { state.micMuted = !state.micMuted; renderCallStage(); });
+    $("dock-deaf").addEventListener("click", () => { state.deafened = !state.deafened; renderCallStage(); });
+    $("dock-cam").addEventListener("click", () => { state.camOn = !state.camOn; renderCallStage(); });
+    $("dock-screen").addEventListener("click", () => {
+      state.callMode = state.callMode === "screen" ? "sfu" : "screen";
+      renderCallStage();
+    });
+    $("dock-hangup").addEventListener("click", () => { state.callState = "off"; syncUI(); });
+
+    const openSettings = () => {
+      renderSettingsContent();
+      $("settings-backdrop").hidden = false;
+    };
+    const openPlugins = () => {
+      renderPlugins();
+      $("plugins-backdrop").hidden = false;
+    };
+    $("btn-open-settings").addEventListener("click", openSettings);
+    $("rail-settings").addEventListener("click", openSettings);
+    $("tool-settings").addEventListener("click", openSettings);
+    $("btn-open-plugins").addEventListener("click", openPlugins);
+    $("rail-plugins").addEventListener("click", openPlugins);
+    $("tool-plugins").addEventListener("click", openPlugins);
+
+    document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+      btn.addEventListener("click", () => { $(btn.dataset.closeModal).hidden = true; });
+    });
+    document.querySelectorAll(".modal-backdrop").forEach((bd) => {
+      bd.addEventListener("click", (e) => { if (e.target === bd) bd.hidden = true; });
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        $("settings-backdrop").hidden = true;
+        $("plugins-backdrop").hidden = true;
+      }
+    });
+
+    $("settings-nav").addEventListener("click", (e) => {
+      const btn = e.target.closest(".settings-tab-btn");
+      if (!btn) return;
+      state.settingsTab = btn.dataset.tab;
+      renderSettingsContent();
+    });
+
+    $("plugins-search").addEventListener("input", renderPlugins);
+    $("plugins-list-scroll").addEventListener("click", (e) => {
+      const btn = e.target.closest(".p-ico-btn");
+      if (!btn) return;
+      const p = PLUGINS.find((item) => item.id === btn.dataset.id);
+      if (!p) return;
+      const act = btn.dataset.act;
+      if (act === "client") {
+        p.clientOn = !p.clientOn;
+        $("plugin-toast").textContent = `«${p.name}»: ${p.clientOn ? "включён на клиенте" : "скрыт на клиенте"}`;
+      } else if (act === "server") {
+        p.serverOn = !p.serverOn;
+        $("plugin-toast").textContent = `«${p.name}»: ${p.serverOn ? "включён на сервере для всех" : "отключён на сервере"}`;
+      } else if (act === "pin") {
+        p.pinned = !p.pinned;
+        $("plugin-toast").textContent = `«${p.name}»: ${p.pinned ? "закреплён на панели" : "откреплён"}`;
+      } else if (act === "settings") {
+        $("plugin-toast").textContent = `Открыты настройки «${p.name}»`;
+      } else if (act === "delete") {
+        PLUGINS = PLUGINS.filter((item) => item.id !== p.id);
+        $("plugin-toast").textContent = `Плагин «${p.name}» удалён`;
+      }
+      renderPlugins();
+    });
+
+    $("draft").addEventListener("input", (e) => {
+      $("send-btn").disabled = !e.target.value.trim();
+    });
+    $("draft").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendDemoMessage($("draft").value);
+      }
+    });
+    $("composer").addEventListener("submit", (e) => {
+      e.preventDefault();
+      sendDemoMessage($("draft").value);
+    });
+
+    $("lab-hide").addEventListener("click", () => {
+      $("lab-bar").classList.add("is-hidden");
+      $("lab-reopen").hidden = false;
+    });
+    $("lab-reopen").addEventListener("click", () => {
+      $("lab-bar").classList.remove("is-hidden");
+      $("lab-reopen").hidden = true;
+    });
+
+    syncUI();
+  </script>
+</body>
+</html>
