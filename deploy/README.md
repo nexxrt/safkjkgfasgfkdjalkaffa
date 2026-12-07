@@ -48,7 +48,7 @@ To show failed host SSH authentication attempts (since boot / total) in the Tama
 
 ### Optional embedded Go-SFU UDP / NAT tuning
 
-For multi-user voice channels over the embedded Pion Go-SFU, you may optionally pin a UDP media port range (`SFU_UDP_MIN_PORT`, `SFU_UDP_MAX_PORT`) and public NAT IP (`SFU_NAT_1TO1_IP`) in `.env` if your VPS firewall restricts ephemeral UDP ports; otherwise standard ICE + coturn relay handles strict NAT automatically.
+For multi-user voice channels over the embedded Pion Go-SFU, the server uses `BundlePolicyMaxBundle`, IPv4 UDP/TCP transport, and dynamic coturn TURN (UDP/TCP/TLS) relay automatically. For direct single-port UDP media without TURN relay, you may optionally set `SFU_UDP_PORT` (single-port `ICEUDPMux`) or `SFU_UDP_MIN_PORT` / `SFU_UDP_MAX_PORT` and `SFU_NAT_1TO1_IP` (or `SFU_TURN_HOST` to override the TURN hostname used by the server container) in `.env`.
 
 ### TLS 1.3 PQC & strict CSP
 

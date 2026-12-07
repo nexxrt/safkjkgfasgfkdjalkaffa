@@ -30,6 +30,8 @@ services:
       - /tmp:rw,noexec,nosuid,size=128m
     env_file:
       - ../.env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       - HTTP_ADDR=:8080
       - DATA_DIR=/data
