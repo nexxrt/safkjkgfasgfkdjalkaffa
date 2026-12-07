@@ -197,8 +197,8 @@ func TestRegistryBuiltinsAndLifecycle(t *testing.T) {
 		t.Fatalf("Bootstrap failed: %v", err)
 	}
 
-	// Verify all 5 built-ins are installed, enabled, and hybrid.
-	for _, id := range []string{BuiltinWhiteboardID, BuiltinKanbanID, BuiltinMCPID, BuiltinSoundpadID, BuiltinTamagotchiID} {
+	// Verify all 4 core built-ins are installed, enabled, hybrid, and protected from deletion.
+	for _, id := range []string{BuiltinWhiteboardID, BuiltinKanbanID, BuiltinMCPID, BuiltinTamagotchiID} {
 		if !reg.IsEnabled(id) {
 			t.Fatalf("expected builtin %s to be enabled by default", id)
 		}
@@ -210,6 +210,24 @@ func TestRegistryBuiltinsAndLifecycle(t *testing.T) {
 		if err := reg.Uninstall(ctx, id, Actor{UserID: "admin", Role: "admin"}); !errors.Is(err, ErrBuiltinProtected) {
 			t.Fatalf("expected ErrBuiltinProtected uninstalling %s, got %v", id, err)
 		}
+	}
+
+	// Verify Soundpad is now a removable optional plugin (Builtin == false) that CAN be uninstalled and reinstalled.
+	spState, err := reg.Get(PluginSoundpadID)
+	if err != nil || spState.Builtin || !spState.Enabled {
+		t.Fatalf("expected %s to be preinstalled removable enabled plugin, got %+v err=%v", PluginSoundpadID, spState, err)
+	}
+	if err := reg.Uninstall(ctx, PluginSoundpadID, Actor{UserID: "admin", Role: "admin"}); err != nil {
+		t.Fatalf("expected %s to be uninstallable, got %v", PluginSoundpadID, err)
+	}
+	if reg.IsEnabled(PluginSoundpadID) {
+		t.Fatalf("expected %s disabled after uninstall", PluginSoundpadID)
+	}
+	if _, err := reg.Install(ctx, SoundpadManifest(), Actor{UserID: "admin", Role: "admin"}); err != nil {
+		t.Fatalf("expected %s to be reinstallable, got %v", PluginSoundpadID, err)
+	}
+	if !reg.IsEnabled(PluginSoundpadID) {
+		t.Fatalf("expected %s enabled after reinstall", PluginSoundpadID)
 	}
 
 	// Built-in can be disabled and re-enabled cleanly.

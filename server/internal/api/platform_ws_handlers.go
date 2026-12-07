@@ -205,7 +205,7 @@ func (s *Server) handleUploadSoundpad(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.modules != nil {
-		if st, err := s.modules.Get(modules.BuiltinSoundpadID); err == nil {
+		if st, err := s.modules.Get(modules.PluginSoundpadID); err == nil {
 			if allow, ok := st.Settings["allow_custom_uploads"].(bool); ok && !allow {
 				writeErr(w, http.StatusForbidden, "soundpad uploads disabled by admin")
 				return

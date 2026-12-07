@@ -137,6 +137,7 @@ export default function HyperCordPage() {
   const builtinAdapters = useMemo(() => createBuiltinClientAdapters(), []);
   const modulesMgr = useModules({
     token: auth.session?.token ?? null,
+    userId: auth.session?.userId ?? null,
     apiFetch: auth.apiFetch,
     adapters: builtinAdapters,
   });
@@ -678,6 +679,7 @@ export default function HyperCordPage() {
         resolveModuleContributions={modulesMgr.resolveContributions}
         onSetModuleEnabled={modulesMgr.setModuleEnabled}
         onInstallModule={modulesMgr.installModule}
+        onInstallLocalModule={modulesMgr.installLocalClientModule}
         onUpdateModule={modulesMgr.updateModule}
         onUninstallModule={modulesMgr.uninstallModule}
         onUpdateModuleSettings={modulesMgr.updateModuleSettings}

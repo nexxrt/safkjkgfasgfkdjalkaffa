@@ -253,6 +253,7 @@ export interface TemplateWorkspaceProps {
   resolveModuleContributions?: (ctx: ModuleContributionContext) => ModuleContributions[];
   onSetModuleEnabled: (moduleId: string, enabled: boolean) => Promise<unknown>;
   onInstallModule: (manifest: ModuleManifest) => Promise<unknown>;
+  onInstallLocalModule?: (manifest: ModuleManifest) => Promise<unknown>;
   onUpdateModule?: (moduleId: string, manifest: ModuleManifest) => Promise<unknown>;
   onUninstallModule: (moduleId: string) => Promise<unknown>;
   onUpdateModuleSettings: (moduleId: string, settings: Record<string, unknown>) => Promise<unknown>;
@@ -423,6 +424,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     resolveModuleContributions,
     onSetModuleEnabled,
     onInstallModule,
+    onInstallLocalModule,
     onUpdateModule,
     onUninstallModule,
     onUpdateModuleSettings,
@@ -3558,6 +3560,9 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         open={pluginsOpen}
         onClose={() => setPluginsOpen(false)}
         isAdmin={session.role === "admin"}
+        canInstallClientPlugins={
+          session.role === "admin" || (selfMember?.permissions?.can_install_client_plugins ?? true)
+        }
         modules={modules}
         localDisabledIds={localDisabledIds}
         onSetModuleLocallyDisabled={onSetModuleLocallyDisabled}
@@ -3569,6 +3574,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         onOpenModule={openModuleByState}
         onSetModuleEnabled={onSetModuleEnabled}
         onInstallModule={onInstallModule}
+        onInstallLocalModule={onInstallLocalModule}
         onUpdateModule={onUpdateModule}
         onUninstallModule={onUninstallModule}
         onUpdateModuleSettings={onUpdateModuleSettings}

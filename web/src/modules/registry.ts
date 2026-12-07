@@ -22,6 +22,11 @@ import {
   type ScopedModuleStorage,
 } from "./contracts";
 import { ModuleEventBus } from "./event-bus";
+import {
+  buildLocalDefaultSettings,
+  MAX_LOCAL_CLIENT_PLUGINS,
+  validateClientPluginManifest,
+} from "./validate-manifest";
 
 /**
  * Length-prefixed storage namespace format (HC-32).
@@ -32,7 +37,60 @@ import { ModuleEventBus } from "./event-bus";
 const STORAGE_PREFIX_V2 = "hc_mod_v2:";
 const LEGACY_STORAGE_PREFIX = "hc_mod_";
 const CLIENT_DISABLED_MODULES_PREF = "hc_client_disabled_modules_v1";
+const LOCAL_CLIENT_PLUGINS_PREFIX = "hc_local_client_plugins_v1:";
 const MAX_DEDUPED_EVENT_IDS = 512;
+
+function localPluginsKey(userId: string): string {
+  return `${LOCAL_CLIENT_PLUGINS_PREFIX}${userId || "anon"}`;
+}
+
+function readLocalClientPlugins(userId: string | null): ModuleState[] {
+  if (typeof window === "undefined" || !userId) return [];
+  try {
+    const raw = window.localStorage.getItem(localPluginsKey(userId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: ModuleState[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      try {
+        const cleanManifest = validateClientPluginManifest((item as ModuleState).manifest);
+        if (seen.has(cleanManifest.id)) continue;
+        seen.add(cleanManifest.id);
+        const rec = item as ModuleState;
+        out.push({
+          module_id: cleanManifest.id,
+          kind: "client",
+          version: cleanManifest.version,
+          builtin: false,
+          enabled: rec.enabled !== false,
+          status: rec.enabled === false ? "disabled" : "active",
+          install_scope: "local",
+          manifest: cleanManifest,
+          settings: buildLocalDefaultSettings(cleanManifest.settings_schema, rec.settings),
+          installed_by: rec.installed_by || userId,
+          installed_at: Number(rec.installed_at || Math.floor(Date.now() / 1000)),
+          updated_at: Number(rec.updated_at || Math.floor(Date.now() / 1000)),
+        });
+      } catch {
+        // Ignore malformed local plugin entries rather than breaking Core
+      }
+      if (out.length >= MAX_LOCAL_CLIENT_PLUGINS) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalClientPlugins(userId: string | null, list: ModuleState[]): void {
+  if (typeof window === "undefined" || !userId) return;
+  try {
+    window.localStorage.setItem(localPluginsKey(userId), JSON.stringify(list));
+  } catch {}
+}
 
 function readClientDisabledModules(): Set<string> {
   if (typeof window === "undefined") return new Set();
@@ -286,8 +344,11 @@ export class ModuleRuntimeController {
   private apiFetch: ApiFetchFn;
   private adapters: ClientModuleAdapter[];
   private token: string | null = null;
+  private userId: string | null = null;
   private disposed = false;
 
+  private serverModules: ModuleState[] = [];
+  private localModules: ModuleState[] = [];
   private modules: ModuleState[] = [];
   private localDisabledIds: Set<string> = readClientDisabledModules();
   private registryState: ModuleRegistryState = "idle";
@@ -364,6 +425,27 @@ export class ModuleRuntimeController {
 
   setApiFetch(apiFetch: ApiFetchFn): void {
     this.apiFetch = apiFetch;
+  }
+
+  private recomputeModules(): void {
+    const serverTagged = this.serverModules.map((m) => ({
+      ...m,
+      install_scope: "server" as const,
+    }));
+    const serverIds = new Set(serverTagged.map((m) => m.module_id));
+    const localFiltered = this.localModules
+      .filter((m) => !serverIds.has(m.module_id))
+      .map((m) => ({ ...m, install_scope: "local" as const }));
+    this.modules = [...serverTagged, ...localFiltered];
+  }
+
+  setUserId(nextUserId: string | null): void {
+    if (this.userId === nextUserId) return;
+    this.userId = nextUserId;
+    this.localModules = readLocalClientPlugins(nextUserId);
+    this.recomputeModules();
+    this.notify();
+    void this.syncAdapters();
   }
 
   setAdapters(adapters: ClientModuleAdapter[]): void {
@@ -523,6 +605,8 @@ export class ModuleRuntimeController {
     if (this.token === nextToken) return;
     this.token = nextToken;
     if (!nextToken) {
+      this.serverModules = [];
+      this.localModules = [];
       this.modules = [];
       this.registryState = "idle";
       this.registryError = null;
@@ -546,12 +630,14 @@ export class ModuleRuntimeController {
       const res = await this.apiFetch("/api/modules", undefined, authTok);
       if (this.disposed || this.token !== authTok) return;
       const list = Array.isArray(res.modules) ? (res.modules as ModuleState[]) : [];
-      this.modules = list;
+      this.serverModules = list;
+      this.recomputeModules();
       this.registryState = "ready";
       this.registryError = null;
     } catch (err) {
       if (this.disposed || this.token !== authTok) return;
       // HC-37: Fail closed on unavailable/errored registry — never default built-ins to enabled.
+      this.serverModules = [];
       this.modules = [];
       this.registryState = "error";
       this.registryError = err instanceof Error ? err.message : "Не удалось загрузить реестр модулей";
@@ -662,6 +748,37 @@ export class ModuleRuntimeController {
     }
   }
 
+  async installLocalClientModule(manifest: ModuleManifest): Promise<ModuleState> {
+    const clean = validateClientPluginManifest(manifest);
+    if (this.localModules.length >= MAX_LOCAL_CLIENT_PLUGINS) {
+      throw new Error(`Достигнут лимит локальных плагинов (${MAX_LOCAL_CLIENT_PLUGINS})`);
+    }
+    if (this.modules.some((m) => m.module_id === clean.id)) {
+      throw new Error(`Плагин с ID "${clean.id}" уже установлен`);
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const created: ModuleState = {
+      module_id: clean.id,
+      kind: "client",
+      version: clean.version,
+      builtin: false,
+      enabled: true,
+      status: "active",
+      install_scope: "local",
+      manifest: clean,
+      settings: buildLocalDefaultSettings(clean.settings_schema),
+      installed_by: this.userId || "local",
+      installed_at: now,
+      updated_at: now,
+    };
+    this.localModules = [...this.localModules, created];
+    writeLocalClientPlugins(this.userId, this.localModules);
+    this.recomputeModules();
+    this.notify();
+    await this.syncAdapters();
+    return created;
+  }
+
   async installModule(manifest: ModuleManifest): Promise<ModuleState> {
     const res = await this.apiFetch("/api/modules", {
       method: "POST",
@@ -672,6 +789,26 @@ export class ModuleRuntimeController {
   }
 
   async updateModule(moduleId: string, manifest: ModuleManifest): Promise<ModuleState> {
+    const existingLocal = this.localModules.find((m) => m.module_id === moduleId);
+    if (existingLocal) {
+      const clean = validateClientPluginManifest({ ...manifest, id: manifest.id || moduleId });
+      if (clean.id !== moduleId) {
+        throw new Error(`ID манифеста "${clean.id}" не совпадает с обновляемым "${moduleId}"`);
+      }
+      const updated: ModuleState = {
+        ...existingLocal,
+        version: clean.version,
+        manifest: clean,
+        settings: buildLocalDefaultSettings(clean.settings_schema, existingLocal.settings),
+        updated_at: Math.floor(Date.now() / 1000),
+      };
+      this.localModules = this.localModules.map((m) => (m.module_id === moduleId ? updated : m));
+      writeLocalClientPlugins(this.userId, this.localModules);
+      this.recomputeModules();
+      this.notify();
+      await this.syncAdapters();
+      return updated;
+    }
     const res = await this.apiFetch(`/api/modules/${encodeURIComponent(moduleId)}`, {
       method: "PUT",
       body: JSON.stringify({ manifest }),
@@ -681,6 +818,21 @@ export class ModuleRuntimeController {
   }
 
   async setModuleEnabled(moduleId: string, enabled: boolean): Promise<ModuleState> {
+    const existingLocal = this.localModules.find((m) => m.module_id === moduleId);
+    if (existingLocal) {
+      const updated: ModuleState = {
+        ...existingLocal,
+        enabled,
+        status: enabled ? "active" : "disabled",
+        updated_at: Math.floor(Date.now() / 1000),
+      };
+      this.localModules = this.localModules.map((m) => (m.module_id === moduleId ? updated : m));
+      writeLocalClientPlugins(this.userId, this.localModules);
+      this.recomputeModules();
+      this.notify();
+      await this.syncAdapters();
+      return updated;
+    }
     const res = await this.apiFetch(`/api/modules/${encodeURIComponent(moduleId)}/state`, {
       method: "PATCH",
       body: JSON.stringify({ enabled }),
@@ -690,6 +842,24 @@ export class ModuleRuntimeController {
   }
 
   async updateModuleSettings(moduleId: string, settings: Record<string, unknown>): Promise<ModuleState> {
+    const existingLocal = this.localModules.find((m) => m.module_id === moduleId);
+    if (existingLocal) {
+      const merged = buildLocalDefaultSettings(existingLocal.manifest.settings_schema, {
+        ...existingLocal.settings,
+        ...settings,
+      });
+      const updated: ModuleState = {
+        ...existingLocal,
+        settings: merged,
+        updated_at: Math.floor(Date.now() / 1000),
+      };
+      this.localModules = this.localModules.map((m) => (m.module_id === moduleId ? updated : m));
+      writeLocalClientPlugins(this.userId, this.localModules);
+      this.recomputeModules();
+      this.notify();
+      await this.syncAdapters();
+      return updated;
+    }
     const res = await this.apiFetch(`/api/modules/${encodeURIComponent(moduleId)}/settings`, {
       method: "PUT",
       body: JSON.stringify({ settings }),
@@ -699,12 +869,28 @@ export class ModuleRuntimeController {
   }
 
   async uninstallModule(moduleId: string): Promise<void> {
+    const existingLocal = this.localModules.find((m) => m.module_id === moduleId);
+    if (existingLocal) {
+      this.localModules = this.localModules.filter((m) => m.module_id !== moduleId);
+      writeLocalClientPlugins(this.userId, this.localModules);
+      this.bus.unsubscribeModule(moduleId);
+      this.clearScopedModuleStorage(moduleId);
+      this.recomputeModules();
+      this.notify();
+      await this.syncAdapters();
+      return;
+    }
     const existing = this.modules.find((m) => m.module_id === moduleId);
     if (existing?.builtin) {
       throw new Error("Встроенные модули нельзя удалить — их можно только отключить");
     }
     await this.apiFetch(`/api/modules/${encodeURIComponent(moduleId)}`, { method: "DELETE" });
     this.bus.unsubscribeModule(moduleId);
+    this.clearScopedModuleStorage(moduleId);
+    await this.refreshModules();
+  }
+
+  private clearScopedModuleStorage(moduleId: string): void {
     try {
       const prefixV2 = moduleStoragePrefix(moduleId);
       const legacyPrefix = `${LEGACY_STORAGE_PREFIX}${moduleId}__`;
@@ -715,17 +901,17 @@ export class ModuleRuntimeController {
       }
       for (const k of toDel) localStorage.removeItem(k);
     } catch {}
-    await this.refreshModules();
   }
 }
 
 export interface UseModulesParams {
   token: string | null;
+  userId?: string | null;
   apiFetch: ApiFetchFn;
   adapters?: ClientModuleAdapter[];
 }
 
-export function useModules({ token, apiFetch, adapters = [] }: UseModulesParams) {
+export function useModules({ token, userId = null, apiFetch, adapters = [] }: UseModulesParams) {
   const controllerRef = useRef<ModuleRuntimeController | null>(null);
   if (!controllerRef.current) {
     controllerRef.current = new ModuleRuntimeController(apiFetch, adapters);
@@ -746,6 +932,10 @@ export function useModules({ token, apiFetch, adapters = [] }: UseModulesParams)
   useEffect(() => {
     ctrl.setAdapters(adapters);
   }, [ctrl, adapters]);
+
+  useEffect(() => {
+    ctrl.setUserId(userId);
+  }, [ctrl, userId]);
 
   useEffect(() => {
     void ctrl.setToken(token);
@@ -783,6 +973,10 @@ export function useModules({ token, apiFetch, adapters = [] }: UseModulesParams)
     [ctrl, snapshot.modules, snapshot.registryState, snapshot.localDisabledIds],
   );
   const installModule = useCallback((manifest: ModuleManifest) => ctrl.installModule(manifest), [ctrl]);
+  const installLocalClientModule = useCallback(
+    (manifest: ModuleManifest) => ctrl.installLocalClientModule(manifest),
+    [ctrl],
+  );
   const updateModule = useCallback(
     (moduleId: string, manifest: ModuleManifest) => ctrl.updateModule(moduleId, manifest),
     [ctrl],
@@ -818,6 +1012,7 @@ export function useModules({ token, apiFetch, adapters = [] }: UseModulesParams)
     setModuleLocallyDisabled,
     resolveContributions,
     installModule,
+    installLocalClientModule,
     updateModule,
     setModuleEnabled,
     updateModuleSettings,

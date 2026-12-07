@@ -4,9 +4,60 @@ export const BUILTIN_MODULE_IDS = {
   WHITEBOARD: "builtin.whiteboard",
   KANBAN: "builtin.kanban",
   MCP: "builtin.mcp",
-  SOUNDPAD: "builtin.soundpad",
+  /** Official removable Soundpad plugin ID (migrated from legacy builtin.soundpad in v2.3.0). */
+  SOUNDPAD: "plugin.soundpad",
   TAMAGOTCHI: "builtin.tamagotchi",
 } as const;
+
+export const PLUGIN_MODULE_IDS = {
+  SOUNDPAD: "plugin.soundpad",
+} as const;
+
+export const SOUNDPAD_PLUGIN_MANIFEST: ModuleManifest = {
+  id: PLUGIN_MODULE_IDS.SOUNDPAD,
+  name: "Soundpad (Звуки)",
+  version: "2.0.0",
+  description: "Общие звуковые эффекты и загружаемые аудио-сэмплы для комнаты и звонков.",
+  kind: "hybrid",
+  builtin: false,
+  api_version: CORE_API_VERSION,
+  min_core_version: "2.0.0",
+  author: "HyperCord",
+  icon: "music",
+  category: "collaboration",
+  permissions: [
+    "events:subscribe",
+    "events:emit",
+    "files:read",
+    "files:write",
+    "ui:rail",
+    "ui:command_palette",
+    "server:routes",
+    "server:ws",
+    "storage:module",
+  ],
+  entrypoints: {
+    client: {
+      slot: "modal",
+      view_type: "builtin",
+      builtin_view: "soundpad",
+      title: "Soundpad",
+    },
+    server: {
+      routes: ["/api/soundpad", "/api/soundpad/{id}"],
+      ws_events: ["soundpad.trigger"],
+      actions: ["status", "sounds.list"],
+    },
+  },
+  settings_schema: [
+    {
+      key: "allow_custom_uploads",
+      type: "boolean",
+      label: "Разрешить загрузку пользовательских звуков",
+      default: true,
+    },
+  ],
+};
 
 export type BuiltinModuleID = (typeof BUILTIN_MODULE_IDS)[keyof typeof BUILTIN_MODULE_IDS];
 
@@ -115,6 +166,8 @@ export interface ModuleState {
   builtin: boolean;
   enabled: boolean;
   status: "active" | "disabled" | "error";
+  /** "server" for backend-installed modules (default), "local" for per-user browser/desktop client plugins. */
+  install_scope?: "server" | "local";
   last_error?: string;
   manifest: ModuleManifest;
   settings: Record<string, unknown>;

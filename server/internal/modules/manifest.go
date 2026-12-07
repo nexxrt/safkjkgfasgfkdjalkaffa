@@ -563,7 +563,7 @@ func ValidateManifest(m Manifest) error {
 		default:
 			return fmt.Errorf("%w: unsupported client view_type %q", ErrInvalidManifest, ce.ViewType)
 		}
-		if ce.ViewType == "builtin" && !m.Builtin {
+		if ce.ViewType == "builtin" && !m.Builtin && !(m.ID == PluginSoundpadID && ce.BuiltinView == "soundpad") {
 			return fmt.Errorf("%w: third-party modules cannot use builtin view_type", ErrInvalidManifest)
 		}
 		if len([]rune(ce.DeclarativeMarkdown)) > 8192 {

@@ -148,7 +148,7 @@ func (s *Server) initModules() {
 			}
 		},
 	})
-	reg.RegisterBuiltinHandler(modules.BuiltinSoundpadID, builtinServerHandler{
+	reg.RegisterBuiltinHandler(modules.PluginSoundpadID, builtinServerHandler{
 		routes: []modules.ModuleRoute{
 			{Pattern: "GET /api/soundpad", RequireAuth: true, Handler: s.handleListSoundpad},
 			{Pattern: "POST /api/soundpad", RequireAuth: true, Handler: s.handleUploadSoundpad},
@@ -158,7 +158,7 @@ func (s *Server) initModules() {
 		onAction: func(ctx context.Context, action string, payload map[string]any, actor modules.Actor) (map[string]any, error) {
 			switch action {
 			case "status":
-				return map[string]any{"module_id": modules.BuiltinSoundpadID, "enabled": true}, nil
+				return map[string]any{"module_id": modules.PluginSoundpadID, "enabled": true}, nil
 			case "sounds.list":
 				items, err := s.store.ListSoundpad()
 				if err != nil {

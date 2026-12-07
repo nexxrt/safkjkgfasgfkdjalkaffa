@@ -64,6 +64,12 @@ type Persistence interface {
 	GetModuleSecrets(moduleID string) (map[string]string, error)
 }
 
+// BootstrapFlagStore is an optional Persistence extension for recording one-time optional-plugin seeding.
+type BootstrapFlagStore interface {
+	HasServerFlag(name string) (bool, error)
+	SetServerFlag(name string) error
+}
+
 // Actor identifies the authenticated user invoking a module operation.
 type Actor struct {
 	UserID   string
@@ -110,17 +116,18 @@ type loadedEntry struct {
 
 // Registry manages HyperCord's Core <-> Modules lifecycle, isolation, dependencies, permissions, and events.
 type Registry struct {
-	mu            sync.RWMutex
-	store         Persistence
-	bus           *EventBus
-	log           *slog.Logger
-	entries       map[string]*loadedEntry
-	builtins      map[string]Manifest
-	handlers      map[string]ServerHandler
-	broadcast     BroadcastFunc
-	deliverEvent  EventDeliverFunc
-	channelAccess ChannelAccessChecker
-	webhookCaller WebhookCaller
+	mu             sync.RWMutex
+	store          Persistence
+	bus            *EventBus
+	log            *slog.Logger
+	entries        map[string]*loadedEntry
+	builtins       map[string]Manifest
+	handlers       map[string]ServerHandler
+	seededOptional map[string]bool
+	broadcast      BroadcastFunc
+	deliverEvent   EventDeliverFunc
+	channelAccess  ChannelAccessChecker
+	webhookCaller  WebhookCaller
 
 	eventRateMu sync.Mutex
 	eventRates  map[string][]time.Time
@@ -131,13 +138,14 @@ func NewRegistry(st Persistence, log *slog.Logger) *Registry {
 		log = slog.Default()
 	}
 	r := &Registry{
-		store:      st,
-		bus:        NewEventBus(log),
-		log:        log,
-		entries:    make(map[string]*loadedEntry),
-		builtins:   make(map[string]Manifest),
-		handlers:   make(map[string]ServerHandler),
-		eventRates: make(map[string][]time.Time),
+		store:          st,
+		bus:            NewEventBus(log),
+		log:            log,
+		entries:        make(map[string]*loadedEntry),
+		builtins:       make(map[string]Manifest),
+		handlers:       make(map[string]ServerHandler),
+		seededOptional: make(map[string]bool),
+		eventRates:     make(map[string][]time.Time),
 	}
 	for _, m := range BuiltinManifests() {
 		r.builtins[m.ID] = m
@@ -314,6 +322,96 @@ func (r *Registry) Bootstrap(ctx context.Context) error {
 		}
 	}
 
+	// Migrate legacy builtin.soundpad (pre-v2.3.0) to removable plugin.soundpad seamlessly.
+	if legacy, hasLegacy := existing[BuiltinSoundpadID]; hasLegacy {
+		delete(existing, BuiltinSoundpadID)
+		if _, hasNew := existing[PluginSoundpadID]; !hasNew {
+			sm := SoundpadManifest()
+			settings := defaultSettings(sm.SettingsSchema)
+			var parsed map[string]any
+			if err := json.Unmarshal([]byte(legacy.SettingsJSON), &parsed); err == nil && parsed != nil {
+				settings = MigrateSettings(sm.SettingsSchema, parsed)
+			}
+			manifestRaw, _ := json.Marshal(sm)
+			settingsRaw, _ := json.Marshal(settings)
+			migrated := PersistedModule{
+				ModuleID:     PluginSoundpadID,
+				Kind:         string(sm.Kind),
+				Version:      sm.Version,
+				Builtin:      false,
+				Enabled:      legacy.Enabled,
+				ManifestJSON: string(manifestRaw),
+				SettingsJSON: string(settingsRaw),
+				InstalledBy:  legacy.InstalledBy,
+				InstalledAt:  legacy.InstalledAt,
+				UpdatedAt:    now,
+			}
+			if r.store != nil {
+				if err := r.store.UpsertModule(migrated); err == nil {
+					_ = r.store.DeleteModule(BuiltinSoundpadID)
+				}
+			}
+			existing[PluginSoundpadID] = migrated
+		} else if r.store != nil {
+			_ = r.store.DeleteModule(BuiltinSoundpadID)
+		}
+		flagName := "mod_seeded:" + PluginSoundpadID
+		r.seededOptional[flagName] = true
+		if flagStore, ok := r.store.(BootstrapFlagStore); ok {
+			_ = flagStore.SetServerFlag(flagName)
+		}
+	}
+
+	// Seed optional first-party removable plugins (e.g., Soundpad) ONCE on fresh installations.
+	// Once an admin uninstalls an optional plugin, Bootstrap respects that choice across restarts.
+	for _, om := range OptionalPreinstalledManifests() {
+		flagName := "mod_seeded:" + om.ID
+		if _, alreadyPresent := existing[om.ID]; alreadyPresent {
+			r.seededOptional[flagName] = true
+			if flagStore, ok := r.store.(BootstrapFlagStore); ok {
+				_ = flagStore.SetServerFlag(flagName)
+			}
+			continue
+		}
+		alreadySeeded := r.seededOptional[flagName]
+		if !alreadySeeded {
+			if flagStore, ok := r.store.(BootstrapFlagStore); ok {
+				if seeded, err := flagStore.HasServerFlag(flagName); err == nil && seeded {
+					alreadySeeded = true
+				}
+			}
+		}
+		if alreadySeeded {
+			continue
+		}
+		settings := defaultSettings(om.SettingsSchema)
+		manifestRaw, _ := json.Marshal(om)
+		settingsRaw, _ := json.Marshal(settings)
+		rec := PersistedModule{
+			ModuleID:     om.ID,
+			Kind:         string(om.Kind),
+			Version:      om.Version,
+			Builtin:      false,
+			Enabled:      true,
+			ManifestJSON: string(manifestRaw),
+			SettingsJSON: string(settingsRaw),
+			InstalledBy:  "system",
+			InstalledAt:  now,
+			UpdatedAt:    now,
+		}
+		if r.store != nil {
+			if err := r.store.UpsertModule(rec); err != nil {
+				r.mu.Unlock()
+				return fmt.Errorf("seed optional module %s: %w", om.ID, err)
+			}
+		}
+		existing[om.ID] = rec
+		r.seededOptional[flagName] = true
+		if flagStore, ok := r.store.(BootstrapFlagStore); ok {
+			_ = flagStore.SetServerFlag(flagName)
+		}
+	}
+
 	// Restore third-party installed modules safely; broken/incompatible manifests are marked "error" without crashing Core.
 	for id, row := range existing {
 		if _, isBuiltin := r.builtins[id]; isBuiltin {
@@ -362,6 +460,7 @@ func (r *Registry) Bootstrap(ctx context.Context) error {
 				InstalledAt: row.InstalledAt,
 				UpdatedAt:   row.UpdatedAt,
 			},
+			handler: r.handlers[id],
 		}
 	}
 
@@ -630,10 +729,18 @@ func (r *Registry) Install(ctx context.Context, m Manifest, actor Actor) (Module
 		InstalledAt: now,
 		UpdatedAt:   now,
 	}
-	r.entries[m.ID] = &loadedEntry{state: st}
+	handler := r.handlers[m.ID]
+	r.entries[m.ID] = &loadedEntry{state: st, handler: handler}
 	pub := PublicState(st)
 	bc := r.broadcast
+	settingsCopy := cloneMap(settings)
 	r.mu.Unlock()
+
+	if handler != nil {
+		if err := handler.OnEnable(ctx, settingsCopy); err != nil {
+			r.log.Warn("installed module OnEnable returned error", "module_id", m.ID, "err", err)
+		}
+	}
 
 	r.bus.Publish(Event{
 		Topic:        "core.module.installed",
@@ -906,9 +1013,14 @@ func (r *Registry) Uninstall(ctx context.Context, moduleID string, actor Actor) 
 			return err
 		}
 	}
+	handler := entry.handler
 	delete(r.entries, moduleID)
 	bc := r.broadcast
 	r.mu.Unlock()
+
+	if handler != nil {
+		_ = handler.OnDisable(ctx)
+	}
 
 	r.bus.UnsubscribeModule(moduleID)
 	r.bus.Publish(Event{

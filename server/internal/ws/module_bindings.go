@@ -11,7 +11,7 @@ import (
 
 const (
 	wsModuleWhiteboardID = "builtin.whiteboard"
-	wsModuleSoundpadID   = "builtin.soundpad"
+	wsModuleSoundpadID   = "plugin.soundpad"
 )
 
 // RegisterWhiteboardWSModule binds whiteboard WebSocket events dynamically onto the Hub

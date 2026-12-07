@@ -4,12 +4,16 @@ const (
 	BuiltinWhiteboardID = "builtin.whiteboard"
 	BuiltinKanbanID     = "builtin.kanban"
 	BuiltinMCPID        = "builtin.mcp"
-	BuiltinSoundpadID   = "builtin.soundpad"
 	BuiltinTamagotchiID = "builtin.tamagotchi"
+
+	// PluginSoundpadID is the official removable Soundpad plugin ID (migrated from legacy builtin.soundpad).
+	PluginSoundpadID = "plugin.soundpad"
+	// BuiltinSoundpadID is kept only as a legacy migration alias for pre-v2.3.0 databases.
+	BuiltinSoundpadID = "builtin.soundpad"
 )
 
-// BuiltinManifests returns the canonical manifests for HyperCord's five built-in hybrid modules.
-// All built-ins are preinstalled, enabled by default, toggleable by admins, and protected from deletion.
+// BuiltinManifests returns the canonical manifests for HyperCord's four core built-in hybrid modules.
+// Built-ins are preinstalled, enabled by default, toggleable by admins, and protected from deletion.
 func BuiltinManifests() []Manifest {
 	minRefresh := float64(3)
 	maxRefresh := float64(60)
@@ -138,46 +142,6 @@ func BuiltinManifests() []Manifest {
 			},
 		},
 		{
-			ID:             BuiltinSoundpadID,
-			Name:           "Soundpad (Звуки)",
-			Version:        CoreProductVersion,
-			Description:    "Общие звуковые эффекты и загружаемые аудио-сэмплы для комнаты и звонков.",
-			Kind:           KindHybrid,
-			Builtin:        true,
-			APIVersion:     CoreAPIVersion,
-			MinCoreVersion: CoreProductVersion,
-			Author:         "HyperCord Core",
-			Icon:           "music",
-			Category:       "collaboration",
-			Permissions: []Permission{
-				PermEventsSubscribe,
-				PermEventsEmit,
-				PermFilesRead,
-				PermFilesWrite,
-				PermUIRail,
-				PermUICommandPalette,
-				PermServerRoutes,
-				PermServerWS,
-				PermStorageModule,
-			},
-			Entrypoints: Entrypoints{
-				Client: &ClientEntrypoint{
-					Slot:        "modal",
-					ViewType:    "builtin",
-					BuiltinView: "soundpad",
-					Title:       "Soundpad",
-				},
-				Server: &ServerEntrypoint{
-					Routes:   []string{"/api/soundpad", "/api/soundpad/{id}"},
-					WSEvents: []string{"soundpad.trigger"},
-					Actions:  []string{"status", "sounds.list"},
-				},
-			},
-			SettingsSchema: []SettingField{
-				{Key: "allow_custom_uploads", Type: "boolean", Label: "Разрешить загрузку пользовательских звуков", Default: true},
-			},
-		},
-		{
 			ID:             BuiltinTamagotchiID,
 			Name:           "Тамагочи и монитор",
 			Version:        CoreProductVersion,
@@ -213,4 +177,54 @@ func BuiltinManifests() []Manifest {
 			},
 		},
 	}
+}
+
+// SoundpadManifest returns the canonical manifest for HyperCord's removable Soundpad plugin.
+func SoundpadManifest() Manifest {
+	return Manifest{
+		ID:             PluginSoundpadID,
+		Name:           "Soundpad (Звуки)",
+		Version:        CoreProductVersion,
+		Description:    "Общие звуковые эффекты и загружаемые аудио-сэмплы для комнаты и звонков.",
+		Kind:           KindHybrid,
+		Builtin:        false,
+		APIVersion:     CoreAPIVersion,
+		MinCoreVersion: CoreProductVersion,
+		Author:         "HyperCord",
+		Icon:           "music",
+		Category:       "collaboration",
+		Permissions: []Permission{
+			PermEventsSubscribe,
+			PermEventsEmit,
+			PermFilesRead,
+			PermFilesWrite,
+			PermUIRail,
+			PermUICommandPalette,
+			PermServerRoutes,
+			PermServerWS,
+			PermStorageModule,
+		},
+		Entrypoints: Entrypoints{
+			Client: &ClientEntrypoint{
+				Slot:        "modal",
+				ViewType:    "builtin",
+				BuiltinView: "soundpad",
+				Title:       "Soundpad",
+			},
+			Server: &ServerEntrypoint{
+				Routes:   []string{"/api/soundpad", "/api/soundpad/{id}"},
+				WSEvents: []string{"soundpad.trigger"},
+				Actions:  []string{"status", "sounds.list"},
+			},
+		},
+		SettingsSchema: []SettingField{
+			{Key: "allow_custom_uploads", Type: "boolean", Label: "Разрешить загрузку пользовательских звуков", Default: true},
+		},
+	}
+}
+
+// OptionalPreinstalledManifests returns first-party removable plugins seeded once on fresh servers.
+// Once an admin uninstalls one of these plugins, Bootstrap will NOT re-install it across restarts.
+func OptionalPreinstalledManifests() []Manifest {
+	return []Manifest{SoundpadManifest()}
 }

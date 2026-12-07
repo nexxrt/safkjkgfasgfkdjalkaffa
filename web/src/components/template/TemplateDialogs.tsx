@@ -8,6 +8,8 @@ import type { ClientSettings } from "@/components/SettingsModal";
 import {
   BUILTIN_MODULE_IDS,
   CORE_API_VERSION,
+  PLUGIN_MODULE_IDS,
+  SOUNDPAD_PLUGIN_MANIFEST,
   canPinModuleToRail,
   type EmitEventAck,
   type EmitEventOptions,
@@ -529,6 +531,7 @@ export function PluginsDialog({
   open,
   onClose,
   isAdmin,
+  canInstallClientPlugins = true,
   modules,
   localDisabledIds = [],
   onSetModuleLocallyDisabled,
@@ -540,6 +543,7 @@ export function PluginsDialog({
   onOpenModule,
   onSetModuleEnabled,
   onInstallModule,
+  onInstallLocalModule,
   onUpdateModule,
   onUninstallModule,
   onUpdateModuleSettings,
@@ -547,6 +551,7 @@ export function PluginsDialog({
   open: boolean;
   onClose: () => void;
   isAdmin: boolean;
+  canInstallClientPlugins?: boolean;
   modules: ModuleState[];
   localDisabledIds?: string[];
   onSetModuleLocallyDisabled?: (moduleId: string, disabled: boolean) => void;
@@ -558,6 +563,7 @@ export function PluginsDialog({
   onOpenModule: (mod: ModuleState) => void;
   onSetModuleEnabled: (moduleId: string, enabled: boolean) => Promise<unknown>;
   onInstallModule: (manifest: ModuleManifest) => Promise<unknown>;
+  onInstallLocalModule?: (manifest: ModuleManifest) => Promise<unknown>;
   onUpdateModule?: (moduleId: string, manifest: ModuleManifest) => Promise<unknown>;
   onUninstallModule: (moduleId: string) => Promise<unknown>;
   onUpdateModuleSettings: (moduleId: string, settings: Record<string, unknown>) => Promise<unknown>;
@@ -565,6 +571,7 @@ export function PluginsDialog({
   // HC-16: Exact v14 Public / Personal tabs + inline Add & Update forms
   const [tab, setTab] = useState<"public" | "personal">("public");
   const [showInstallForm, setShowInstallForm] = useState(false);
+  const [installScope, setInstallScope] = useState<"server" | "local">(isAdmin ? "server" : "local");
   const [updatingMod, setUpdatingMod] = useState<ModuleState | null>(null);
   const [updateRawJson, setUpdateRawJson] = useState("");
   const [search, setSearch] = useState("");
@@ -577,11 +584,15 @@ export function PluginsDialog({
   const [newId, setNewId] = useState("");
   const [newName, setNewName] = useState("");
   const [newDesc, setNewDesc] = useState("");
-  const [newKind, setNewKind] = useState<"client" | "server" | "hybrid">("hybrid");
+  const [newKind, setNewKind] = useState<"client" | "server" | "hybrid">(isAdmin ? "hybrid" : "client");
   const [newVersion, setNewVersion] = useState("1.0.0");
   const [rawJsonMode, setRawJsonMode] = useState(false);
   const [rawJson, setRawJson] = useState("");
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const canInstallAny = isAdmin || (canInstallClientPlugins && Boolean(onInstallLocalModule));
+  const effectiveInstallScope: "server" | "local" = isAdmin ? installScope : "local";
+  const hasSoundpadInstalled = modules.some((m) => m.module_id === PLUGIN_MODULE_IDS.SOUNDPAD);
 
   useEffect(() => {
     if (!open) return;
@@ -628,6 +639,8 @@ export function PluginsDialog({
     e.preventDefault();
     setFeedback("");
     try {
+      const targetKind: "client" | "server" | "hybrid" =
+        effectiveInstallScope === "local" ? "client" : newKind;
       let manifest: ModuleManifest;
       if (rawJsonMode) {
         manifest = JSON.parse(rawJson) as ModuleManifest;
@@ -638,28 +651,28 @@ export function PluginsDialog({
           name: newName.trim(),
           version: newVersion.trim() || "1.0.0",
           description: newDesc.trim() || "Сторонний модуль HyperCord",
-          kind: newKind,
+          kind: targetKind,
           api_version: CORE_API_VERSION,
           icon: "puzzle",
           permissions:
-            newKind === "client"
+            targetKind === "client"
               ? ["ui:rail", "storage:module", "events:subscribe"]
-              : newKind === "server"
+              : targetKind === "server"
                 ? ["server:kv", "events:emit"]
                 : ["ui:rail", "storage:module", "server:kv", "events:emit", "events:subscribe"],
           entrypoints: {
-            ...(newKind !== "server"
+            ...(targetKind !== "server"
               ? {
                   client: {
                     slot: "modal",
                     view_type: "declarative",
                     title: newName.trim(),
                     declarative_markdown: newDesc.trim() || "Установленный модуль работает через Core API v2.0.",
-                    actions: newKind === "hybrid" ? [{ id: "ping", label: "Проверить сервер (ping)", server_action: "ping" }] : [],
+                    actions: targetKind === "hybrid" ? [{ id: "ping", label: "Проверить сервер (ping)", server_action: "ping" }] : [],
                   },
                 }
               : {}),
-            ...(newKind !== "client"
+            ...(targetKind !== "client"
               ? {
                   server: {
                     actions: ["ping", "kv.set", "kv.get", "kv.list", "event.emit"],
@@ -670,8 +683,16 @@ export function PluginsDialog({
         };
       }
       setBusyId("install");
-      await onInstallModule(manifest);
-      setFeedback(`Модуль «${manifest.name}» (${manifest.kind}) установлен`);
+      if (effectiveInstallScope === "local") {
+        if (!onInstallLocalModule) {
+          throw new Error("Локальная установка клиентских плагинов недоступна");
+        }
+        await onInstallLocalModule(manifest);
+        setFeedback(`Личный client-плагин «${manifest.name}» установлен на это устройство`);
+      } else {
+        await onInstallModule(manifest);
+        setFeedback(`Модуль «${manifest.name}» (${manifest.kind}) установлен на сервере`);
+      }
       setNewId("");
       setNewName("");
       setNewDesc("");
@@ -686,6 +707,8 @@ export function PluginsDialog({
   };
 
   const renderCard = (m: ModuleState) => {
+    const isLocalPlugin = m.install_scope === "local";
+    const canManageModule = isLocalPlugin || isAdmin;
     const serverEnabled = m.enabled && m.status === "active";
     const locallyDisabled = localDisabledIds.includes(m.module_id);
     const effectiveEnabled = serverEnabled && !locallyDisabled;
@@ -693,7 +716,9 @@ export function PluginsDialog({
     const canPin = canPinModuleToRail(m) && effectiveEnabled;
     const canLocalToggle = Boolean(onSetModuleLocallyDisabled && serverEnabled && m.kind !== "server");
     const statusNote = !serverEnabled
-      ? "Отключён администратором"
+      ? isLocalPlugin
+        ? "Отключён локально"
+        : "Отключён администратором"
       : locallyDisabled
         ? "Скрыт на этом устройстве"
         : m.last_error || m.manifest.description || m.module_id;
@@ -702,6 +727,7 @@ export function PluginsDialog({
         key={m.module_id}
         className={`catalog-pair${!effectiveEnabled ? " is-module-disabled" : ""}`}
         data-catalog-plugin={m.module_id}
+        data-plugin-scope={isLocalPlugin ? "local" : "server"}
       >
         <button
           type="button"
@@ -709,14 +735,16 @@ export function PluginsDialog({
           aria-pressed={isPinned}
           onClick={() => {
             if (effectiveEnabled) onOpenModule(m);
-            else if (!serverEnabled) setFeedback(`Модуль «${m.manifest.name}» отключён администратором на сервере`);
+            else if (!serverEnabled) setFeedback(`Модуль «${m.manifest.name}» отключён`);
             else setFeedback(`Модуль «${m.manifest.name}» скрыт на этом устройстве`);
           }}
           title={
             effectiveEnabled
               ? `Открыть ${m.manifest.name}`
               : !serverEnabled
-                ? "Отключён администратором"
+                ? isLocalPlugin
+                  ? "Отключён"
+                  : "Отключён администратором"
                 : "Скрыт на этом устройстве"
           }
         >
@@ -728,6 +756,7 @@ export function PluginsDialog({
               {m.manifest.name}{" "}
               <span style={{ opacity: 0.58, fontWeight: 400, fontSize: "10.5px" }}>
                 v{m.version} · {m.kind}
+                {isLocalPlugin ? " · личный" : ""}
               </span>
             </strong>
             <small>{statusNote}</small>
@@ -765,7 +794,7 @@ export function PluginsDialog({
                 <span>Я</span>
               </button>
             )}
-            {isAdmin && (
+            {isAdmin && !isLocalPlugin && (
               <button
                 type="button"
                 className={`catalog-toggle-chip is-server${m.enabled ? " is-on" : ""}`}
@@ -811,7 +840,7 @@ export function PluginsDialog({
                 <TIcon id="pin" />
               </button>
             )}
-            {isAdmin && (m.manifest.settings_schema?.length || 0) > 0 && (
+            {canManageModule && (m.manifest.settings_schema?.length || 0) > 0 && (
               <button
                 type="button"
                 className="catalog-icon-btn"
@@ -822,7 +851,7 @@ export function PluginsDialog({
                 <TIcon id="tune" />
               </button>
             )}
-            {isAdmin && !m.builtin && onUpdateModule && (
+            {canManageModule && !m.builtin && onUpdateModule && (
               <button
                 type="button"
                 className="catalog-icon-btn"
@@ -839,7 +868,7 @@ export function PluginsDialog({
                 <TIcon id="up" />
               </button>
             )}
-            {isAdmin && !m.builtin && (
+            {canManageModule && !m.builtin && (
               <button
                 type="button"
                 className="catalog-icon-btn is-danger"
@@ -881,13 +910,13 @@ export function PluginsDialog({
             </div>
           </div>
           <div className="modal-head-actions">
-            {isAdmin && (
+            {canInstallAny && (
               <button
                 type="button"
                 className={`x plugin-add-btn${showInstallForm ? " is-active" : ""}`}
                 id="plugin-new"
-                aria-label={showInstallForm ? "Скрыть форму добавления модуля" : "Добавить модуль"}
-                title={showInstallForm ? "Скрыть форму" : "Добавить модуль"}
+                aria-label={showInstallForm ? "Скрыть форму добавления модуля" : "Добавить плагин"}
+                title={showInstallForm ? "Скрыть форму" : isAdmin ? "Добавить плагин" : "Установить клиентский плагин"}
                 aria-expanded={showInstallForm}
                 onClick={() => {
                   setUpdatingMod(null);
@@ -937,8 +966,59 @@ export function PluginsDialog({
             </button>
           </div>
 
-          {showInstallForm && isAdmin && (
+          {showInstallForm && canInstallAny && (
             <form id="new-plugin-form" className="new-plugin" onSubmit={handleInstallSubmit}>
+              {isAdmin && onInstallLocalModule ? (
+                <div className="filter-row" style={{ marginBottom: "8px" }} role="radiogroup" aria-label="Область установки плагина">
+                  <button
+                    type="button"
+                    className="filter-pill"
+                    aria-pressed={effectiveInstallScope === "server"}
+                    onClick={() => setInstallScope("server")}
+                  >
+                    На сервере (для всех)
+                  </button>
+                  <button
+                    type="button"
+                    className="filter-pill"
+                    aria-pressed={effectiveInstallScope === "local"}
+                    onClick={() => {
+                      setInstallScope("local");
+                      setNewKind("client");
+                    }}
+                  >
+                    Локально (client)
+                  </button>
+                </div>
+              ) : (
+                <p style={{ fontSize: "11.5px", color: "var(--muted)", margin: "0 0 8px" }}>
+                  Установка личного клиентского плагина (kind: <code>client</code>) только на ваше устройство.
+                </p>
+              )}
+              {isAdmin && effectiveInstallScope === "server" && !hasSoundpadInstalled && (
+                <div style={{ marginBottom: "8px" }}>
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={busyId === "install"}
+                    onClick={async () => {
+                      setBusyId("install");
+                      setFeedback("");
+                      try {
+                        await onInstallModule(SOUNDPAD_PLUGIN_MANIFEST);
+                        setFeedback("Официальный плагин «Soundpad (Звуки)» установлен на сервере");
+                        setShowInstallForm(false);
+                      } catch (err) {
+                        setFeedback(err instanceof Error ? err.message : "Ошибка установки Soundpad");
+                      } finally {
+                        setBusyId(null);
+                      }
+                    }}
+                  >
+                    + Установить официальный Soundpad
+                  </button>
+                </div>
+              )}
               <label className="choice" style={{ marginBottom: "8px" }}>
                 <input
                   type="checkbox"
@@ -955,7 +1035,11 @@ export function PluginsDialog({
                     required
                     value={rawJson}
                     onChange={(e) => setRawJson(e.target.value)}
-                    placeholder='{"id":"community.demo","name":"Demo","version":"1.0.0","kind":"hybrid","api_version":"2.0",...}'
+                    placeholder={
+                      effectiveInstallScope === "local"
+                        ? '{"id":"community.my-notes","name":"Заметки","version":"1.0.0","kind":"client","api_version":"2.0",...}'
+                        : '{"id":"community.demo","name":"Demo","version":"1.0.0","kind":"hybrid","api_version":"2.0",...}'
+                    }
                   />
                 </label>
               ) : (
@@ -995,12 +1079,17 @@ export function PluginsDialog({
                       Тип архитектуры
                       <select
                         className="control-select"
-                        value={newKind}
+                        value={effectiveInstallScope === "local" ? "client" : newKind}
+                        disabled={effectiveInstallScope === "local"}
                         onChange={(e) => setNewKind(e.target.value as "client" | "server" | "hybrid")}
                       >
-                        <option value="hybrid">Hybrid (клиент + сервер)</option>
+                        {effectiveInstallScope === "server" && (
+                          <option value="hybrid">Hybrid (клиент + сервер)</option>
+                        )}
                         <option value="client">Client-side</option>
-                        <option value="server">Server-side</option>
+                        {effectiveInstallScope === "server" && (
+                          <option value="server">Server-side</option>
+                        )}
                       </select>
                     </label>
                     <label className="field">
@@ -1020,13 +1109,13 @@ export function PluginsDialog({
                   Отмена
                 </button>
                 <button type="submit" className="primary" disabled={busyId === "install"}>
-                  {busyId === "install" ? "Установка…" : "Создать"}
+                  {busyId === "install" ? "Установка…" : effectiveInstallScope === "local" ? "Установить себе" : "Создать"}
                 </button>
               </div>
             </form>
           )}
 
-          {updatingMod && isAdmin && onUpdateModule && (
+          {updatingMod && (updatingMod.install_scope === "local" || isAdmin) && onUpdateModule && (
             <form
               id="update-plugin-form"
               className="new-plugin"
@@ -1155,7 +1244,7 @@ export function PluginsDialog({
               </>
             )}
 
-            {selectedSettingsMod && isAdmin && (
+            {selectedSettingsMod && (selectedSettingsMod.install_scope === "local" || isAdmin) && (
               <div style={{ marginTop: "10px" }}>
                 <p className="group-caption">НАСТРОЙКИ: {selectedSettingsMod.manifest.name}</p>
                 {(selectedSettingsMod.manifest.settings_schema || []).map((field) => (

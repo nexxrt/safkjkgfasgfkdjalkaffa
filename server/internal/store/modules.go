@@ -277,6 +277,29 @@ func (s *Store) GetModuleSecrets(moduleID string) (map[string]string, error) {
 	return out, rows.Err()
 }
 
+// HasServerFlag checks whether a durable server-level one-time flag exists in server_counters.
+func (s *Store) HasServerFlag(name string) (bool, error) {
+	var v int64
+	err := s.DB.QueryRow(`SELECT val FROM server_counters WHERE name = ?`, name).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return v > 0, nil
+}
+
+// SetServerFlag durably records a one-time server flag in server_counters.
+func (s *Store) SetServerFlag(name string) error {
+	_, err := s.DB.Exec(
+		`INSERT INTO server_counters (name, val, updated_at) VALUES (?, 1, ?)
+		 ON CONFLICT(name) DO UPDATE SET val = 1, updated_at = excluded.updated_at`,
+		name, time.Now().Unix(),
+	)
+	return err
+}
+
 // GetOrCreateDMChannel returns the canonical private 1-on-1 DM channel between two active users.
 func (s *Store) GetOrCreateDMChannel(userA, userB string) (Channel, error) {
 	userA = strings.TrimSpace(userA)

@@ -5,7 +5,13 @@ import { DEFAULT_CLIENT_SETTINGS, type Channel, type SessionData } from "@/lib/a
 import type { ChatMessage, Member, UserPermissions } from "@/lib/chat-types";
 import { TemplateWorkspace, type TemplateWorkspaceProps } from "./TemplateWorkspace";
 import { TemplateSettingsDialog } from "./TemplateSettingsDialog";
-import type { TemplateUIPrefs } from "./TemplateDialogs";
+import { PluginsDialog, type TemplateUIPrefs } from "./TemplateDialogs";
+import {
+  PLUGIN_MODULE_IDS,
+  SOUNDPAD_PLUGIN_MANIFEST,
+  type ModuleState,
+} from "@/modules/contracts";
+import { validateClientPluginManifest } from "@/modules/validate-manifest";
 
 const SAMPLE_UI_PREFS: TemplateUIPrefs = {
   layout: "team",
@@ -314,5 +320,128 @@ describe("v2.3.0 Track A regressions (permissions & immutable system call-ended 
     );
     expect(html).toContain('data-testid="admin-subtab-permissions"');
     expect(html).toContain("Права пользователей");
+  });
+
+  it("validates client-only plugin manifests fail-closed and allows non-admin local client plugin management", () => {
+    const validClient = validateClientPluginManifest({
+      id: "community.focus-notes",
+      name: "Фокус-заметки",
+      version: "1.0.0",
+      kind: "client",
+      api_version: "2.0",
+      permissions: ["ui:rail", "storage:module"],
+      entrypoints: {
+        client: {
+          slot: "modal",
+          view_type: "declarative",
+          title: "Фокус-заметки",
+          declarative_markdown: "Привет!",
+        },
+      },
+    });
+    expect(validClient.id).toBe("community.focus-notes");
+    expect(validClient.kind).toBe("client");
+
+    expect(() =>
+      validateClientPluginManifest({ ...validClient, kind: "hybrid" }),
+    ).toThrow();
+    expect(() =>
+      validateClientPluginManifest({ ...validClient, id: "builtin.spoof" }),
+    ).toThrow();
+    expect(() =>
+      validateClientPluginManifest({ ...validClient, permissions: ["server:kv"] }),
+    ).toThrow();
+    expect(() =>
+      validateClientPluginManifest({
+        ...validClient,
+        entrypoints: { client: { slot: "modal", view_type: "builtin", builtin_view: "kanban" } },
+      }),
+    ).toThrow();
+
+    const soundpadState: ModuleState = {
+      module_id: PLUGIN_MODULE_IDS.SOUNDPAD,
+      kind: "hybrid",
+      version: "2.0.0",
+      builtin: false,
+      enabled: true,
+      status: "active",
+      install_scope: "server",
+      manifest: SOUNDPAD_PLUGIN_MANIFEST,
+      settings: { allow_custom_uploads: true },
+    };
+    const localClientState: ModuleState = {
+      module_id: validClient.id,
+      kind: "client",
+      version: validClient.version,
+      builtin: false,
+      enabled: true,
+      status: "active",
+      install_scope: "local",
+      manifest: validClient,
+      settings: {},
+    };
+
+    // Admin sees delete button for removable Soundpad
+    const adminHtml = renderToStaticMarkup(
+      <PluginsDialog
+        open={true}
+        onClose={() => {}}
+        isAdmin={true}
+        canInstallClientPlugins={true}
+        modules={[soundpadState]}
+        pinnedIds={[]}
+        onTogglePin={() => {}}
+        onOpenModule={() => {}}
+        onSetModuleEnabled={async () => ({})}
+        onInstallModule={async () => ({})}
+        onInstallLocalModule={async () => ({})}
+        onUninstallModule={async () => ({})}
+        onUpdateModuleSettings={async () => ({})}
+      />,
+    );
+    expect(adminHtml).toContain('aria-label="Удалить Soundpad (Звуки)"');
+
+    // Non-admin with canInstallClientPlugins sees "+" install button and delete on their own local plugin, NOT Soundpad
+    const memberHtml = renderToStaticMarkup(
+      <PluginsDialog
+        open={true}
+        onClose={() => {}}
+        isAdmin={false}
+        canInstallClientPlugins={true}
+        modules={[soundpadState, localClientState]}
+        pinnedIds={[]}
+        onTogglePin={() => {}}
+        onOpenModule={() => {}}
+        onSetModuleEnabled={async () => ({})}
+        onInstallModule={async () => ({})}
+        onInstallLocalModule={async () => ({})}
+        onUninstallModule={async () => ({})}
+        onUpdateModuleSettings={async () => ({})}
+      />,
+    );
+    expect(memberHtml).toContain('id="plugin-new"');
+    expect(memberHtml).toContain('aria-label="Удалить Фокус-заметки"');
+    expect(memberHtml).not.toContain('aria-label="Удалить Soundpad (Звуки)"');
+    expect(memberHtml).not.toContain(`module-server-toggle-${validClient.id}`);
+
+    // Non-admin WITHOUT canInstallClientPlugins does NOT see "+" install button
+    const restrictedMemberHtml = renderToStaticMarkup(
+      <PluginsDialog
+        open={true}
+        onClose={() => {}}
+        isAdmin={false}
+        canInstallClientPlugins={false}
+        modules={[soundpadState]}
+        pinnedIds={[]}
+        onTogglePin={() => {}}
+        onOpenModule={() => {}}
+        onSetModuleEnabled={async () => ({})}
+        onInstallModule={async () => ({})}
+        onInstallLocalModule={async () => ({})}
+        onUninstallModule={async () => ({})}
+        onUpdateModuleSettings={async () => ({})}
+      />,
+    );
+    expect(restrictedMemberHtml).not.toContain('id="plugin-new"');
   });
 });
