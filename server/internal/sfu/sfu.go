@@ -117,10 +117,10 @@ type Manager struct {
 
 // DirectMuxActive reports whether the SFU is running with a direct single-port public
 // UDP mux (ICEUDPMux + 1:1 public IPv4), eliminating the need for server-side TURN relays.
+// directMux is immutable after NewManager completes, so reading it requires no lock and is
+// safe from re-entrant callbacks such as SetICEServersProvider.
 func (m *Manager) DirectMuxActive() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.directMux
+	return m != nil && m.directMux
 }
 
 // SetOnPeerRemoved registers a callback invoked when the SFU evicts a peer due to transport failure/close.
@@ -273,17 +273,21 @@ func (m *Manager) SetICEServersProvider(fn func() []webrtc.ICEServer) {
 	m.iceProvider = fn
 }
 
-func (m *Manager) resolveICEServersLocked() []webrtc.ICEServer {
-	if m.iceProvider != nil {
-		if provided := m.iceProvider(); len(provided) > 0 {
+func (m *Manager) resolveICEServers() []webrtc.ICEServer {
+	m.mu.Lock()
+	provider := m.iceProvider
+	fallback := make([]webrtc.ICEServer, len(m.ice))
+	copy(fallback, m.ice)
+	m.mu.Unlock()
+
+	if provider != nil {
+		if provided := provider(); len(provided) > 0 {
 			cp := make([]webrtc.ICEServer, len(provided))
 			copy(cp, provided)
 			return cp
 		}
 	}
-	cp := make([]webrtc.ICEServer, len(m.ice))
-	copy(cp, m.ice)
-	return cp
+	return fallback
 }
 
 // SetWebRTCAPI allows tests or deployment configs to inject a custom Pion WebRTC API (e.g., VNet / SettingEngine).
@@ -356,9 +360,9 @@ func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPe
 		m.mu.Unlock()
 		return "", 0, ErrTooManyRoom
 	}
-	ice := m.resolveICEServersLocked()
 	m.mu.Unlock()
 
+	ice := m.resolveICEServers()
 	pc, err := m.newPeerConnection(ice)
 	if err != nil {
 		return "", 0, err

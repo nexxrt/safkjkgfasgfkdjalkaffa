@@ -3,9 +3,15 @@ package sfu
 import (
 	"context"
 	"encoding/binary"
+	"log/slog"
 	"net"
+	"os"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/pion/webrtc/v4"
 )
 
 func startMockSTUNServer(t *testing.T, replyIP net.IP, useXor bool, corruptTx bool) string {
@@ -104,5 +110,138 @@ func TestDiscoverPublicIPv4XorAndFallback(t *testing.T) {
 	gotMapped, err := DiscoverPublicIPv4(ctx, []string{mappedAddr})
 	if err != nil || gotMapped != "198.51.100.12" {
 		t.Fatalf("DiscoverPublicIPv4 mapped = %q (%v), want 198.51.100.12", gotMapped, err)
+	}
+}
+
+func TestManagerDirectMuxConnectsAndReportsTelemetry(t *testing.T) {
+	// Pick a free UDP+TCP port on localhost.
+	probe, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 0})
+	if err != nil {
+		t.Fatalf("probe udp port: %v", err)
+	}
+	port := probe.LocalAddr().(*net.UDPAddr).Port
+	_ = probe.Close()
+
+	t.Setenv("SFU_UDP_PORT", strconv.Itoa(port))
+	t.Setenv("SFU_NAT_1TO1_IP", "127.0.0.1")
+
+	var mu sync.Mutex
+	var telemetryEvents []map[string]any
+	var clientPC *webrtc.PeerConnection
+	var mgr *Manager
+	var cands []string
+
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	mgr = NewManager(func(deviceID, eventType string, payload map[string]any) {
+		switch eventType {
+		case "sfu.ice":
+			if init, ok := payload["candidate"].(webrtc.ICECandidateInit); ok {
+				mu.Lock()
+				cands = append(cands, init.Candidate)
+				pc := clientPC
+				mu.Unlock()
+				if pc != nil {
+					_ = pc.AddICECandidate(init)
+				}
+			}
+		case "sfu.telemetry":
+			mu.Lock()
+			telemetryEvents = append(telemetryEvents, payload)
+			mu.Unlock()
+		}
+	}, logger, []webrtc.ICEServer{{URLs: []string{"stun:stun.l.google.com:19302"}}})
+
+	if !mgr.DirectMuxActive() {
+		t.Fatalf("expected DirectMuxActive() == true")
+	}
+	// Regression: iceProvider calling back into mgr.DirectMuxActive() must never deadlock m.mu!
+	mgr.SetICEServersProvider(func() []webrtc.ICEServer {
+		if !mgr.DirectMuxActive() {
+			t.Errorf("expected DirectMuxActive inside iceProvider")
+		}
+		return []webrtc.ICEServer{{URLs: []string{"stun:stun.l.google.com:19302"}}}
+	})
+
+	se := webrtc.SettingEngine{}
+	se.SetIncludeLoopbackCandidate(true)
+	clientAPI := webrtc.NewAPI(webrtc.WithSettingEngine(se))
+	pc, err := clientAPI.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("client pc: %v", err)
+	}
+	defer pc.Close()
+	mu.Lock()
+	clientPC = pc
+	mu.Unlock()
+
+	if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{
+		Direction: webrtc.RTPTransceiverDirectionSendrecv,
+	}); err != nil {
+		t.Fatalf("add transceiver: %v", err)
+	}
+
+	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c != nil {
+			_ = mgr.AddICECandidate("room-mux", "dev-1", c.ToJSON())
+		}
+	})
+
+	connected := make(chan struct{}, 1)
+	pc.OnICEConnectionStateChange(func(s webrtc.ICEConnectionState) {
+		if s == webrtc.ICEConnectionStateConnected || s == webrtc.ICEConnectionStateCompleted {
+			select {
+			case connected <- struct{}{}:
+			default:
+			}
+		}
+	})
+
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatalf("create offer: %v", err)
+	}
+	if err := pc.SetLocalDescription(offer); err != nil {
+		t.Fatalf("set local desc: %v", err)
+	}
+
+	answerSDP, _, err := mgr.JoinWithLimit("room-mux", "u1", "dev-1", offer.SDP, 10)
+	if err != nil {
+		t.Fatalf("mgr.JoinWithLimit: %v", err)
+	}
+	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answerSDP}); err != nil {
+		t.Fatalf("set remote desc: %v", err)
+	}
+	mgr.OnJoinAnswerSent("room-mux", "dev-1")
+	defer mgr.Leave("room-mux", "dev-1")
+
+	select {
+	case <-connected:
+	case <-time.After(6 * time.Second):
+		mu.Lock()
+		t.Logf("sfu candidates sent: %v", cands)
+		mu.Unlock()
+		t.Fatalf("timed out waiting for direct mux ICE connection")
+	}
+
+	// Wait briefly for telemetry with selected_pair.
+	deadline := time.Now().Add(3 * time.Second)
+	var gotPair string
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		for _, ev := range telemetryEvents {
+			if p, _ := ev["selected_pair"].(string); p != "" {
+				gotPair = p
+			}
+		}
+		mu.Unlock()
+		if gotPair != "" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Logf("sfu candidates sent: %v", cands)
+	t.Logf("selected_pair reported: %q", gotPair)
+	if gotPair == "" {
+		t.Fatalf("expected non-empty selected_pair in sfu.telemetry for audio-only PeerConnection")
 	}
 }

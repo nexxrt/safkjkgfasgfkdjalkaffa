@@ -2010,6 +2010,7 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		}
 		answerSDP, peerCount, err := h.sfu.JoinWithLimit(p.RoomID, c.UserID, c.DeviceID, p.SDP, ch.MaxParticipants)
 		if err != nil {
+			h.log.Warn("sfu join failed", "room_id", p.RoomID, "device_id", c.DeviceID, "err", err)
 			h.SendToDevice(c.DeviceID, "sfu.error", map[string]any{
 				"room_id": p.RoomID,
 				"error":   err.Error(),
