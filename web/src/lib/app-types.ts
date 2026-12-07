@@ -79,6 +79,21 @@ export const SLASH_COMMANDS = [
   { cmd: "/clear", desc: "Очистить поле ввода" },
 ];
 
+export const SLASH_COMMANDS_WITH_ARGS = new Set(["/todo", "/poll", "/task", "/remind", "/silent"]);
+
+export function filterSlashCommands(
+  draft: string,
+  opts: { soundpadEnabled?: boolean; editing?: boolean } = {},
+): Array<{ cmd: string; desc: string }> {
+  if (opts.editing) return [];
+  if (!draft.startsWith("/") || /\s/.test(draft)) return [];
+  const q = draft.toLowerCase();
+  return SLASH_COMMANDS.filter((item) => {
+    if (item.cmd === "/soundpad" && opts.soundpadEnabled === false) return false;
+    return item.cmd.toLowerCase().startsWith(q) || item.cmd.toLowerCase().includes(q.slice(1));
+  });
+}
+
 export const CIPHER_EMOJIS = [
   "🐶","🐱","🐭","🐹","🐰","🦊","🐻","🐼","🐨","🐯","🦁","🐮","🐷","🐸","🐵","🐔",
   "🐧","🐦","🦆","🦅","🦉","🦇","🐺","🐗","🐴","🦄","🐝","🦋","🐌","🐞","🐢","🐍",

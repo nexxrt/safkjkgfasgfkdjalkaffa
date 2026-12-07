@@ -368,8 +368,6 @@ export default function HyperCordPage() {
       setActiveChannelId(channelId);
       chat.setUnreadBelow(0);
       chat.setUnreadByChannel((prev) => ({ ...prev, [channelId]: 0 }));
-      chat.isAtBottomRef.current = true;
-      chat.setIsAtBottom(true);
       auth.bcRef.current?.postMessage({ type: "channel", channelId });
       chat.loadChannelMessages(channelId, 0).catch(() => {});
     },
@@ -586,9 +584,7 @@ export default function HyperCordPage() {
         onVotePoll={(msgId, idx) => void chat.votePoll(msgId, idx)}
         onRetryMessage={outbox.retryOutboxMessage}
         onDeleteFailedMessage={outbox.deleteOutboxMessage}
-        onUploadFile={async (file) => {
-          await chat.uploadEncryptedFile(file);
-        }}
+        onUploadFile={async (file, caption) => chat.uploadEncryptedFile(file, caption)}
         uploadingFile={chat.uploadingFile}
         onDownloadFile={chat.saveFileAs}
         inlineImageUrls={inlineImageUrls}

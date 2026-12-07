@@ -28,6 +28,7 @@ export interface TemplateFilesDialogProps {
   messages: ChatMessage[];
   channels: Channel[];
   members: Member[];
+  selfUserId?: string;
   activeChannelId: string;
   initialChannelFilter?: string | null;
   initialSelectedMessageId?: string | null;
@@ -38,7 +39,7 @@ export interface TemplateFilesDialogProps {
   onLoadAllFiles?: (channelFilter?: string | null) => Promise<ChatMessage[]>;
   onSaveFileAs: (msg: ChatMessage) => Promise<void> | void;
   onJumpToMessage: (msg: ChatMessage) => void;
-  onUploadFile: (file: File) => Promise<void>;
+  onUploadFile: (file: File, caption?: string) => Promise<unknown>;
   onOpenMediaViewer?: (media: { url: string; name: string }) => void;
 }
 
@@ -48,6 +49,7 @@ export function TemplateFilesDialog({
   messages,
   channels,
   members,
+  selfUserId,
   activeChannelId,
   initialChannelFilter,
   initialSelectedMessageId,
@@ -118,7 +120,27 @@ export function TemplateFilesDialog({
   const channelLabel = (channelId: string): string => {
     const ch = channels.find((c) => c.channel_id === channelId);
     if (!ch) return channelId === activeChannelId ? "Текущий чат" : channelId;
-    if (ch.kind === "dm") return `ЛС · ${ch.name}`;
+    if (ch.kind === "dm") {
+      const candidateIds: string[] = [];
+      if (Array.isArray(ch.allowed_users)) candidateIds.push(...ch.allowed_users);
+      if (ch.dm_peer_key) candidateIds.push(...ch.dm_peer_key.split(":").filter(Boolean));
+      const peerId = selfUserId
+        ? candidateIds.find((uid) => uid && uid !== selfUserId)
+        : undefined;
+      const peer = peerId ? members.find((m) => m.user_id === peerId) : undefined;
+      if (peer) {
+        return `ЛС · ${memberDisplayName(peer, peer.username || ch.name)}`;
+      }
+      if (ch.name && ch.name.toLowerCase() !== "dm") {
+        return `ЛС · ${ch.name}`;
+      }
+      const fallbackPeerId = candidateIds.find(Boolean);
+      const fallbackPeer = fallbackPeerId ? members.find((m) => m.user_id === fallbackPeerId) : undefined;
+      if (fallbackPeer) {
+        return `ЛС · ${memberDisplayName(fallbackPeer, fallbackPeer.username || ch.name)}`;
+      }
+      return "ЛС · Личный чат";
+    }
     return `# ${ch.name}`;
   };
 
@@ -191,7 +213,7 @@ export function TemplateFilesDialog({
 
     void (async () => {
       try {
-        const bytes = await onFetchDecryptedFile(selectedFile, isText ? 64 * 1024 : 15 * 1024 * 1024, true);
+        const bytes = await onFetchDecryptedFile(selectedFile, isText ? 64 * 1024 : 15 * 1024 * 1024, false);
         if (cancelled) return;
         if (!bytes) {
           setPreviewState({
@@ -311,7 +333,7 @@ export function TemplateFilesDialog({
                 .filter((c) => c.kind !== "voice")
                 .map((c) => (
                   <option key={c.channel_id} value={c.channel_id}>
-                    {c.kind === "dm" ? `ЛС · ${c.name}` : `# ${c.name}`}
+                    {channelLabel(c.channel_id)}
                   </option>
                 ))}
             </select>
@@ -426,8 +448,11 @@ export function TemplateFilesDialog({
                         {previewState.errorText || "Ошибка загрузки предпросмотра"}
                       </p>
                     )}
-                    <FileTransferBar transfer={selectedTransfer} />
                   </div>
+
+                  {selectedTransfer && selectedTransfer.phase !== "done" && (
+                    <FileTransferBar transfer={selectedTransfer} />
+                  )}
 
                   <p className="file-meta">
                     {formatBytes(selectedFile.file_size)} · {selectedAuthor} ·{" "}

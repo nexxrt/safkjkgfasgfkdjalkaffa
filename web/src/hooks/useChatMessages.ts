@@ -113,6 +113,24 @@ function scrollElementInstant(el: HTMLElement | null, top: number) {
   el.scrollTop = top;
 }
 
+function shouldUseSmoothScroll(): boolean {
+  if (typeof document === "undefined" || typeof window === "undefined") return false;
+  if (document.documentElement.dataset.smoothScroll !== "true") return false;
+  return !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+}
+
+function scrollElementToBottomLive(el: HTMLElement | null) {
+  if (!el) return;
+  const behavior: ScrollBehavior = shouldUseSmoothScroll() ? "smooth" : ("instant" as ScrollBehavior);
+  if (typeof el.scrollTo === "function") {
+    try {
+      el.scrollTo({ top: el.scrollHeight, behavior });
+      return;
+    } catch {}
+  }
+  el.scrollTop = el.scrollHeight;
+}
+
 interface SavedChannelScroll {
   atBottom?: boolean;
   scrollTop?: number;
@@ -211,6 +229,9 @@ export function useChatMessages({
   const lastSentReadSeqRef = useRef<Record<string, number>>({});
   const historyLoadsRef = useRef(new Set<string>());
   const needInitialScrollRef = useRef(true);
+  const prevChannelIdRef = useRef<string>(activeChannelId);
+  const restoringScrollRef = useRef(false);
+  const suppressScrollSaveUntilRef = useRef(0);
   const isAtBottomRef = useRef(true);
   const feedRef = useRef<HTMLDivElement | null>(null);
   const feedContentRef = useRef<HTMLDivElement | null>(null);
@@ -219,12 +240,10 @@ export function useChatMessages({
   const msgRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   useEffect(() => {
-    activeChannelRef.current = activeChannelId;
-    needInitialScrollRef.current = true;
     try {
       if (activeChannelId) localStorage.setItem("hc_last_channel_id", activeChannelId);
     } catch {}
-  }, [activeChannelId, activeChannelRef]);
+  }, [activeChannelId]);
 
   useEffect(() => {
     const content = feedContentRef.current;
@@ -244,39 +263,75 @@ export function useChatMessages({
     (channelId: string) => {
       const feed = feedRef.current;
       if (!feed) return;
+      restoringScrollRef.current = true;
+      // Suppress synthetic scroll events fired by layout/DM CSS grid-template-columns transition (~165ms)
+      suppressScrollSaveUntilRef.current = (typeof performance !== "undefined" ? performance.now() : Date.now()) + 260;
+      const releaseRestore = () => {
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            restoringScrollRef.current = false;
+          });
+        } else {
+          restoringScrollRef.current = false;
+        }
+      };
+
       const saved = readSavedChannelScroll(channelId);
       if (saved && saved.atBottom === false) {
+        let targetTop: number | null = null;
         if (saved.anchorMessageId && msgRefs.current[saved.anchorMessageId]) {
           const node = msgRefs.current[saved.anchorMessageId]!;
-          const targetTop = Math.max(0, node.offsetTop - (saved.anchorOffset || 0));
-          scrollElementInstant(feed, targetTop);
+          const feedRect = feed.getBoundingClientRect();
+          const nodeRect = node.getBoundingClientRect();
+          targetTop = Math.max(0, feed.scrollTop + (nodeRect.top - feedRect.top) - (saved.anchorOffset || 0));
         } else if (typeof saved.scrollTop === "number") {
-          scrollElementInstant(feed, Math.max(0, saved.scrollTop));
+          targetTop = Math.max(0, saved.scrollTop);
         }
-        isAtBottomRef.current = false;
-        setIsAtBottom(false);
-        return;
+        if (targetTop !== null) {
+          const maxScroll = Math.max(0, feed.scrollHeight - feed.clientHeight);
+          const clampedTop = Math.min(targetTop, maxScroll);
+          scrollElementInstant(feed, clampedTop);
+          const nowAtBottom = maxScroll - clampedTop <= 48;
+          isAtBottomRef.current = nowAtBottom;
+          setIsAtBottom(nowAtBottom);
+          if (nowAtBottom) setUnreadBelow(0);
+          releaseRestore();
+          return;
+        }
       }
       scrollElementInstant(feed, feed.scrollHeight);
       isAtBottomRef.current = true;
       setIsAtBottom(true);
       setUnreadBelow(0);
+      releaseRestore();
     },
     [],
   );
 
-  // Use layout effect so channel/DM switch scroll positioning completes BEFORE browser paint (zero top-to-bottom jump!).
+  const activeChannelMsgCount = useMemo(
+    () => messages.reduce((acc, m) => (m.channel_id === activeChannelId ? acc + 1 : acc), 0),
+    [messages, activeChannelId],
+  );
+
+  // Use layout effect so channel/DM switch detection & scroll positioning run synchronously BEFORE browser paint!
   useIsomorphicLayoutEffect(() => {
     if (!session) {
       needInitialScrollRef.current = true;
+      prevChannelIdRef.current = activeChannelId;
       lastSentReadSeqRef.current = {};
       return;
+    }
+    if (prevChannelIdRef.current !== activeChannelId) {
+      prevChannelIdRef.current = activeChannelId;
+      activeChannelRef.current = activeChannelId;
+      needInitialScrollRef.current = true;
+      suppressScrollSaveUntilRef.current = (typeof performance !== "undefined" ? performance.now() : Date.now()) + 260;
     }
     if (needInitialScrollRef.current && !initialLoading && feedRef.current) {
       restoreChannelScrollInstant(activeChannelId);
       needInitialScrollRef.current = false;
     }
-  }, [session, activeChannelId, initialLoading, messages.length, restoreChannelScrollInstant]);
+  }, [session, activeChannelId, activeChannelRef, initialLoading, activeChannelMsgCount, restoreChannelScrollInstant]);
 
   useEffect(() => {
     const vv = typeof window !== "undefined" ? window.visualViewport : null;
@@ -828,7 +883,7 @@ export function useChatMessages({
       }
       outboxDeps.sendOutboxItemOverWs(ws, outboxItem);
       setReplyingTo(null);
-      setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: "smooth" }), 50);
+      setTimeout(() => scrollElementToBottomLive(feedRef.current), 40);
     },
     [
       activeChannelId,
@@ -1603,6 +1658,10 @@ export function useChatMessages({
     const feed = feedRef.current;
     const chId = activeChannelRef.current;
     if (!feed || !chId) return;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (restoringScrollRef.current || now < suppressScrollSaveUntilRef.current) {
+      return;
+    }
     const distFromBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
     const atBottom = distFromBottom <= 48;
     isAtBottomRef.current = atBottom;

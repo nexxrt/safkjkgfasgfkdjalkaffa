@@ -1,11 +1,13 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_CLIENT_SETTINGS, type Channel, type SessionData } from "@/lib/app-types";
+import { DEFAULT_CLIENT_SETTINGS, filterSlashCommands, type Channel, type SessionData } from "@/lib/app-types";
 import type { ChatMessage, Member, UserPermissions } from "@/lib/chat-types";
 import { TemplateWorkspace, type TemplateWorkspaceProps } from "./TemplateWorkspace";
 import { TemplateSettingsDialog } from "./TemplateSettingsDialog";
+import { TemplateFilesDialog } from "./TemplateFilesDialog";
 import { PluginsDialog, type TemplateUIPrefs } from "./TemplateDialogs";
+import { MarkdownMessage } from "@/components/MarkdownMessage";
 import {
   PLUGIN_MODULE_IDS,
   SOUNDPAD_PLUGIN_MANIFEST,
@@ -443,5 +445,79 @@ describe("v2.3.0 Track A regressions (permissions & immutable system call-ended 
       />,
     );
     expect(restrictedMemberHtml).not.toContain('id="plugin-new"');
+  });
+
+  it("filters slash commands accurately and hides /soundpad when Soundpad is unavailable", () => {
+    const all = filterSlashCommands("/", { soundpadEnabled: true });
+    expect(all.length).toBeGreaterThanOrEqual(10);
+    expect(all.some((c) => c.cmd === "/soundpad")).toBe(true);
+    expect(all.some((c) => c.cmd === "/poll")).toBe(true);
+
+    const noSoundpad = filterSlashCommands("/", { soundpadEnabled: false });
+    expect(noSoundpad.some((c) => c.cmd === "/soundpad")).toBe(false);
+
+    const filtered = filterSlashCommands("/po", { soundpadEnabled: true });
+    expect(filtered.map((c) => c.cmd)).toEqual(["/poll"]);
+
+    // Once user adds a space or is editing, autocomplete stays closed
+    expect(filterSlashCommands("/poll Вопрос", { soundpadEnabled: true })).toEqual([]);
+    expect(filterSlashCommands("/", { soundpadEnabled: true, editing: true })).toEqual([]);
+  });
+
+  it("resolves real DM peer name in TemplateFilesDialog and avoids stray done transfer progress bar inside preview box", () => {
+    const fileMsg: ChatMessage = {
+      message_id: "m-file-dm",
+      channel_id: "dm-bob",
+      seq: 10,
+      sender_user_id: "u-bob",
+      sender_device_id: "dev-2",
+      key_epoch: 1,
+      created_at: 1700001000,
+      text: "📎 spec.pdf",
+      file_blob_id: "blob-1",
+      file_name: "spec.pdf",
+      file_size: 4096,
+    };
+    const html = renderToStaticMarkup(
+      <TemplateFilesDialog
+        open={true}
+        onClose={() => {}}
+        messages={[fileMsg]}
+        channels={BASE_CHANNELS}
+        members={BASE_MEMBERS}
+        selfUserId="u-admin"
+        activeChannelId="general"
+        fileTransfers={{
+          "m-file-dm": {
+            id: "m-file-dm",
+            direction: "download",
+            fileName: "spec.pdf",
+            phase: "done",
+            loadedBytes: 4096,
+            totalBytes: 4096,
+            percent: 100,
+          },
+        }}
+        onSaveFileAs={() => {}}
+        onJumpToMessage={() => {}}
+        onUploadFile={async () => true}
+      />,
+    );
+    expect(html).toContain("ЛС · Боб");
+    expect(html).not.toContain("ЛС · dm");
+    // Done transfer must not render a stray progress bar inside .file-preview-box
+    const previewIdx = html.indexOf("file-preview-box");
+    const metaIdx = html.indexOf("file-meta");
+    expect(previewIdx).toBeGreaterThan(-1);
+    expect(metaIdx).toBeGreaterThan(previewIdx);
+    const previewSlice = html.slice(previewIdx, metaIdx);
+    expect(previewSlice).not.toContain("100%");
+  });
+
+  it("renders YouTube preview card cleanly in MarkdownMessage", () => {
+    const html = renderToStaticMarkup(
+      <MarkdownMessage text="https://www.youtube.com/watch?v=dQw4w9WgXcQ" token="tok" />,
+    );
+    expect(html).toContain("https://img.youtube.com/vi/dQw4w9WgXcQ/hqdefault.jpg");
   });
 });

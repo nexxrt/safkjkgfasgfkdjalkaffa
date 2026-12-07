@@ -168,3 +168,23 @@ func TestSystemCallEndedMessageIsImmutableAndSenderless(t *testing.T) {
 		t.Fatalf("expected GET /api/messages to include is_system:true, got %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestReferrerPolicyAllowsYouTubeEmbedsWhileKeepingAPIStrict(t *testing.T) {
+	_, h := newTestServer(t, 10)
+
+	// SPA root sends strict-origin-when-cross-origin so YouTube embeds do not fail with Error 153.
+	recSPA := httptest.NewRecorder()
+	h.ServeHTTP(recSPA, httptest.NewRequest(http.MethodGet, "/", nil))
+	if got := recSPA.Header().Get("Referrer-Policy"); got != "strict-origin-when-cross-origin" {
+		t.Fatalf("SPA Referrer-Policy = %q, want strict-origin-when-cross-origin", got)
+	}
+
+	// API and captcha endpoints keep strict no-referrer.
+	for _, path := range []string{"/api/auth/status", "/captcha"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+			t.Fatalf("%s Referrer-Policy = %q, want no-referrer", path, got)
+		}
+	}
+}

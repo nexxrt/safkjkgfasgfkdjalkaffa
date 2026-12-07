@@ -567,9 +567,16 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
                     setTimeout(() => {
                       const feed = feedRef.current;
                       if (feed) {
+                        const useSmooth =
+                          typeof document !== "undefined" &&
+                          document.documentElement.dataset.smoothScroll === "true" &&
+                          !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
                         if (typeof feed.scrollTo === "function") {
                           try {
-                            feed.scrollTo({ top: feed.scrollHeight, behavior: "instant" as ScrollBehavior });
+                            feed.scrollTo({
+                              top: feed.scrollHeight,
+                              behavior: useSmooth ? "smooth" : ("instant" as ScrollBehavior),
+                            });
                           } catch {
                             feed.scrollTop = feed.scrollHeight;
                           }

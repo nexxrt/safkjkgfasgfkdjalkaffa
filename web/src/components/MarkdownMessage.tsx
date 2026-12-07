@@ -158,8 +158,14 @@ function YouTubePreview({ videoId, url, token }: { videoId: string; url: string;
       {playing ? (
         <iframe
           className="aspect-video w-full"
-          src={`https://www.youtube.com/embed/${videoId}?autoplay=1`}
-          allow="autoplay; encrypted-media; picture-in-picture"
+          src={`https://www.youtube.com/embed/${videoId}?autoplay=1&playsinline=1&rel=0${
+            typeof window !== "undefined" && window.location.origin.startsWith("http")
+              ? `&origin=${encodeURIComponent(window.location.origin)}`
+              : ""
+          }`}
+          title={title || "YouTube"}
+          referrerPolicy="strict-origin-when-cross-origin"
+          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
           allowFullScreen
         />
       ) : (

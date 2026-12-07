@@ -288,7 +288,14 @@ func (s *Server) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer")
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/mcp" || r.URL.Path == "/captcha" || r.URL.Path == "/ws" {
+			// Keep strict no-referrer on API, MCP, WebSocket, and Turnstile captcha endpoints.
+			w.Header().Set("Referrer-Policy", "no-referrer")
+		} else {
+			// YouTube embed requires origin referrer (Error 153 otherwise); strict-origin-when-cross-origin
+			// sends only scheme+host to third-party iframes and never leaks paths or query strings.
+			w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/mcp" {
 			// API responses may contain session credentials, encrypted key bundles,
 			// push metadata, or private account information.
