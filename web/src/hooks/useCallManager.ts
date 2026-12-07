@@ -67,6 +67,7 @@ export interface IncomingCallState {
   video: boolean;
   mediaE2EE: boolean;
   mediaE2EEVersion: number;
+  mediaKeyEpoch?: number;
   requiresE2EEEnable?: boolean;
   replacesActiveCall?: boolean;
 }
@@ -99,6 +100,15 @@ export interface CallAudioDiagnostics {
   remoteAudioLevel: number;
   remoteTrackCount: number;
   e2eeDecryptFailures: number;
+  e2eeEncodeOK?: number;
+  e2eeDecodeOK?: number;
+  e2eeRingSize?: number;
+  e2eeLastError?: string;
+  sfuIceState?: string;
+  sfuSelectedPair?: string;
+  sfuDirectMux?: boolean;
+  sfuRxPackets?: number;
+  sfuForwardedPackets?: number;
 }
 
 export const EMPTY_AUDIO_DIAGNOSTICS: CallAudioDiagnostics = {
@@ -248,12 +258,29 @@ export function useCallManager({
     Record<string, { userId: string; deviceId: string; kind?: string }>
   >({});
   const activeVoiceChannelIdRef = useRef<string | null>(null);
+  const voiceRoomsRef = useRef<VoiceRoomsMap>({});
+  voiceRoomsRef.current = voiceRooms;
   const deafenedRef = useRef(false);
   const localSpeakingRef = useRef(false);
   const voiceKeyEpochRef = useRef(0);
   const activeVoiceMediaKeyRef = useRef<{ epoch: number; key: Uint8Array } | null>(null);
+  const activeP2PMediaKeyEpochRef = useRef<number | null>(null);
   const workerKeyInitializedRef = useRef(false);
   const e2eeDecryptFailuresRef = useRef(0);
+  const e2eeWorkerStatsRef = useRef<{ encodeOK: number; decodeOK: number; ringSize: number; lastError: string }>({
+    encodeOK: 0,
+    decodeOK: 0,
+    ringSize: 0,
+    lastError: "",
+  });
+  const sfuTelemetryRef = useRef<{
+    iceState: string;
+    selectedPair: string;
+    directMux: boolean;
+    rxPackets: number;
+    forwardedPackets: number;
+  } | null>(null);
+  const lastVoiceKeyReqAtRef = useRef<number>(0);
   const rejectedCallIdsRef = useRef<Set<string>>(new Set());
   const fileP2PPcRef = useRef<RTCPeerConnection | null>(null);
   const fileP2PTargetRef = useRef<{ callId: string; userId: string; deviceId: string } | null>(null);
@@ -549,6 +576,8 @@ export function useCallManager({
           (acc, rs) => acc + rs.stream.getAudioTracks().filter((t) => t.readyState === "live").length,
           0,
         );
+        const e2eeSt = e2eeWorkerStatsRef.current;
+        const sfuTel = sfuTelemetryRef.current;
         setAudioDiagnostics({
           localAudioTrack: localAudioState,
           outboundAudioPackets: outAudioPkts,
@@ -557,6 +586,15 @@ export function useCallManager({
           remoteAudioLevel: maxRemoteAudioLevel,
           remoteTrackCount: remoteAudioTracks,
           e2eeDecryptFailures: e2eeDecryptFailuresRef.current,
+          e2eeEncodeOK: e2eeSt.encodeOK,
+          e2eeDecodeOK: e2eeSt.decodeOK,
+          e2eeRingSize: e2eeSt.ringSize,
+          e2eeLastError: e2eeSt.lastError,
+          sfuIceState: sfuTel?.iceState,
+          sfuSelectedPair: sfuTel?.selectedPair,
+          sfuDirectMux: sfuTel?.directMux,
+          sfuRxPackets: sfuTel?.rxPackets,
+          sfuForwardedPackets: sfuTel?.forwardedPackets,
         });
 
         const now = performance.now();
@@ -613,6 +651,9 @@ export function useCallManager({
               ...payload,
               mediaE2EE: mediaE2EEForCallRef.current,
               mediaE2EEVersion: mediaE2EEForCallRef.current ? MEDIA_E2EE_PROTOCOL_VERSION : undefined,
+              mediaKeyEpoch: mediaE2EEForCallRef.current
+                ? activeP2PMediaKeyEpochRef.current ?? epochs[0]
+                : undefined,
             }
           : payload;
       const { blob, nonce } = encryptSignal(rk, cid, sess.deviceId, sigSeqRef.current, signalPayload);
@@ -672,8 +713,12 @@ export function useCallManager({
         activeVoiceMediaKeyRef.current.key.fill(0);
         activeVoiceMediaKeyRef.current = null;
       }
+      activeP2PMediaKeyEpochRef.current = null;
       workerKeyInitializedRef.current = false;
       e2eeDecryptFailuresRef.current = 0;
+      e2eeWorkerStatsRef.current = { encodeOK: 0, decodeOK: 0, ringSize: 0, lastError: "" };
+      sfuTelemetryRef.current = null;
+      lastVoiceKeyReqAtRef.current = 0;
       setAudioDiagnostics(EMPTY_AUDIO_DIAGNOSTICS);
       if (fileP2PPcRef.current) {
         try {
@@ -838,12 +883,62 @@ export function useCallManager({
     }
   }, []);
 
+  const resolveStaticMediaKeyBytes = useCallback((): Uint8Array | null => {
+    const agreedEpoch = activeP2PMediaKeyEpochRef.current;
+    const bundleKeys = sessionRef.current?.bundle?.room_keys;
+    if (agreedEpoch && bundleKeys && bundleKeys[String(agreedEpoch)]) {
+      try {
+        const decoded = b64uDecode(bundleKeys[String(agreedEpoch)]);
+        if (decoded.byteLength === 32) return decoded;
+      } catch {}
+    }
+    if (currentRoomKey?.key && currentRoomKey.key.byteLength === 32) {
+      return currentRoomKey.key;
+    }
+    if (bundleKeys) {
+      const epochs = Object.keys(bundleKeys)
+        .map(Number)
+        .filter((n) => Number.isFinite(n))
+        .sort((a, b) => b - a);
+      for (const ep of epochs) {
+        try {
+          const decoded = b64uDecode(bundleKeys[String(ep)]);
+          if (decoded.byteLength === 32) return decoded;
+        } catch {}
+      }
+    }
+    return null;
+  }, [currentRoomKey, sessionRef]);
+
+  const requestVoiceKeySync = useCallback(
+    (reason: string) => {
+      const cid = activeVoiceChannelIdRef.current;
+      const sess = sessionRef.current;
+      if (!cid || !sess || !mediaE2EEForCallRef.current) return;
+      const now = Date.now();
+      if (now - lastVoiceKeyReqAtRef.current < 2000) return;
+      lastVoiceKeyReqAtRef.current = now;
+      const parts = voiceRoomsRef.current[cid] || [];
+      const e2eeSorted = parts
+        .filter((p) => p.media_e2ee !== false)
+        .map((p) => p.device_id)
+        .sort();
+      const leaderDevId = e2eeSorted[0] && e2eeSorted[0] !== sess.deviceId ? e2eeSorted[0] : "";
+      sendWsEvent(wsRef.current, "voice.key_request", {
+        channel_id: cid,
+        to_device_id: leaderDevId,
+        reason,
+      });
+    },
+    [sessionRef, wsRef],
+  );
+
   const getE2eeWorker = useCallback(() => {
     if (!mediaE2EEForCallRef.current) return null;
     if (typeof window === "undefined") {
       throw new Error("Дополнительное шифрование медиапотока недоступно вне браузера.");
     }
-    const rk = currentRoomKey?.key;
+    const rk = resolveStaticMediaKeyBytes();
     if (!rk || rk.byteLength !== 32) {
       throw new Error("Нет действующего ключа комнаты для шифрования медиапотока.");
     }
@@ -857,7 +952,24 @@ export function useCallManager({
           code?: string;
           requestId?: string;
           fatal?: boolean;
+          encodeOK?: number;
+          decodeOK?: number;
+          ringSize?: number;
+          lastErrorCode?: string;
         };
+        if (message.kind === "stats") {
+          e2eeWorkerStatsRef.current = {
+            encodeOK: Number(message.encodeOK || 0),
+            decodeOK: Number(message.decodeOK || 0),
+            ringSize: Number(message.ringSize || 0),
+            lastError: String(message.lastErrorCode || ""),
+          };
+          return;
+        }
+        if (message.kind === "keySyncNeeded") {
+          requestVoiceKeySync("decrypt_mismatch");
+          return;
+        }
         if (message.requestId && message.requestId !== mediaE2eeKeyRequestIdRef.current) return;
         if (message.kind === "keyReady") {
           if (message.requestId !== mediaE2eeKeyRequestIdRef.current) return;
@@ -940,7 +1052,7 @@ export function useCallManager({
     keyBytes.fill(0);
     workerKeyInitializedRef.current = true;
     return worker;
-  }, [cleanupCall, currentRoomKey, setCallError]);
+  }, [cleanupCall, requestVoiceKeySync, resolveStaticMediaKeyBytes, setCallError]);
 
   const attachMediaE2EE = useCallback(
     (target: RTCRtpSender | RTCRtpReceiver, operation: "encode" | "decode") => {
@@ -981,8 +1093,9 @@ export function useCallManager({
   useEffect(() => {
     const worker = e2eeWorkerRef.current;
     if (!worker || !mediaE2EEForCallRef.current || !currentRoomKey?.key) return;
-    // Never overwrite an active dynamic voice room E2EE key with the static room subkey!
+    // Never overwrite an active dynamic voice room E2EE key OR an explicitly agreed P2P epoch!
     if (sfuRoomIdRef.current && activeVoiceMediaKeyRef.current) return;
+    if (!sfuRoomIdRef.current && activeP2PMediaKeyEpochRef.current !== null) return;
     mediaE2eeKeyReadyRef.current = false;
     mediaE2eeEncodeFrameReadyRef.current = false;
     mediaE2eeDecodeFrameReadyRef.current = false;
@@ -1592,6 +1705,9 @@ export function useCallManager({
       }
 
       mediaE2EEForCallRef.current = effectiveMediaE2EE;
+      activeP2PMediaKeyEpochRef.current = effectiveMediaE2EE
+        ? call.mediaKeyEpoch ?? currentRoomKey?.epoch ?? null
+        : null;
       callBusyRef.current = true;
       const gen = ++callGenRef.current;
       setCallError(null);
@@ -1660,6 +1776,7 @@ export function useCallManager({
       attachMediaE2EE,
       cleanupCall,
       clientSettingsRef,
+      currentRoomKey,
       flushPendingIce,
       initPeerConnection,
       sendEncryptedSignal,
@@ -1719,6 +1836,9 @@ export function useCallManager({
       }
       callBusyRef.current = true;
       mediaE2EEForCallRef.current = clientSettingsRef.current.mediaE2EE;
+      activeP2PMediaKeyEpochRef.current = clientSettingsRef.current.mediaE2EE
+        ? currentRoomKey?.epoch ?? null
+        : null;
       const gen = ++callGenRef.current;
       const cid = safeUUID();
       callIdRef.current = cid;
@@ -2602,6 +2722,10 @@ export function useCallManager({
                 video: Boolean(decMsg.video),
                 mediaE2EE: mediaDecision.enabled,
                 mediaE2EEVersion: mediaDecision.enabled ? MEDIA_E2EE_PROTOCOL_VERSION : 0,
+                mediaKeyEpoch:
+                  typeof decMsg.mediaKeyEpoch === "number" && decMsg.mediaKeyEpoch > 0
+                    ? decMsg.mediaKeyEpoch
+                    : undefined,
                 requiresE2EEEnable: mediaDecision.status === "prompt_enable",
                 replacesActiveCall: hasActiveP2P,
               });
@@ -2637,6 +2761,29 @@ export function useCallManager({
               setCallError("Собеседник подтвердил несовместимый режим дополнительного шифрования медиапотока.");
               cleanupCall(true);
               return;
+            }
+            // If peer answered with a different room-key epoch that we also possess, align our worker key immediately.
+            if (
+              mediaE2EEForCallRef.current &&
+              typeof decMsg.mediaKeyEpoch === "number" &&
+              decMsg.mediaKeyEpoch > 0 &&
+              decMsg.mediaKeyEpoch !== activeP2PMediaKeyEpochRef.current &&
+              sess.bundle.room_keys[String(decMsg.mediaKeyEpoch)]
+            ) {
+              activeP2PMediaKeyEpochRef.current = decMsg.mediaKeyEpoch;
+              const worker = e2eeWorkerRef.current;
+              if (worker) {
+                try {
+                  const agreedRk = b64uDecode(sess.bundle.room_keys[String(decMsg.mediaKeyEpoch)]);
+                  const mediaKey = deriveSubkey(agreedRk, "hc_media_e2ee", MEDIA_E2EE_PROTOCOL_VERSION);
+                  const keyBytes = Array.from(mediaKey);
+                  mediaKey.fill(0);
+                  const requestId = safeUUID();
+                  mediaE2eeKeyRequestIdRef.current = requestId;
+                  worker.postMessage({ kind: "setKey", keyBytes, requestId, graceMs: 8000 });
+                  keyBytes.fill(0);
+                } catch {}
+              }
             }
             if (fromDev) {
               peerDeviceIdRef.current = fromDev;
@@ -2968,12 +3115,77 @@ export function useCallManager({
       kind: "setKey",
       keyBytes,
       requestId,
-      graceMs: revokeOldKeys ? 0 : 5000,
+      graceMs: revokeOldKeys ? 0 : 10000,
       revokeOldKeys,
     });
     keyBytes.fill(0);
     workerKeyInitializedRef.current = true;
   }, []);
+
+  const distributeVoiceKeyToPeers = useCallback(
+    async (
+      cid: string,
+      targets: Array<{ user_id: string; device_id: string }>,
+      revokeOld: boolean,
+      rotateFresh: boolean,
+    ) => {
+      const sess = sessionRef.current;
+      if (!sess || !mediaE2EEForCallRef.current || activeVoiceChannelIdRef.current !== cid) return;
+
+      let keyToSend: Uint8Array;
+      let epochToSend: number;
+      if (rotateFresh || !activeVoiceMediaKeyRef.current) {
+        // Strictly monotonic epoch (unix seconds floor, bumped if already >= now) prevents
+        // leader-change epoch rollback (e.g., newcomer starting at epoch 1 being dropped by peers at epoch >= 1).
+        const nextEpoch = Math.max(voiceKeyEpochRef.current + 1, Math.floor(Date.now() / 1000));
+        voiceKeyEpochRef.current = nextEpoch;
+        keyToSend = randomBytes(32);
+        epochToSend = nextEpoch;
+        applyDynamicVoiceMediaKey(keyToSend, revokeOld, nextEpoch);
+      } else {
+        keyToSend = new Uint8Array(activeVoiceMediaKeyRef.current.key);
+        epochToSend = activeVoiceMediaKeyRef.current.epoch;
+      }
+
+      try {
+        const recipients = targets.filter((p) => p.device_id !== sess.deviceId);
+        if (recipients.length === 0) return;
+
+        let membersList: Member[] = membersRef?.current || [];
+        const missingAnyKey = recipients.some(
+          (p) => !membersList.find((m) => m.user_id === p.user_id)?.identity_pubkey,
+        );
+        if (missingAnyKey) {
+          try {
+            const res = (await apiFetch("/api/room/members")) as { members?: Member[] };
+            if (Array.isArray(res?.members) && res.members.length > 0) {
+              membersList = res.members;
+            }
+          } catch {}
+        }
+        if (activeVoiceChannelIdRef.current !== cid) return;
+
+        for (const p of recipients) {
+          const peerMember = membersList.find((m) => m.user_id === p.user_id);
+          if (!peerMember?.identity_pubkey) continue;
+          try {
+            const sealed = sealRoomKey(keyToSend, b64uDecode(peerMember.identity_pubkey));
+            sendWsEvent(wsRef.current, "voice.key_dist", {
+              channel_id: cid,
+              to_device_id: p.device_id,
+              epoch: epochToSend,
+              sealed_key: sealed,
+              nonce: "",
+              revoke_old_keys: revokeOld,
+            });
+          } catch {}
+        }
+      } finally {
+        keyToSend.fill(0);
+      }
+    },
+    [apiFetch, applyDynamicVoiceMediaKey, membersRef, sessionRef, wsRef],
+  );
 
   const joinSfuRoom = useCallback(
     async (channelId: string, video = false, asVoiceChannel = false) => {
@@ -2999,6 +3211,7 @@ export function useCallManager({
       const roomId = buildSfuRoomId(channelId);
       callBusyRef.current = true;
       mediaE2EEForCallRef.current = clientSettingsRef.current.mediaE2EE;
+      activeP2PMediaKeyEpochRef.current = null;
       const gen = ++callGenRef.current;
       sfuRoomIdRef.current = roomId;
       sfuPendingIceRef.current = [];
@@ -3171,7 +3384,8 @@ export function useCallManager({
         // Dynamic Media E2EE v4 key rotation whenever membership changes in our active voice room.
         if (cid === activeVoiceChannelIdRef.current && mediaE2EEForCallRef.current) {
           const sess = sessionRef.current;
-          const nextDevs = new Set(parts.map((p) => p.device_id));
+          const e2eeParts = parts.filter((p) => p.media_e2ee !== false);
+          const nextDevs = new Set(e2eeParts.map((p) => p.device_id));
           const prevDevs = voiceMemberDevicesRef.current;
           let removedAny = false;
           let addedAny = false;
@@ -3183,30 +3397,25 @@ export function useCallManager({
           });
           voiceMemberDevicesRef.current = nextDevs;
 
-          if (sess && (removedAny || addedAny) && parts.length >= 2) {
-            const sortedDevs = parts.map((p) => p.device_id).sort();
-            if (sortedDevs[0] === sess.deviceId) {
-              const nextEpoch = ++voiceKeyEpochRef.current;
+          if (sess) {
+            if (removedAny && e2eeParts.length === 1 && e2eeParts[0].device_id === sess.deviceId) {
+              // Immediately revoke the old session key when all other peers have left.
+              const nextEpoch = Math.max(voiceKeyEpochRef.current + 1, Math.floor(Date.now() / 1000));
+              voiceKeyEpochRef.current = nextEpoch;
               const freshKey = randomBytes(32);
-              applyDynamicVoiceMediaKey(freshKey, removedAny, nextEpoch);
-              const membersList = membersRef?.current || [];
-              for (const p of parts) {
-                if (p.device_id === sess.deviceId) continue;
-                const peerMember = membersList.find((m) => m.user_id === p.user_id);
-                if (!peerMember?.identity_pubkey) continue;
-                try {
-                  const sealed = sealRoomKey(freshKey, b64uDecode(peerMember.identity_pubkey));
-                  sendWsEvent(wsRef.current, "voice.key_dist", {
-                    channel_id: cid,
-                    to_device_id: p.device_id,
-                    epoch: nextEpoch,
-                    sealed_key: sealed,
-                    nonce: "",
-                    revoke_old_keys: removedAny,
-                  });
-                } catch {}
-              }
+              applyDynamicVoiceMediaKey(freshKey, true, nextEpoch);
               freshKey.fill(0);
+            } else if (e2eeParts.length >= 2) {
+              const sortedDevs = e2eeParts.map((p) => p.device_id).sort();
+              if (sortedDevs[0] === sess.deviceId) {
+                if (removedAny || addedAny || !activeVoiceMediaKeyRef.current) {
+                  void distributeVoiceKeyToPeers(cid, e2eeParts, removedAny, true);
+                }
+              } else if (!activeVoiceMediaKeyRef.current) {
+                // Non-leader newcomer: actively request the current dynamic key from the E2EE leader
+                // so late joiners never get stuck on the static room subkey.
+                requestVoiceKeySync("join_sync");
+              }
             }
           }
         }
@@ -3229,13 +3438,40 @@ export function useCallManager({
         return;
       }
 
+      if (eventType === "voice.key_request") {
+        const cid = String(payload.channel_id || "");
+        const fromUserId = String(payload.from_user_id || "");
+        const fromDevId = String(payload.from_device_id || "");
+        const sess = sessionRef.current;
+        if (!sess || !mediaE2EEForCallRef.current || cid !== activeVoiceChannelIdRef.current || !fromDevId || fromDevId === sess.deviceId) {
+          return;
+        }
+        const roomParts = (voiceRoomsRef.current[cid] || []).filter((p) => p.media_e2ee !== false);
+        const sortedDevs = roomParts.map((p) => p.device_id).sort();
+        if (sortedDevs.length === 0 || sortedDevs[0] === sess.deviceId) {
+          void distributeVoiceKeyToPeers(
+            cid,
+            [{ user_id: fromUserId, device_id: fromDevId }],
+            false,
+            !activeVoiceMediaKeyRef.current,
+          );
+        }
+        return;
+      }
+
       if (eventType === "voice.key_dist") {
         const cid = String(payload.channel_id || "");
         const sealedKey = String(payload.sealed_key || "");
         const epoch = Number(payload.epoch || 0);
         const revokeOld = Boolean(payload.revoke_old_keys);
         const sess = sessionRef.current;
-        if (!sess || cid !== activeVoiceChannelIdRef.current || !sealedKey || epoch <= voiceKeyEpochRef.current) {
+        if (!sess || cid !== activeVoiceChannelIdRef.current || !sealedKey || epoch <= 0) {
+          return;
+        }
+        if (epoch < voiceKeyEpochRef.current) {
+          return;
+        }
+        if (epoch === voiceKeyEpochRef.current && activeVoiceMediaKeyRef.current) {
           return;
         }
         try {
@@ -3275,11 +3511,11 @@ export function useCallManager({
       applyDynamicVoiceMediaKey,
       cleanupCall,
       closeGroupP2PFileChannel,
-      membersRef,
+      distributeVoiceKeyToPeers,
+      requestVoiceKeySync,
       sessionRef,
       setCallError,
       showVoiceNotice,
-      wsRef,
     ],
   );
 
@@ -3379,6 +3615,16 @@ export function useCallManager({
     (eventType: string, payload: Record<string, unknown>) => {
       const roomId = String(payload.room_id || "");
       if (!roomId || roomId !== sfuRoomIdRef.current) return;
+      if (eventType === "sfu.telemetry") {
+        sfuTelemetryRef.current = {
+          iceState: String(payload.ice_state || ""),
+          selectedPair: String(payload.selected_pair || ""),
+          directMux: Boolean(payload.direct_mux),
+          rxPackets: Number(payload.rx_packets || 0),
+          forwardedPackets: Number(payload.forwarded_packets || 0),
+        };
+        return;
+      }
       if (eventType === "sfu.track_meta") {
         const streamId = String(payload.stream_id || "");
         const userId = String(payload.user_id || "");

@@ -396,7 +396,7 @@ func (h *Hub) handleVoiceState(c *Client, muted, deafened, speaking, camOn, scre
 
 // handleVoiceKeyDist relays an E2EE media key distribution packet strictly between two
 // devices currently joined to the exact same voice channel.
-func (h *Hub) handleVoiceKeyDist(c *Client, channelID, toDeviceID string, epoch int, sealedKey, nonce string, revokeOld bool) {
+func (h *Hub) handleVoiceKeyDist(c *Client, channelID, toDeviceID string, epoch int64, sealedKey, nonce string, revokeOld bool) {
 	if c == nil || c.isMCPClient() || channelID == "" || toDeviceID == "" || epoch <= 0 || sealedKey == "" || len(sealedKey) > 8192 || len(nonce) > 256 {
 		return
 	}
@@ -416,6 +416,42 @@ func (h *Hub) handleVoiceKeyDist(c *Client, channelID, toDeviceID string, epoch 
 		"nonce":           nonce,
 		"revoke_old_keys": revokeOld,
 	})
+}
+
+// handleVoiceKeyRequest relays a pull-sync request for the current dynamic voice E2EE media key
+// strictly to peers currently joined to the same voice channel.
+func (h *Hub) handleVoiceKeyRequest(c *Client, channelID, toDeviceID, reason string) {
+	if c == nil || c.isMCPClient() || channelID == "" || len(reason) > 64 {
+		return
+	}
+	h.mu.RLock()
+	senderRoom := h.voiceDeviceRoom[c.DeviceID]
+	if senderRoom != channelID {
+		h.mu.RUnlock()
+		return
+	}
+	var recipients []string
+	if toDeviceID != "" {
+		if toDeviceID != c.DeviceID && h.voiceDeviceRoom[toDeviceID] == channelID {
+			recipients = []string{toDeviceID}
+		}
+	} else {
+		for devID := range h.voiceRooms[channelID] {
+			if devID != c.DeviceID {
+				recipients = append(recipients, devID)
+			}
+		}
+	}
+	h.mu.RUnlock()
+	payload := map[string]any{
+		"channel_id":     channelID,
+		"from_user_id":   c.UserID,
+		"from_device_id": c.DeviceID,
+		"reason":         reason,
+	}
+	for _, devID := range recipients {
+		h.SendToDevice(devID, "voice.key_request", payload)
+	}
 }
 
 // EvictVoiceChannel removes all participants and closes all SFU sessions for a deleted voice channel.

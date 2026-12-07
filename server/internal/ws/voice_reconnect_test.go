@@ -224,3 +224,57 @@ func TestCallClaimedRelaysOnlyToOtherDevicesOfSameUser(t *testing.T) {
 		t.Fatalf("other user must not receive call.claimed: %+v", evDev3)
 	}
 }
+
+func TestVoiceKeyRequestRelaysStrictlyWithinVoiceChannel(t *testing.T) {
+	hub, _ := openVoiceTestHub(t)
+	leader := &Client{UserID: "u1", DeviceID: "dev-a", Role: "member", Send: make(chan []byte, 32)}
+	joiner := &Client{UserID: "u2", DeviceID: "dev-b", Role: "member", Send: make(chan []byte, 32)}
+	outsider := &Client{UserID: "u3", DeviceID: "dev-c", Role: "member", Send: make(chan []byte, 32)}
+
+	hub.mu.Lock()
+	hub.clients["dev-a"] = leader
+	hub.clients["dev-b"] = joiner
+	hub.clients["dev-c"] = outsider
+	hub.mu.Unlock()
+	defer hub.unregister(leader)
+	defer hub.unregister(joiner)
+	defer hub.unregister(outsider)
+
+	hub.handleVoiceJoin(leader, "voice-1", false, false, false, false, true)
+	hub.handleVoiceJoin(joiner, "voice-1", false, false, false, false, true)
+	_ = drainClientEvents(leader)
+	_ = drainClientEvents(joiner)
+	_ = drainClientEvents(outsider)
+
+	// Co-member request reaches leader, never outsider or sender.
+	reqPayload, _ := json.Marshal(map[string]any{
+		"channel_id":   "voice-1",
+		"to_device_id": "dev-a",
+		"reason":       "decrypt_mismatch",
+	})
+	hub.handleMessage(joiner, Envelope{Type: "voice.key_request", Payload: reqPayload})
+
+	evLeader := drainClientEvents(leader)
+	found := false
+	for _, ev := range evLeader {
+		if ev.Type == "voice.key_request" {
+			var p map[string]any
+			_ = json.Unmarshal(ev.Payload, &p)
+			if p["from_device_id"] == "dev-b" && p["reason"] == "decrypt_mismatch" {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected voice.key_request on leader, got %+v", evLeader)
+	}
+	if evOut := drainClientEvents(outsider); len(evOut) != 0 {
+		t.Fatalf("outsider must not receive voice.key_request: %+v", evOut)
+	}
+
+	// Outsider cannot request keys for a channel it is not joined to.
+	hub.handleMessage(outsider, Envelope{Type: "voice.key_request", Payload: reqPayload})
+	if evLeader2 := drainClientEvents(leader); len(evLeader2) != 0 {
+		t.Fatalf("outsider voice.key_request must be rejected: %+v", evLeader2)
+	}
+}

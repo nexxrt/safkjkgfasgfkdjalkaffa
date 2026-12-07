@@ -1970,13 +1970,23 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		var p struct {
 			ChannelID     string `json:"channel_id"`
 			ToDeviceID    string `json:"to_device_id"`
-			Epoch         int    `json:"epoch"`
+			Epoch         int64  `json:"epoch"`
 			SealedKey     string `json:"sealed_key"`
 			Nonce         string `json:"nonce"`
 			RevokeOldKeys bool   `json:"revoke_old_keys"`
 		}
 		if err := json.Unmarshal(env.Payload, &p); err == nil {
 			h.handleVoiceKeyDist(c, p.ChannelID, p.ToDeviceID, p.Epoch, p.SealedKey, p.Nonce, p.RevokeOldKeys)
+		}
+
+	case "voice.key_request":
+		var p struct {
+			ChannelID  string `json:"channel_id"`
+			ToDeviceID string `json:"to_device_id"`
+			Reason     string `json:"reason"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err == nil {
+			h.handleVoiceKeyRequest(c, p.ChannelID, p.ToDeviceID, p.Reason)
 		}
 
 	case "sfu.join":

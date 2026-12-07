@@ -944,12 +944,14 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
             case "voice.room_update":
             case "voice.speaking":
             case "voice.key_dist":
+            case "voice.key_request":
             case "voice.evicted":
             case "voice.error": {
               wsHandlersRef.current.handleIncomingVoiceEvent?.(env.t, p);
               break;
             }
             case "sfu.track_meta":
+            case "sfu.telemetry":
             case "sfu.evicted":
             case "sfu.rejoin_required": {
               wsHandlersRef.current.handleIncomingSfuEvent?.(env.t, p);
