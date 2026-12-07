@@ -18,6 +18,8 @@ The two required merge checks are:
 
 These are the explicit job names in the workflows; keep them unique and unchanged when configuring the ruleset.
 
+The Web job also runs the Stage 0 architecture import guard and its negative tests after `npm ci`; existing exceptions are pinned in `scripts/architecture/legacy-imports.json` and may only shrink on subsequent PRs. See [architecture boundaries](ARCHITECTURE_BOUNDARIES.md#6-stage-0-automated-import-guard).
+
 ## Canonical version and release artifacts
 
 The root `VERSION` file is the only product-version source. `.release-please-manifest.json` is Release Please's last-released-version cursor and must always match `VERSION`; `scripts/version.py check` enforces this. The current prepared version is `1.1.0`; it is **not a published SemVer release**. There are no stable `vMAJOR.MINOR.PATCH` tags/releases yet. The Release Please bootstrap SHA is the current pre-automation `main` commit `512136478db4daf18187bb25293fc8a4c2f95830`, so old history is not accidentally included in the first automated changelog.
