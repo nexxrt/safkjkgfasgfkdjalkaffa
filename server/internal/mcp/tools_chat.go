@@ -206,15 +206,9 @@ func (s *Server) registerChatTools() {
 			var msgs []store.Message
 			var hasMore bool
 			if hasAfter && afterSeq >= 0 && beforeSeq == 0 {
-				allAfter, err := s.store.ListMessagesAfterForUser(actor.UserID, actor.Role, afterSeq, limit)
+				msgs, hasMore, err = s.store.ListMessagesAfterChannelForUser(channelID, actor.UserID, actor.Role, afterSeq, limit)
 				if err != nil {
 					return nil, err
-				}
-				msgs = make([]store.Message, 0, len(allAfter))
-				for _, m := range allAfter {
-					if m.ChannelID == channelID {
-						msgs = append(msgs, m)
-					}
 				}
 			} else {
 				msgs, hasMore, err = s.store.ListMessagesBeforeForUser(channelID, actor.UserID, actor.Role, beforeSeq, limit)
@@ -278,7 +272,7 @@ func (s *Server) registerChatTools() {
 			"properties": map[string]any{},
 		},
 		Handler: func(ctx context.Context, actor *Actor, args map[string]any) (any, error) {
-			keys, keyScope := s.loadActorRoomKeys(actor)
+			keys, keyScope, _ := s.loadActorRoomKeys(actor)
 			if keys == nil {
 				keys = []store.RoomKey{}
 			}
@@ -663,8 +657,19 @@ func (s *Server) sendMessageAs(actor *Actor, senderUserID, defaultDeviceID, send
 	}
 	if !hasDev || deviceID == "" {
 		deviceID = defaultDeviceID
-	} else if !validSafeID(deviceID) {
-		return nil, fmt.Errorf("%w: invalid sender_device_id", errInvalidParams)
+	} else {
+		if !validSafeID(deviceID) {
+			return nil, fmt.Errorf("%w: invalid sender_device_id", errInvalidParams)
+		}
+		if deviceID != defaultDeviceID {
+			if actor.BotID != "" || senderRole == "bot" {
+				return nil, fmt.Errorf("%w: bots must use their assigned device_id", errForbidden)
+			}
+			dev, devErr := s.store.GetDevice(deviceID)
+			if devErr != nil || dev.Revoked || dev.UserID != senderUserID {
+				return nil, fmt.Errorf("%w: sender_device_id does not belong to an active device of the acting user", errForbidden)
+			}
+		}
 	}
 
 	ct, err := reqString(args, "ciphertext")

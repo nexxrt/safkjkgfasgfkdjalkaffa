@@ -175,7 +175,14 @@ func (s *Server) authenticateKey(rawKey string) (*Actor, error) {
 	}
 
 	if s.cfg.MCPBootstrapKeyValid() && auth.ConstantTimeEqual(rawKey, s.cfg.MCPBootstrapKey) {
-		return s.bootstrapActor(), nil
+		actor := s.bootstrapActor()
+		if s.log != nil {
+			s.log.Warn("mcp.bootstrap_key_used",
+				"actor_user_id", actor.UserID,
+				"initialized", actor.UserID != "mcp-bootstrap-admin",
+			)
+		}
+		return actor, nil
 	}
 
 	keyHash := auth.HashString(rawKey)

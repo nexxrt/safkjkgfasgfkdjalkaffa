@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -34,6 +35,7 @@ const (
 	codeInvalidParams  = -32602
 	codeInternalError  = -32603
 	codeForbidden      = -32003
+	codeModuleDisabled = -32004
 )
 
 // Request represents an incoming JSON-RPC 2.0 request or notification.
@@ -65,6 +67,7 @@ type toolHandler func(ctx context.Context, actor *Actor, args map[string]any) (a
 type ToolDef struct {
 	Name          string
 	Description   string
+	ModuleID      string // Owning HyperCord module ID (empty = Core)
 	RequiredScope string
 	AdminOnly     bool
 	InputSchema   map[string]any
@@ -85,8 +88,31 @@ type Server struct {
 	log           *slog.Logger
 	startedAt     time.Time
 	originAllowed func(*http.Request, string) bool
+	moduleMu      sync.RWMutex
+	moduleEnabled func(string) bool
 	tools         map[string]ToolDef
 	toolOrder     []string
+}
+
+// SetModuleEnabledChecker binds HyperCord's module registry state check so disabled modules
+// are atomically hidden from tools/list and rejected by tools/call.
+func (s *Server) SetModuleEnabledChecker(fn func(string) bool) {
+	s.moduleMu.Lock()
+	s.moduleEnabled = fn
+	s.moduleMu.Unlock()
+}
+
+func (s *Server) isModuleEnabled(moduleID string) bool {
+	if moduleID == "" {
+		return true
+	}
+	s.moduleMu.RLock()
+	fn := s.moduleEnabled
+	s.moduleMu.RUnlock()
+	if fn == nil {
+		return true
+	}
+	return fn(moduleID)
 }
 
 // NewServer constructs an MCP Server wired to HyperCord's store, auth manager, and WebSocket hub.
@@ -140,7 +166,7 @@ func (s *Server) registerSelfTools() {
 			if allowedChans == nil {
 				allowedChans = []string{}
 			}
-			keys, keyScope := s.loadActorRoomKeys(actor)
+			keys, keyScope, keyProvisioned := s.loadActorRoomKeys(actor)
 			epochs := make([]int, 0, len(keys))
 			latestEpoch := 0
 			for _, rk := range keys {
@@ -160,7 +186,7 @@ func (s *Server) registerSelfTools() {
 				"is_bootstrap":     actor.IsBootstrap,
 				"scopes":           scopes,
 				"allowed_channels": allowedChans,
-				"e2ee_ready":       len(epochs) > 0,
+				"e2ee_ready":       keyProvisioned && len(epochs) > 0,
 				"e2ee_key_scope":   keyScope,
 				"e2ee_epochs":      epochs,
 				"latest_epoch":     latestEpoch,
@@ -201,25 +227,41 @@ func (s *Server) registerSelfTools() {
 	})
 }
 
-func (s *Server) loadActorRoomKeys(actor *Actor) ([]store.RoomKey, string) {
+func (s *Server) loadActorRoomKeys(actor *Actor) ([]store.RoomKey, string, bool) {
 	if actor == nil || s.store == nil {
-		return nil, "none"
+		return nil, "none", false
 	}
-	if actor.BotID == "" && actor.KeyID != "" && actor.KeyID != "bootstrap" {
-		if k, err := s.store.GetMCPAPIKeyByID(actor.KeyID); err == nil && len(k.E2EEPubkey) > 0 {
-			// Key has its own dedicated E2EE X25519 keypair: NEVER fall back to owner's user keys,
-			// which are sealed to the owner's personal identity_pubkey and unsealable by this MCP key.
+	if actor.KeyID == "bootstrap" {
+		return nil, "none", false
+	}
+	if actor.BotID != "" {
+		bot, err := s.store.GetBot(actor.BotID)
+		if err != nil || !bot.HasClientE2EEKey || len(bot.IdentityPubkey) != 32 {
+			return nil, "none", false
+		}
+		botRooms, err := s.store.GetRoomKeysForUser(actor.UserID)
+		if err != nil || len(botRooms) == 0 {
+			return nil, "none", false
+		}
+		return botRooms, "user", true
+	}
+	if actor.KeyID != "" {
+		k, err := s.store.GetMCPAPIKeyByID(actor.KeyID)
+		if err == nil && len(k.E2EEPubkey) == 32 {
+			// Key has its own client-generated 32-byte X25519 keypair: NEVER fall back to owner's user keys.
 			keyRooms, _ := s.store.GetMCPKeyRoomKeys(actor.KeyID)
-			return keyRooms, "mcp_key"
+			return keyRooms, "mcp_key", true
 		}
-		if keyRooms, err := s.store.GetMCPKeyRoomKeys(actor.KeyID); err == nil && len(keyRooms) > 0 {
-			return keyRooms, "mcp_key"
+		// Non-E2EE MCP key has no key-scoped pubkey: never return orphan mcp_key_room_keys
+		// and never claim e2ee_ready=true; still return the human owner's own room_keys for
+		// explicit HYPERCORD_IDENTITY_SEED unsealing in room_keys_list.
+		if u, uErr := s.store.GetUserByID(actor.UserID); uErr == nil && !u.IsBot && len(u.IdentityPubkey) == 32 {
+			if userRooms, err := s.store.GetRoomKeysForUser(actor.UserID); err == nil && len(userRooms) > 0 {
+				return userRooms, "user", false
+			}
 		}
 	}
-	if userRooms, err := s.store.GetRoomKeysForUser(actor.UserID); err == nil && len(userRooms) > 0 {
-		return userRooms, "user"
-	}
-	return nil, "none"
+	return nil, "none", false
 }
 
 func sortStrings(items []string) {
@@ -239,6 +281,9 @@ func (s *Server) registerTool(def ToolDef) {
 
 func (s *Server) toolPermitted(actor *Actor, def ToolDef) bool {
 	if actor == nil {
+		return false
+	}
+	if def.ModuleID != "" && !s.isModuleEnabled(def.ModuleID) {
 		return false
 	}
 	if def.AdminOnly && !actor.IsAdmin() {
@@ -340,6 +385,14 @@ func (s *Server) HandleRPC(ctx context.Context, actor *Actor, req Request, clien
 				JSONRPC: "2.0",
 				ID:      normalizeRPCID(req.ID),
 				Error:   &RPCError{Code: codeMethodNotFound, Message: fmt.Sprintf("unknown tool: %s", params.Name)},
+			}
+		}
+		if def.ModuleID != "" && !s.isModuleEnabled(def.ModuleID) {
+			s.audit(actor, params.Name, "module_disabled", clientIP)
+			return &Response{
+				JSONRPC: "2.0",
+				ID:      normalizeRPCID(req.ID),
+				Error:   &RPCError{Code: codeModuleDisabled, Message: fmt.Sprintf("module %q is disabled", def.ModuleID)},
 			}
 		}
 		if !s.toolPermitted(actor, def) {

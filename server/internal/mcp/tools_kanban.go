@@ -66,6 +66,7 @@ func (s *Server) resolveAssigneeRef(raw string) (string, error) {
 func (s *Server) registerKanbanTools() {
 	s.registerTool(ToolDef{
 		Name:          "kanban_list_tasks",
+		ModuleID:      "builtin.kanban",
 		Description:   "List Kanban tasks with optional filters by column, priority, assignee, or text search",
 		RequiredScope: ScopeKanbanRead,
 		InputSchema: map[string]any{
@@ -169,6 +170,7 @@ func (s *Server) registerKanbanTools() {
 
 	s.registerTool(ToolDef{
 		Name:          "kanban_get_task",
+		ModuleID:      "builtin.kanban",
 		Description:   "Get a single Kanban task by task_id",
 		RequiredScope: ScopeKanbanRead,
 		InputSchema: map[string]any{
@@ -193,6 +195,7 @@ func (s *Server) registerKanbanTools() {
 
 	s.registerTool(ToolDef{
 		Name:          "kanban_create_task",
+		ModuleID:      "builtin.kanban",
 		Description:   "Create a new Kanban task and broadcast the update to connected clients",
 		RequiredScope: ScopeKanbanWrite,
 		InputSchema: map[string]any{
@@ -292,6 +295,7 @@ func (s *Server) registerKanbanTools() {
 
 	s.registerTool(ToolDef{
 		Name:          "kanban_update_task",
+		ModuleID:      "builtin.kanban",
 		Description:   "Partially update an existing Kanban task and broadcast the update",
 		RequiredScope: ScopeKanbanWrite,
 		InputSchema: map[string]any{
@@ -392,6 +396,7 @@ func (s *Server) registerKanbanTools() {
 
 	s.registerTool(ToolDef{
 		Name:          "kanban_move_task",
+		ModuleID:      "builtin.kanban",
 		Description:   "Move a Kanban task to a target column and optional position",
 		RequiredScope: ScopeKanbanWrite,
 		InputSchema: map[string]any{
@@ -441,6 +446,7 @@ func (s *Server) registerKanbanTools() {
 
 	s.registerTool(ToolDef{
 		Name:          "kanban_assign_task",
+		ModuleID:      "builtin.kanban",
 		Description:   "Assign or unassign a Kanban task by user_id or username",
 		RequiredScope: ScopeKanbanWrite,
 		InputSchema: map[string]any{
@@ -502,6 +508,7 @@ func (s *Server) registerKanbanTools() {
 
 	s.registerTool(ToolDef{
 		Name:          "kanban_delete_task",
+		ModuleID:      "builtin.kanban",
 		Description:   "Delete a Kanban task by task_id and broadcast deletion",
 		RequiredScope: ScopeKanbanWrite,
 		InputSchema: map[string]any{
@@ -531,6 +538,7 @@ func (s *Server) registerKanbanTools() {
 
 	s.registerTool(ToolDef{
 		Name:          "kanban_list_events",
+		ModuleID:      "builtin.kanban",
 		Description:   "List Kanban audit events newer than after_id for history bots and automation",
 		RequiredScope: ScopeKanbanRead,
 		InputSchema: map[string]any{

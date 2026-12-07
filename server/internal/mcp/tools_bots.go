@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -86,7 +85,7 @@ func (s *Server) CreateBot(ownerUserID string, p CreateBotParams) (store.Bot, st
 	if err != nil {
 		return store.Bot{}, "", err
 	}
-	var idPub []byte
+	idPub := []byte{}
 	hasClientE2EEKey := false
 	if strings.TrimSpace(p.IdentityPubkey) != "" {
 		idPub, err = decodeB64Any(strings.TrimSpace(p.IdentityPubkey))
@@ -94,12 +93,6 @@ func (s *Server) CreateBot(ownerUserID string, p CreateBotParams) (store.Bot, st
 			return store.Bot{}, "", fmt.Errorf("%w: identity_pubkey must decode to 32 bytes", errInvalidParams)
 		}
 		hasClientE2EEKey = true
-	} else {
-		priv, err := ecdh.X25519().GenerateKey(rand.Reader)
-		if err != nil {
-			return store.Bot{}, "", err
-		}
-		idPub = priv.PublicKey().Bytes()
 	}
 
 	rawKey, prefix, hash, err := auth.NewMCPAPIKey()
@@ -349,6 +342,7 @@ func (s *Server) registerBotTools() {
 				"enabled":          map[string]any{"type": "boolean"},
 				"allowed_channels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"scopes":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"identity_pubkey":  map[string]any{"type": "string"},
 			},
 		},
 		Handler: func(ctx context.Context, actor *Actor, args map[string]any) (any, error) {
@@ -399,6 +393,15 @@ func (s *Server) registerBotTools() {
 					return nil, fmt.Errorf("%w: %v", errInvalidParams, err)
 				}
 				patch.Scopes = &resolved
+			}
+			if v, has, err := optString(args, "identity_pubkey"); err != nil {
+				return nil, err
+			} else if has {
+				pub, err := decodeB64Any(strings.TrimSpace(v))
+				if err != nil || len(pub) != 32 {
+					return nil, fmt.Errorf("%w: identity_pubkey must decode to 32 bytes", errInvalidParams)
+				}
+				patch.IdentityPubkey = &pub
 			}
 
 			updated, err := s.store.UpdateBot(botID, patch, time.Now().Unix())
@@ -564,6 +567,9 @@ func (s *Server) registerBotTools() {
 			bot, err := s.store.GetBot(botID)
 			if err != nil {
 				return nil, err
+			}
+			if !bot.HasClientE2EEKey || len(bot.IdentityPubkey) != 32 {
+				return nil, fmt.Errorf("%w: bot has no client-generated 32-byte E2EE identity_pubkey", errInvalidParams)
 			}
 			rawKeys, ok := args["keys"].([]any)
 			if !ok || len(rawKeys) == 0 {
