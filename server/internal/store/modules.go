@@ -164,9 +164,117 @@ func (s *Store) SetModuleKV(entry modules.KVEntry) error {
 	return err
 }
 
+// SetModuleKVWithQuota enforces both per-module key count and aggregate byte budget atomically
+// inside a single SQLite transaction, accounting for existing-key byte delta on update.
+func (s *Store) SetModuleKVWithQuota(entry modules.KVEntry, maxKeys int, maxTotalBytes int64) error {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingBytes int64
+	exists := true
+	err = tx.QueryRow(
+		`SELECT COALESCE(LENGTH(CAST(value_json AS BLOB)), 0)
+		 FROM module_kv WHERE module_id = ? AND scope = ? AND key = ?`,
+		entry.ModuleID, entry.Scope, entry.Key,
+	).Scan(&existingBytes)
+	if errors.Is(err, sql.ErrNoRows) {
+		exists = false
+		existingBytes = 0
+	} else if err != nil {
+		return err
+	}
+
+	var keyCount int
+	var totalBytes int64
+	if err := tx.QueryRow(
+		`SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(value_json AS BLOB))), 0)
+		 FROM module_kv WHERE module_id = ?`,
+		entry.ModuleID,
+	).Scan(&keyCount, &totalBytes); err != nil {
+		return err
+	}
+
+	newBytes := int64(len(entry.Value))
+	if !exists && maxKeys > 0 && keyCount >= maxKeys {
+		return modules.ErrKVQuotaExceeded
+	}
+	projectedBytes := totalBytes - existingBytes + newBytes
+	if maxTotalBytes > 0 && projectedBytes > maxTotalBytes {
+		return modules.ErrKVQuotaExceeded
+	}
+
+	if _, err := tx.Exec(
+		`INSERT INTO module_kv (module_id, scope, key, value_json, updated_by, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(module_id, scope, key) DO UPDATE SET
+		   value_json = excluded.value_json,
+		   updated_by = excluded.updated_by,
+		   updated_at = excluded.updated_at`,
+		entry.ModuleID, entry.Scope, entry.Key, string(entry.Value), entry.UpdatedBy, entry.UpdatedAt,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) DeleteModuleKV(moduleID, scope, key string) error {
 	_, err := s.DB.Exec(`DELETE FROM module_kv WHERE module_id = ? AND scope = ? AND key = ?`, moduleID, scope, key)
 	return err
+}
+
+func (s *Store) SetModuleSecret(moduleID, key, value, updatedBy string, updatedAt int64) error {
+	_, err := s.DB.Exec(
+		`INSERT INTO module_secrets (module_id, key, value, updated_by, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(module_id, key) DO UPDATE SET
+		   value = excluded.value,
+		   updated_by = excluded.updated_by,
+		   updated_at = excluded.updated_at`,
+		moduleID, key, value, updatedBy, updatedAt,
+	)
+	return err
+}
+
+func (s *Store) DeleteModuleSecret(moduleID, key string) error {
+	_, err := s.DB.Exec(`DELETE FROM module_secrets WHERE module_id = ? AND key = ?`, moduleID, key)
+	return err
+}
+
+func (s *Store) ListModuleSecretKeys(moduleID string) ([]string, error) {
+	rows, err := s.DB.Query(`SELECT key FROM module_secrets WHERE module_id = ? ORDER BY key ASC`, moduleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0)
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetModuleSecrets(moduleID string) (map[string]string, error) {
+	rows, err := s.DB.Query(`SELECT key, value FROM module_secrets WHERE module_id = ? ORDER BY key ASC`, moduleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
 }
 
 // GetOrCreateDMChannel returns the canonical private 1-on-1 DM channel between two active users.

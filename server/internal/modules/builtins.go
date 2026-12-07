@@ -45,7 +45,7 @@ func BuiltinManifests() []Manifest {
 				Server: &ServerEntrypoint{
 					Routes:   []string{"/api/whiteboard"},
 					WSEvents: []string{"wb.upsert", "wb.delete", "wb.clear", "wb.cursor", "board.draw", "board.clear"},
-					Actions:  []string{"status"},
+					Actions:  []string{"status", "boards.list", "board.get"},
 				},
 			},
 			SettingsSchema: []SettingField{
@@ -87,7 +87,7 @@ func BuiltinManifests() []Manifest {
 				Server: &ServerEntrypoint{
 					Routes:   []string{"/api/kanban", "/api/kanban/{id}", "/api/kanban/{id}/comments"},
 					WSEvents: []string{"kanban.updated"},
-					Actions:  []string{"status"},
+					Actions:  []string{"status", "tasks.list"},
 				},
 			},
 			SettingsSchema: []SettingField{
@@ -153,7 +153,6 @@ func BuiltinManifests() []Manifest {
 				PermTelemetryRead,
 				PermUIRail,
 				PermUICommandPalette,
-				PermServerRoutes,
 				PermStorageModule,
 			},
 			Entrypoints: Entrypoints{
@@ -164,8 +163,7 @@ func BuiltinManifests() []Manifest {
 					Title:       "Монитор сервера",
 				},
 				Server: &ServerEntrypoint{
-					Routes:  []string{"/api/status", "/api/metrics"},
-					Actions: []string{"status"},
+					Actions: []string{"status", "metrics.snapshot"},
 				},
 			},
 			SettingsSchema: []SettingField{
