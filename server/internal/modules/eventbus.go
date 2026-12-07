@@ -5,14 +5,18 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // Event is a typed envelope exchanged across Core and Modules via the centralized EventBus.
 type Event struct {
+	EventID      string         `json:"event_id,omitempty"`
 	Topic        string         `json:"topic"`
 	SourceModule string         `json:"source_module"` // "core" or module_id
 	ActorUserID  string         `json:"actor_user_id,omitempty"`
 	ChannelID    string         `json:"channel_id,omitempty"`
+	Audience     string         `json:"audience,omitempty"`
 	Timestamp    int64          `json:"timestamp"`
 	Payload      map[string]any `json:"payload,omitempty"`
 }
@@ -90,6 +94,9 @@ func (b *EventBus) UnsubscribeModule(moduleID string) {
 func (b *EventBus) Publish(ev Event) int {
 	if ev.Topic == "" {
 		return 0
+	}
+	if strings.TrimSpace(ev.EventID) == "" {
+		ev.EventID = uuid.NewString()
 	}
 	if ev.Timestamp == 0 {
 		ev.Timestamp = time.Now().Unix()

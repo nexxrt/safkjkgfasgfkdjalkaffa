@@ -1198,24 +1198,32 @@ func (r *Registry) allowModuleEventRate(userID, moduleID string) bool {
 // EmitModuleEvent publishes a permission-, ACL-, audience-, and rate-checked event from a module
 // with default "self" audience (never blind global broadcast).
 func (r *Registry) EmitModuleEvent(moduleID, topic string, payload map[string]any, actor Actor) error {
-	return r.EmitModuleEventWithAudience(moduleID, topic, payload, EventAudience{Scope: "self"}, actor)
+	_, err := r.EmitModuleEventWithOptions(moduleID, topic, payload, EventAudience{Scope: "self"}, "", actor)
+	return err
 }
 
 // EmitModuleEventWithAudience publishes an audience-scoped module event onto the EventBus and authorized WS targets.
 func (r *Registry) EmitModuleEventWithAudience(moduleID, topic string, payload map[string]any, audience EventAudience, actor Actor) error {
+	_, err := r.EmitModuleEventWithOptions(moduleID, topic, payload, audience, "", actor)
+	return err
+}
+
+// EmitModuleEventWithOptions publishes an audience-scoped module event with an optional client correlation event_id
+// and returns the authoritative server-assigned Event envelope.
+func (r *Registry) EmitModuleEventWithOptions(moduleID, topic string, payload map[string]any, audience EventAudience, rawEventID string, actor Actor) (Event, error) {
 	st, err := r.RequirePermission(moduleID, PermEventsEmit)
 	if err != nil {
-		return err
+		return Event{}, err
 	}
 	prefix := "mod." + moduleID + "."
 	if !strings.HasPrefix(topic, prefix) {
-		return fmt.Errorf("%w: module %q may only emit topics prefixed with %q", ErrPermissionDenied, moduleID, prefix)
+		return Event{}, fmt.Errorf("%w: module %q may only emit topics prefixed with %q", ErrPermissionDenied, moduleID, prefix)
 	}
 
 	isAdmin := actor.Role == "admin"
 	allowMemberEmit := st.Manifest.Entrypoints.Server != nil && st.Manifest.Entrypoints.Server.AllowMemberEmit
 	if !isAdmin && !allowMemberEmit {
-		return fmt.Errorf("%w: emitting module events requires admin or explicit module allow_member_emit", ErrPermissionDenied)
+		return Event{}, fmt.Errorf("%w: emitting module events requires admin or explicit module allow_member_emit", ErrPermissionDenied)
 	}
 
 	scope := strings.TrimSpace(audience.Scope)
@@ -1226,47 +1234,64 @@ func (r *Registry) EmitModuleEventWithAudience(moduleID, topic string, payload m
 	switch scope {
 	case "self":
 		if strings.TrimSpace(actor.UserID) == "" {
-			return fmt.Errorf("%w: user identity required for self audience", ErrPermissionDenied)
+			return Event{}, fmt.Errorf("%w: user identity required for self audience", ErrPermissionDenied)
 		}
 	case "admins", "room", "server_only":
 		if !isAdmin {
-			return fmt.Errorf("%w: audience %q requires admin", ErrPermissionDenied, scope)
+			return Event{}, fmt.Errorf("%w: audience %q requires admin", ErrPermissionDenied, scope)
 		}
 	case "channel":
 		if channelID == "" || len(channelID) > 128 {
-			return fmt.Errorf("%w: channel_id is required for channel audience", ErrInvalidManifest)
+			return Event{}, fmt.Errorf("%w: channel_id is required for channel audience", ErrInvalidManifest)
 		}
 		r.mu.RLock()
 		checker := r.channelAccess
 		r.mu.RUnlock()
 		if checker == nil {
-			return fmt.Errorf("%w: channel ACL verification unavailable", ErrPermissionDenied)
+			return Event{}, fmt.Errorf("%w: channel ACL verification unavailable", ErrPermissionDenied)
 		}
 		allowed, err := checker(channelID, actor.UserID, actor.Role)
 		if err != nil || !allowed {
-			return fmt.Errorf("%w: actor cannot emit module event to channel %q", ErrPermissionDenied, channelID)
+			return Event{}, fmt.Errorf("%w: actor cannot emit module event to channel %q", ErrPermissionDenied, channelID)
 		}
 	default:
-		return fmt.Errorf("%w: unsupported event audience %q", ErrInvalidManifest, scope)
+		return Event{}, fmt.Errorf("%w: unsupported event audience %q", ErrInvalidManifest, scope)
+	}
+
+	eventID := strings.TrimSpace(rawEventID)
+	if eventID != "" {
+		if len(eventID) > 128 {
+			return Event{}, fmt.Errorf("%w: event_id exceeds 128 bytes", ErrInvalidManifest)
+		}
+		for i := 0; i < len(eventID); i++ {
+			c := eventID[i]
+			if c < 0x21 || c > 0x7e {
+				return Event{}, fmt.Errorf("%w: event_id must be printable ASCII without spaces", ErrInvalidManifest)
+			}
+		}
+	} else {
+		eventID = fmt.Sprintf("evt-%d-%s", time.Now().UnixNano(), moduleID)
 	}
 
 	if !r.allowModuleEventRate(actor.UserID, moduleID) {
-		return ErrRateLimited
+		return Event{}, ErrRateLimited
 	}
 
 	normalizedAudience := EventAudience{Scope: scope, ChannelID: channelID}
 	ev := Event{
+		EventID:      eventID,
 		Topic:        topic,
 		SourceModule: moduleID,
 		ActorUserID:  actor.UserID,
 		ChannelID:    channelID,
+		Audience:     scope,
 		Timestamp:    time.Now().Unix(),
 		Payload:      payload,
 	}
 	r.bus.Publish(ev)
 
 	if scope == "server_only" {
-		return nil
+		return ev, nil
 	}
 
 	r.mu.RLock()
@@ -1275,6 +1300,7 @@ func (r *Registry) EmitModuleEventWithAudience(moduleID, topic string, payload m
 	r.mu.RUnlock()
 
 	wsPayload := map[string]any{
+		"event_id":      ev.EventID,
 		"module_id":     moduleID,
 		"topic":         topic,
 		"actor_user_id": actor.UserID,
@@ -1288,7 +1314,54 @@ func (r *Registry) EmitModuleEventWithAudience(moduleID, topic string, payload m
 	} else if bc != nil && scope == "room" {
 		bc("module.event", wsPayload)
 	}
-	return nil
+	return ev, nil
+}
+
+// ListRecentEvents returns recent module EventBus history filtered by moduleIDFilter (optional)
+// and strictly enforced against the caller's ACL/audience scope.
+func (r *Registry) ListRecentEvents(moduleIDFilter string, limit int, actor Actor) []Event {
+	if limit <= 0 || limit > 128 {
+		limit = 50
+	}
+	all := r.bus.Recent(128)
+	r.mu.RLock()
+	checker := r.channelAccess
+	r.mu.RUnlock()
+
+	isAdmin := actor.Role == "admin"
+	filterMod := strings.TrimSpace(moduleIDFilter)
+	out := make([]Event, 0, len(all))
+	for _, ev := range all {
+		if filterMod != "" && ev.SourceModule != filterMod {
+			continue
+		}
+		if !isAdmin {
+			switch ev.Audience {
+			case "room":
+				// visible to authenticated room members
+			case "self":
+				if ev.ActorUserID == "" || ev.ActorUserID != actor.UserID {
+					continue
+				}
+			case "channel":
+				if ev.ChannelID == "" || checker == nil {
+					continue
+				}
+				allowed, err := checker(ev.ChannelID, actor.UserID, actor.Role)
+				if err != nil || !allowed {
+					continue
+				}
+			default:
+				// admins, server_only, or internal core events stay hidden from non-admins
+				continue
+			}
+		}
+		out = append(out, ev)
+	}
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out
 }
 
 // InvokeAction executes a declared server-side action for a built-in or third-party server/hybrid module.

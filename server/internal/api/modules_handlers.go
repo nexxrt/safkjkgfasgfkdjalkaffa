@@ -13,9 +13,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
+	"hypercord/server/internal/kanban"
 	"hypercord/server/internal/modules"
 	"hypercord/server/internal/store"
 )
@@ -82,11 +84,11 @@ func (s *Server) initModules() {
 			case "status":
 				return map[string]any{"module_id": modules.BuiltinKanbanID, "enabled": true}, nil
 			case "tasks.list":
-				tasks, err := s.store.ListKanbanTasks()
+				res, err := s.kanban.ListTasks(kanban.ListFilter{})
 				if err != nil {
 					return nil, err
 				}
-				return map[string]any{"tasks": tasks, "count": len(tasks)}, nil
+				return map[string]any{"tasks": res.Tasks, "count": res.Total, "columns": res.Columns}, nil
 			default:
 				return nil, fmt.Errorf("%w: unsupported kanban action %q", modules.ErrPermissionDenied, action)
 			}
@@ -144,6 +146,11 @@ func (s *Server) initModules() {
 		s.log.Error("module registry bootstrap failed", "err", err)
 	}
 	s.modules = reg
+	if s.kanban != nil {
+		s.kanban.SetEnabledChecker(func() bool {
+			return reg.IsEnabled(modules.BuiltinKanbanID)
+		})
+	}
 	if s.hub != nil {
 		s.hub.SetModuleEnabledChecker(reg.IsEnabled)
 	}
@@ -568,9 +575,29 @@ func (s *Server) handleInvokeModuleAction(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "module_id": id, "action": action, "result": result})
 }
 
+func (s *Server) handleListModuleEvents(w http.ResponseWriter, r *http.Request) {
+	if s.modules == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"events": []any{}})
+		return
+	}
+	moduleFilter := strings.TrimSpace(r.PathValue("id"))
+	if moduleFilter == "" {
+		moduleFilter = strings.TrimSpace(r.URL.Query().Get("module_id"))
+	}
+	limit := 50
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	events := s.modules.ListRecentEvents(moduleFilter, limit, s.actorFromRequest(r))
+	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+}
+
 func (s *Server) handleEmitModuleEvent(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	var req struct {
+		EventID   string                 `json:"event_id,omitempty"`
 		Topic     string                 `json:"topic"`
 		Payload   map[string]any         `json:"payload"`
 		Audience  *modules.EventAudience `json:"audience,omitempty"`
@@ -589,9 +616,10 @@ func (s *Server) handleEmitModuleEvent(w http.ResponseWriter, r *http.Request) {
 	} else if strings.TrimSpace(req.ChannelID) != "" {
 		audience = modules.EventAudience{Scope: "channel", ChannelID: strings.TrimSpace(req.ChannelID)}
 	}
-	if err := s.modules.EmitModuleEventWithAudience(id, strings.TrimSpace(req.Topic), req.Payload, audience, s.actorFromRequest(r)); err != nil {
+	ev, err := s.modules.EmitModuleEventWithOptions(id, strings.TrimSpace(req.Topic), req.Payload, audience, req.EventID, s.actorFromRequest(r))
+	if err != nil {
 		writeModuleError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "event_id": ev.EventID, "event": ev})
 }

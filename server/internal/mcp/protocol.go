@@ -17,6 +17,7 @@ import (
 
 	"hypercord/server/internal/auth"
 	"hypercord/server/internal/config"
+	"hypercord/server/internal/kanban"
 	"hypercord/server/internal/store"
 	"hypercord/server/internal/ws"
 )
@@ -90,8 +91,16 @@ type Server struct {
 	originAllowed func(*http.Request, string) bool
 	moduleMu      sync.RWMutex
 	moduleEnabled func(string) bool
+	kanban        *kanban.Service
 	tools         map[string]ToolDef
 	toolOrder     []string
+}
+
+// SetKanbanService injects the shared builtin.kanban domain service so REST and MCP share one owner.
+func (s *Server) SetKanbanService(svc *kanban.Service) {
+	if svc != nil {
+		s.kanban = svc
+	}
 }
 
 // SetModuleEnabledChecker binds HyperCord's module registry state check so disabled modules
@@ -137,6 +146,11 @@ func NewServer(
 		originAllowed: originAllowed,
 		tools:         make(map[string]ToolDef),
 	}
+	s.kanban = kanban.NewService(st, func(eventType string, payload map[string]any) {
+		s.broadcastEvent(eventType, payload)
+	}, func() bool {
+		return s.isModuleEnabled("builtin.kanban")
+	})
 	s.registerSelfTools()
 	s.registerKanbanTools()
 	s.registerUserTools()

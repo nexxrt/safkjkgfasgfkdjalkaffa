@@ -20,6 +20,7 @@ import (
 
 	"hypercord/server/internal/auth"
 	"hypercord/server/internal/config"
+	"hypercord/server/internal/kanban"
 	"hypercord/server/internal/mcp"
 	"hypercord/server/internal/modules"
 	"hypercord/server/internal/store"
@@ -36,6 +37,7 @@ type Server struct {
 	store                *store.Store
 	auth                 *auth.Manager
 	hub                  *ws.Hub
+	kanban               *kanban.Service
 	mcp                  *mcp.Server
 	modules              *modules.Registry
 	log                  *slog.Logger
@@ -56,7 +58,13 @@ func NewServer(cfg config.Config, st *store.Store, am *auth.Manager, hub *ws.Hub
 		captchaVerifyURL:     turnstileSiteverifyURL,
 		sharedMediaUploadSem: make(chan struct{}, maxConcurrentSharedMediaUploads),
 	}
+	s.kanban = kanban.NewService(st, func(eventType string, payload map[string]any) {
+		if s.hub != nil {
+			s.hub.BroadcastEvent(eventType, payload, "")
+		}
+	}, nil)
 	s.mcp = mcp.NewServer(cfg, st, am, hub, log, s.originAllowed)
+	s.mcp.SetKanbanService(s.kanban)
 	s.initModules()
 	s.configureSFUICE()
 	return s
@@ -170,6 +178,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("PUT /api/modules/{id}/kv/{key}", s.requireAuth(s.handleSetModuleKV))
 	mux.HandleFunc("DELETE /api/modules/{id}/kv/{key}", s.requireAuth(s.handleDeleteModuleKV))
 	mux.HandleFunc("POST /api/modules/{id}/actions/{action}", s.requireAuth(s.handleInvokeModuleAction))
+	mux.HandleFunc("GET /api/modules/events", s.requireAuth(s.handleListModuleEvents))
+	mux.HandleFunc("GET /api/modules/{id}/events", s.requireAuth(s.handleListModuleEvents))
 	mux.HandleFunc("POST /api/modules/{id}/events", s.requireAuth(s.handleEmitModuleEvent))
 	mux.HandleFunc("POST /api/admin/users/{id}/reset-totp", s.requireAuth(s.handleAdminResetTotp))
 	mux.HandleFunc("POST /api/users/me/totp/setup", s.requireAuth(s.handleSetupMyTotp))
