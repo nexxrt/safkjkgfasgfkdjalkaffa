@@ -46,6 +46,40 @@ export function negotiateMediaE2EE(
   return { accepted: true, enabled: true };
 }
 
+export type IncomingMediaE2EEDecision =
+  | { status: "accept"; enabled: boolean }
+  | { status: "prompt_enable"; enabled: true }
+  | {
+      status: "reject";
+      enabled: false;
+      reason: "peer_requires_unsupported_version" | "local_browser_unsupported";
+    };
+
+/**
+ * Evaluates an incoming P2P call offer for Media E2EE v4.
+ * Unlike strict negotiateMediaE2EE, if the caller requires Media E2EE v4 and this
+ * browser supports WebRTC Encoded Transform while the local toggle is off, we offer
+ * a one-click accept that automatically enables Media E2EE v4 instead of rejecting.
+ */
+export function evaluateIncomingMediaE2EE(
+  localEnabled: boolean,
+  remoteEnabled: boolean,
+  remoteVersion: number,
+  localSupported = true,
+): IncomingMediaE2EEDecision {
+  if (!remoteEnabled) return { status: "accept", enabled: false };
+  if (!localSupported) {
+    return { status: "reject", enabled: false, reason: "local_browser_unsupported" };
+  }
+  if (remoteVersion !== MEDIA_E2EE_PROTOCOL_VERSION) {
+    return { status: "reject", enabled: false, reason: "peer_requires_unsupported_version" };
+  }
+  if (!localEnabled) {
+    return { status: "prompt_enable", enabled: true };
+  }
+  return { status: "accept", enabled: true };
+}
+
 export function describeMediaE2EERejection(reason?: MediaE2EENegotiation["reason"]): string {
   switch (reason) {
     case "local_browser_unsupported":

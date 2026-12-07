@@ -6,6 +6,7 @@ import type { Member } from "@/lib/chat-types";
 import type { Channel, VoiceParticipant } from "@/lib/app-types";
 import type {
   CallAudioDiagnostics,
+  DisconnectedCallPeer,
   IncomingCallState,
   StreamStatsState,
 } from "@/hooks/useCallManager";
@@ -194,10 +195,13 @@ export interface TemplateCallSurfaceProps {
   onSendP2PFile: (file: File) => void;
   onSendGroupP2PFile?: (targetUserId: string, targetDeviceId: string, file: File) => Promise<void>;
   onCancelP2P: () => void;
-  // Incoming P2P call
+  // Incoming P2P call & reconnect recovery
   incomingCall: IncomingCallState | null;
-  onAcceptIncoming: (video: boolean) => void;
+  onAcceptIncoming: (video: boolean, autoEnableE2EE?: boolean) => void;
   onRejectIncoming: () => void;
+  disconnectedCallPeer?: DisconnectedCallPeer | null;
+  onReconnectCall?: () => void;
+  onDismissReconnect?: () => void;
 }
 
 export function TemplateCallSurface({
@@ -250,6 +254,9 @@ export function TemplateCallSurface({
   incomingCall,
   onAcceptIncoming,
   onRejectIncoming,
+  disconnectedCallPeer = null,
+  onReconnectCall,
+  onDismissReconnect,
 }: TemplateCallSurfaceProps) {
   const [elapsedSec, setElapsedSec] = useState(0);
   const [transferOpen, setTransferOpen] = useState(false);
@@ -932,7 +939,7 @@ export function TemplateCallSurface({
         {showFloating ? surfaceContent : null}
       </dialog>
 
-      {/* Incoming Direct P2P Call notification (rings WITHOUT dropping an active voice room!) */}
+      {/* Incoming Direct P2P Call notification (rings WITHOUT dropping an active voice room or P2P call!) */}
       {incomingCall && (
         <div
           className="studio-window studio-compact"
@@ -942,7 +949,7 @@ export function TemplateCallSurface({
             right: "18px",
             bottom: "18px",
             zIndex: 90,
-            width: "min(390px, calc(100vw - 24px))",
+            width: "min(410px, calc(100vw - 24px))",
             maxWidth: "calc(100vw - 24px)",
           }}
         >
@@ -953,23 +960,36 @@ export function TemplateCallSurface({
                   <TIcon id={incomingCall.video ? "video" : "phone"} />
                 </span>
                 <div>
-                  <h3>Входящий P2P-звонок</h3>
+                  <h3>{incomingCall.replacesActiveCall ? "Второй входящий P2P-звонок" : "Входящий P2P-звонок"}</h3>
                   <p>
                     {memberDisplayName(
                       members.find((m) => m.user_id === incomingCall.fromUserId),
                       "Участник",
                     )}
-                    {isVoiceRoom ? " · вы сейчас в голосовой комнате" : ""}
+                    {isVoiceRoom
+                      ? " · вы сейчас в голосовой комнате"
+                      : incomingCall.replacesActiveCall
+                        ? " · вы уже в звонке"
+                        : ""}
                   </p>
                 </div>
               </div>
             </header>
-            <div className="modal-body" style={{ fontSize: "12px", color: "var(--sub)" }}>
-              {isVoiceRoom
-                ? "Принятие переведёт вас из текущей голосовой комнаты в прямой P2P-звонок."
-                : incomingCall.mediaE2EE
-                  ? "Защищено Media E2EE v4 + DTLS-SRTP."
-                  : "Прямое зашифрованное P2P соединение."}
+            <div className="modal-body" style={{ fontSize: "12px", color: "var(--sub)", display: "grid", gap: "6px" }}>
+              {incomingCall.requiresE2EEEnable && (
+                <div style={{ color: "var(--ink)" }}>
+                  Собеседник звонит с дополнительным Media E2EE v4. Вы можете принять звонок — шифрование включится автоматически.
+                </div>
+              )}
+              <div>
+                {isVoiceRoom
+                  ? "Принятие переведёт вас из текущей голосовой комнаты в прямой P2P-звонок. Отклонение не прервёт комнату."
+                  : incomingCall.replacesActiveCall
+                    ? "Принятие завершит текущий звонок и переключит вас на новый. Отклонение сохранит текущий звонок."
+                    : incomingCall.mediaE2EE
+                      ? "Защищено Media E2EE v4 + DTLS-SRTP."
+                      : "Прямое зашифрованное P2P соединение."}
+              </div>
             </div>
             <footer className="modal-foot">
               <p>{incomingCall.video ? "Видеовызов" : "Аудиовызов"}</p>
@@ -977,14 +997,74 @@ export function TemplateCallSurface({
                 <button type="button" className="secondary" onClick={onRejectIncoming}>
                   Отклонить
                 </button>
-                <button type="button" className="primary" onClick={() => onAcceptIncoming(false)}>
-                  Ответить
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => onAcceptIncoming(false, Boolean(incomingCall.requiresE2EEEnable))}
+                >
+                  {incomingCall.requiresE2EEEnable ? "Принять (включить E2EE)" : "Ответить"}
                 </button>
                 {incomingCall.video && (
-                  <button type="button" className="primary" onClick={() => onAcceptIncoming(true)}>
-                    С видео
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => onAcceptIncoming(true, Boolean(incomingCall.requiresE2EEEnable))}
+                  >
+                    {incomingCall.requiresE2EEEnable ? "С видео (E2EE)" : "С видео"}
                   </button>
                 )}
+              </div>
+            </footer>
+          </section>
+        </div>
+      )}
+
+      {/* Unexpected P2P disconnect recovery banner with one-click reconnect */}
+      {!isActive && !incomingCall && disconnectedCallPeer && onReconnectCall && (
+        <div
+          className="studio-window studio-compact"
+          data-theme="graphite"
+          data-testid="p2p-reconnect-banner"
+          style={{
+            position: "fixed",
+            right: "18px",
+            bottom: "18px",
+            zIndex: 88,
+            width: "min(390px, calc(100vw - 24px))",
+            maxWidth: "calc(100vw - 24px)",
+          }}
+        >
+          <section className="modal" style={{ width: "100%", maxWidth: "100%", minWidth: 0 }}>
+            <header className="modal-head">
+              <div className="modal-heading">
+                <span className="item-icon">
+                  <TIcon id="phone" />
+                </span>
+                <div>
+                  <h3>Звонок прервался</h3>
+                  <p>
+                    {memberDisplayName(
+                      members.find((m) => m.user_id === disconnectedCallPeer.userId),
+                      "Собеседник",
+                    )}
+                  </p>
+                </div>
+              </div>
+            </header>
+            <div className="modal-body" style={{ fontSize: "12px", color: "var(--sub)" }}>
+              Сетевое соединение P2P потеряно. Вы можете переподключиться в один клик.
+            </div>
+            <footer className="modal-foot">
+              <p>{disconnectedCallPeer.mediaE2EE ? "Media E2EE v4" : "P2P звонок"}</p>
+              <div className="actions">
+                {onDismissReconnect && (
+                  <button type="button" className="secondary" onClick={onDismissReconnect}>
+                    Скрыть
+                  </button>
+                )}
+                <button type="button" className="primary" onClick={onReconnectCall}>
+                  Переподключиться
+                </button>
               </div>
             </footer>
           </section>

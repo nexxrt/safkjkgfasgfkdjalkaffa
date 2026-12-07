@@ -245,6 +245,7 @@ export default function HyperCordPage() {
     handleIncomingTyping: typing.handleIncomingTyping,
     clearPeerTyping: typing.clearPeerTyping,
     handleIncomingCallSignal: call.handleIncomingCallSignal,
+    handleIncomingCallClaimed: call.handleIncomingCallClaimed,
     handleIncomingSfuEvent: call.handleIncomingSfuEvent,
     handleIncomingVoiceEvent: call.handleIncomingVoiceEvent,
     onWsReconnected: call.handleWsReconnected,
@@ -603,11 +604,14 @@ export default function HyperCordPage() {
         audioDiagnostics={call.audioDiagnostics}
         peerUserId={call.peerUserIdRef.current}
         incomingCall={call.incomingCall}
+        disconnectedCallPeer={call.disconnectedCallPeer}
         onJoinVoiceChannel={(cid) => void call.joinVoiceChannel(cid)}
         onLeaveVoiceChannel={call.leaveVoiceChannel}
         onStartP2PCall={(uid, video) => void call.startCall(uid, video)}
-        onAcceptIncomingP2P={(video) => void call.acceptCall(video)}
+        onAcceptIncomingP2P={(video, autoEnableE2EE) => void call.acceptCall(video, Boolean(autoEnableE2EE))}
         onRejectIncomingP2P={call.rejectCall}
+        onReconnectCall={() => void call.reconnectCall()}
+        onDismissReconnect={call.dismissDisconnectedCallPeer}
         onHangupCall={() => {
           if (call.activeVoiceChannelId) call.leaveVoiceChannel();
           else call.cleanupCall(true);

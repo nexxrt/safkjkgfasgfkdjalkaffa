@@ -17,7 +17,12 @@ import type { TelemetryPoint } from "@/components/ServerMonitorModal";
 import type { ServerMetricsState } from "@/hooks/useWebSocketConnection";
 import type { FileTransferProgress } from "@/lib/file-transfer-v3";
 import { ChatMessageBody } from "@/components/ChatMessageBody";
-import type { CallAudioDiagnostics, IncomingCallState, StreamStatsState } from "@/hooks/useCallManager";
+import type {
+  CallAudioDiagnostics,
+  DisconnectedCallPeer,
+  IncomingCallState,
+  StreamStatsState,
+} from "@/hooks/useCallManager";
 import type { P2PTransferState } from "@/hooks/useP2PFileTransfer";
 import { useResizableLayout } from "@/hooks/useResizableLayout";
 import {
@@ -187,11 +192,14 @@ export interface TemplateWorkspaceProps {
   audioDiagnostics?: CallAudioDiagnostics;
   peerUserId: string | null;
   incomingCall: IncomingCallState | null;
+  disconnectedCallPeer?: DisconnectedCallPeer | null;
   onJoinVoiceChannel: (channelId: string) => void;
   onLeaveVoiceChannel: () => void;
   onStartP2PCall: (userId: string, video: boolean) => void;
-  onAcceptIncomingP2P: (video: boolean) => void;
+  onAcceptIncomingP2P: (video: boolean, autoEnableE2EE?: boolean) => void;
   onRejectIncomingP2P: () => void;
+  onReconnectCall?: () => void;
+  onDismissReconnect?: () => void;
   onHangupCall: () => void;
   onToggleMic: () => void;
   onToggleDeafen: () => void;
@@ -334,11 +342,14 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     audioDiagnostics,
     peerUserId,
     incomingCall,
+    disconnectedCallPeer = null,
     onJoinVoiceChannel,
     onLeaveVoiceChannel,
     onStartP2PCall,
     onAcceptIncomingP2P,
     onRejectIncomingP2P,
+    onReconnectCall,
+    onDismissReconnect,
     onHangupCall,
     onToggleMic,
     onToggleDeafen,
@@ -2256,6 +2267,9 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             incomingCall={incomingCall}
             onAcceptIncoming={onAcceptIncomingP2P}
             onRejectIncoming={onRejectIncomingP2P}
+            disconnectedCallPeer={disconnectedCallPeer}
+            onReconnectCall={onReconnectCall}
+            onDismissReconnect={onDismissReconnect}
           />
 
           {/* MESSAGE FEED */}

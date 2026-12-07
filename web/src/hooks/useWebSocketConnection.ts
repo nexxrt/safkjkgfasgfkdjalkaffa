@@ -91,6 +91,7 @@ export interface UseWebSocketConnectionParams {
   handleIncomingTyping: (channelId: string, userId: string, active: boolean) => void;
   clearPeerTyping: (channelId: string, userId: string) => void;
   handleIncomingCallSignal: (payload: Record<string, unknown>, sess: SessionData) => void;
+  handleIncomingCallClaimed?: (payload: Record<string, unknown>) => void;
   handleIncomingSfuEvent?: (eventType: string, payload: Record<string, unknown>) => void;
   handleIncomingVoiceEvent?: (eventType: string, payload: Record<string, unknown>) => void;
   onWsReconnected?: () => void;
@@ -151,6 +152,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     handleIncomingTyping,
     clearPeerTyping,
     handleIncomingCallSignal,
+    handleIncomingCallClaimed,
     handleIncomingSfuEvent,
     handleIncomingVoiceEvent,
     onWsReconnected,
@@ -358,6 +360,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     decodeWireMessage,
     flushOutbox,
     handleIncomingCallSignal,
+    handleIncomingCallClaimed,
     handleIncomingSfuEvent,
     handleIncomingTyping,
     handleIncomingVoiceEvent,
@@ -381,6 +384,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     decodeWireMessage,
     flushOutbox,
     handleIncomingCallSignal,
+    handleIncomingCallClaimed,
     handleIncomingSfuEvent,
     handleIncomingTyping,
     handleIncomingVoiceEvent,
@@ -900,6 +904,10 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
               break;
             case "signal": {
               wsHandlersRef.current.handleIncomingCallSignal(p, sess);
+              break;
+            }
+            case "call.claimed": {
+              wsHandlersRef.current.handleIncomingCallClaimed?.(p);
               break;
             }
             case "voice.snapshot":

@@ -10,7 +10,7 @@
 
 ---
 
-## PR 1 — `fix/v2.2-sfu-voice-transport-and-e2ee` (READY FOR PR)
+## PR 1 — `fix/v2.2-sfu-voice-transport-and-e2ee` (MERGED — PR #60 @ `407cb5e`)
 - [x] `871098ee`: Fix Go-SFU voice silence, `sfu peer not found in room`, and 30s E2EE disconnect:
   - `server/internal/sfu/sfu.go`: `BundlePolicyMaxBundle`, `NetworkTypeUDP4`/`TCP4`, optional `SFU_UDP_PORT` (`ICEUDPMux`), structured ICE logging, 8s grace window on `PeerConnectionStateFailed` before eviction + `sfu.rejoin_required` + `OnPeerRemoved` hook.
   - `server/internal/ws/hub.go`: Guard `unregister` SFU/voice teardown behind `wasCurrent` (fixing WS reconnect race) + nil-safe `c.Conn.Close`; emit `sfu.rejoin_required` on `ErrPeerMissing` in `sfu.offer`; include `media_e2ee` on `VoiceParticipant`.
@@ -20,10 +20,10 @@
   - `deploy/docker-compose.yml`, `.env.example`, `deploy/README.md`: Add `extra_hosts` & document `SFU_UDP_PORT` / `SFU_TURN_HOST`.
   - Verified: full Go `-race` suite (incl. new `sfu_transport_test.go`, `voice_reconnect_test.go`, updated `sfu_ice_test.go`), Web typecheck + 197 Vitest + 15 E2EE security tests + prod build, live 2-browser Edge SFU plain + Mute/Deafen + SFU Media E2EE v4 (6.5s+ post-grace) audible 440Hz/880Hz FFT E2E.
 
-## PR 2 — `fix/v2.2-p2p-call-scenarios-and-e2ee-accept` (PENDING)
-- [ ] `300a5cb3`: Route P2P call-ended system notification (`📞CALL:::`) to the DM channel with the peer (never `#general`).
-- [ ] `4a54cb7a`: Offer one-click accept with automatic Media E2EE v4 enablement when receiving an encrypted call while local `mediaE2EE=false` (if browser supports Encoded Transform).
-- [ ] `280da1f5`: Proper incoming-call-while-in-call handling (accept switches cleanly; reject keeps current call alive), multi-step ICE/connectionstate reconnect + reconnect prompt, and duplicate same-user device eviction in both SFU and P2P (`call.answered_elsewhere` + `to_device_id` pinning).
+## PR 2 — `fix/v2.2-p2p-call-scenarios-and-e2ee-accept` (READY FOR PR)
+- [x] `300a5cb3`: Route P2P call-ended system notification (`📞CALL:::`) strictly to the peer DM channel via `POST /api/channels/dm` (never `#general`).
+- [x] `4a54cb7a`: Offer one-click accept (`"Принять (включить E2EE)"`) with automatic Media E2EE v4 enablement when receiving an encrypted call while local `mediaE2EE=false` (when browser supports Encoded Transform).
+- [x] `280da1f5`: Proper 2nd incoming call handling while already in a P2P call (accept switches cleanly; reject keeps current call alive; removed silent `extraPeersRef` auto-merge and cross-call E2EE drop), multi-step ICE/connectionstate reconnect + one-click reconnect banner on drop, and duplicate same-user device eviction in both SFU (`RemoveUserInRoomExcept` + `voice.evicted` across rooms) and P2P (`call.claimed` + `to_device_id` pinning + `answered_elsewhere`).
 
 ## PR 3 — `feat/v2.2-active-call-hud-settings-and-hideable-pip` (PENDING)
 - [ ] `aab75257`: Uncropped video/screenshare (`object-fit: contain`), responsive SFU video grid, keep local cam visible alongside remote video, multi-stream P2P video, live telemetry HUD (RTT, packet loss, bitrate, FPS, resolution, codec) for broadcaster & viewers, in-call settings popover (devices, quality, per-stream volume), and P2P local/remote speaking indicators.
