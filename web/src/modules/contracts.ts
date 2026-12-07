@@ -11,6 +11,12 @@ export type BuiltinModuleID = (typeof BUILTIN_MODULE_IDS)[keyof typeof BUILTIN_M
 
 export type ModuleKind = "client" | "server" | "hybrid";
 
+export type ModuleRegistryState = "idle" | "loading" | "ready" | "error";
+
+export type ModuleAvailability = "unknown" | "loading" | "enabled" | "disabled";
+
+export type AdapterLifecycleState = "idle" | "activating" | "active" | "failed" | "deactivating";
+
 export type ModulePermission =
   | "events:subscribe"
   | "events:emit"
@@ -126,12 +132,30 @@ export interface ModuleKVEntry {
   updated_at?: number;
 }
 
+export interface ModuleEventAudience {
+  scope: "self" | "admins" | "channel" | "room" | "server_only";
+  channel_id?: string;
+}
+
 export interface ModuleEvent {
+  eventId?: string;
   topic: string;
   sourceModule: string;
   actorUserId?: string;
+  audience?: string;
+  channelId?: string;
   timestamp: number;
   payload: Record<string, unknown>;
+}
+
+export interface EmitEventOptions {
+  eventId?: string;
+  audience?: ModuleEventAudience;
+}
+
+export interface EmitEventAck {
+  eventId: string;
+  timestamp?: number;
 }
 
 export class ModulePermissionError extends Error {
@@ -160,7 +184,7 @@ export interface ScopedCoreAPI {
   hasPermission(permission: ModulePermission): boolean;
   getSettings(): Record<string, unknown>;
   subscribe(pattern: string, handler: (event: ModuleEvent) => void): () => void;
-  emit(topic: string, payload: Record<string, unknown>): Promise<void>;
+  emit(topic: string, payload: Record<string, unknown>, opts?: EmitEventOptions): Promise<EmitEventAck>;
   storage: ScopedModuleStorage;
   invokeServerAction(action: string, payload?: Record<string, unknown>): Promise<Record<string, unknown>>;
   kvGet(key: string, scope?: "global" | "me"): Promise<ModuleKVEntry | null>;
@@ -168,9 +192,61 @@ export interface ScopedCoreAPI {
   kvDelete(key: string, scope?: "global" | "me"): Promise<void>;
 }
 
+export interface ModuleRailContribution {
+  moduleId: string;
+  icon: string;
+  label: string;
+  viewTitle: string;
+  onOpen: () => void;
+}
+
+export interface ModuleSpotlightContribution {
+  id: string;
+  moduleId: string;
+  title: string;
+  detail: string;
+  icon: string;
+  keys: string;
+  onRun: () => void;
+}
+
+export interface ModuleMessageActionPayload {
+  messageId: string;
+  previewText: string;
+  authorName: string;
+  channelTitle: string;
+}
+
+export interface ModuleMessageActionContribution {
+  id: string;
+  moduleId: string;
+  label: string;
+  icon: string;
+  onRun: (payload: ModuleMessageActionPayload) => void;
+}
+
+export interface ModuleContributions {
+  moduleId?: string;
+  rail?: ModuleRailContribution;
+  spotlight?: ModuleSpotlightContribution[];
+  messageActions?: ModuleMessageActionContribution[];
+  open?: () => void;
+}
+
+export interface ModuleContributionContext {
+  isAdmin: boolean;
+  openWhiteboard?: () => void;
+  openKanban?: () => void;
+  openSettingsMcp?: () => void;
+  createKanbanFromMessage?: (draft: { title: string; description: string }) => void;
+  openCustomModule?: (mod: ModuleState) => void;
+  notify?: (msg: string) => void;
+}
+
 export interface ClientModuleAdapter {
   id: string;
   onActivate?(api: ScopedCoreAPI): void | Promise<void>;
   onDeactivate?(): void | Promise<void>;
   onSettingsChange?(settings: Record<string, unknown>): void;
+  getContributions?(state: ModuleState, ctx: ModuleContributionContext): ModuleContributions;
 }

@@ -20,7 +20,15 @@ import { ChatMessageBody } from "@/components/ChatMessageBody";
 import type { CallAudioDiagnostics, IncomingCallState, StreamStatsState } from "@/hooks/useCallManager";
 import type { P2PTransferState } from "@/hooks/useP2PFileTransfer";
 import { useResizableLayout } from "@/hooks/useResizableLayout";
-import { BUILTIN_MODULE_IDS, type ModuleManifest, type ModuleState } from "@/modules/contracts";
+import {
+  type EmitEventAck,
+  type EmitEventOptions,
+  type ModuleContributionContext,
+  type ModuleContributions,
+  type ModuleManifest,
+  type ModuleRegistryState,
+  type ModuleState,
+} from "@/modules/contracts";
 import { isExternalFileDrag } from "@/lib/drag-drop-guard";
 import { formatMessagePreview, getChatMessageContent, resolveCallPeerDisplayName } from "@/lib/chat-message-content";
 import {
@@ -96,17 +104,17 @@ function loadUiPrefs(): TemplateUIPrefs {
   }
 }
 
-function loadPinnedModules(): string[] {
+function loadPinnedModules(): string[] | null {
   if (typeof window === "undefined") {
-    return [BUILTIN_MODULE_IDS.WHITEBOARD, BUILTIN_MODULE_IDS.KANBAN];
+    return null;
   }
   try {
     const raw = localStorage.getItem(PINNED_MODULES_STORAGE_KEY);
-    if (!raw) return [BUILTIN_MODULE_IDS.WHITEBOARD, BUILTIN_MODULE_IDS.KANBAN];
+    if (!raw) return null;
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
   } catch {
-    return [BUILTIN_MODULE_IDS.WHITEBOARD, BUILTIN_MODULE_IDS.KANBAN];
+    return null;
   }
 }
 
@@ -204,12 +212,23 @@ export interface TemplateWorkspaceProps {
   onCancelP2P: () => void;
   // Modular Architecture
   modules: ModuleState[];
+  registryState?: ModuleRegistryState;
+  registryError?: string | null;
+  onRefreshModules?: () => Promise<unknown>;
   isModuleEnabled: (moduleId: string) => boolean;
+  resolveModuleContributions?: (ctx: ModuleContributionContext) => ModuleContributions[];
   onSetModuleEnabled: (moduleId: string, enabled: boolean) => Promise<unknown>;
   onInstallModule: (manifest: ModuleManifest) => Promise<unknown>;
+  onUpdateModule?: (moduleId: string, manifest: ModuleManifest) => Promise<unknown>;
   onUninstallModule: (moduleId: string) => Promise<unknown>;
   onUpdateModuleSettings: (moduleId: string, settings: Record<string, unknown>) => Promise<unknown>;
   onInvokeModuleAction: (moduleId: string, action: string, payload?: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  onEmitModuleEvent?: (
+    moduleId: string,
+    topic: string,
+    payload: Record<string, unknown>,
+    opts?: EmitEventOptions,
+  ) => Promise<EmitEventAck | void>;
   // Built-in Feature Modals & Profile / Settings
   clientSettings: ClientSettings;
   onUpdateClientSettings: (next: ClientSettings) => void;
@@ -338,12 +357,18 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     onSendGroupP2PFile,
     onCancelP2P,
     modules,
+    registryState = "ready",
+    registryError = null,
+    onRefreshModules,
     isModuleEnabled,
+    resolveModuleContributions,
     onSetModuleEnabled,
     onInstallModule,
+    onUpdateModule,
     onUninstallModule,
     onUpdateModuleSettings,
     onInvokeModuleAction,
+    onEmitModuleEvent,
     clientSettings,
     onUpdateClientSettings,
     onSaveProfile,
@@ -380,7 +405,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     | { kind: "voice"; room: Channel; x: number; y: number; trigger?: HTMLElement | null };
 
   const [uiPrefs, setUiPrefs] = useState<TemplateUIPrefs>(loadUiPrefs);
-  const [pinnedModules, setPinnedModules] = useState<string[]>(loadPinnedModules);
+  const [pinnedModules, setPinnedModules] = useState<string[] | null>(loadPinnedModules);
   const [navClosed, setNavClosed] = useState(false);
   const [navOpenMobile, setNavOpenMobile] = useState(false);
   // HC-11: Independent persisted rosterCollapsed vs DM card collapsed + auto-hide during DM calls
@@ -587,6 +612,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
   }, [uiPrefs]);
 
   useEffect(() => {
+    if (pinnedModules == null) return;
     try {
       localStorage.setItem(PINNED_MODULES_STORAGE_KEY, JSON.stringify(pinnedModules));
     } catch {}
@@ -796,39 +822,114 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
       ? dmDrawerOpen
       : membersDrawerOpen;
 
+  // HC-15 / ARCH-01: Resolve all module UI contributions purely through registered ClientModuleAdapters
+  const moduleContributions = useMemo<ModuleContributions[]>(() => {
+    const ctx: ModuleContributionContext = {
+      isAdmin: session.role === "admin",
+      openWhiteboard: onOpenWhiteboard,
+      openKanban: onOpenKanban,
+      openSettingsMcp: () => openUnifiedSettings("mcp"),
+      createKanbanFromMessage: onCreateKanbanFromMessage,
+      openCustomModule: (mod) => setActiveCustomModule(mod),
+      notify: showNotice,
+    };
+    if (resolveModuleContributions) {
+      return resolveModuleContributions(ctx);
+    }
+    // Generic manifest-only fallback for standalone unit tests that mount TemplateWorkspace without useModules
+    return modules
+      .filter((m) => m.enabled && m.status === "active" && m.kind !== "server" && m.manifest.entrypoints.client?.slot !== "widget")
+      .map((mod) => {
+        const open = () => setActiveCustomModule(mod);
+        const icon = mod.manifest.icon || "puzzle";
+        const contrib: ModuleContributions = { moduleId: mod.module_id, open };
+        if (mod.manifest.permissions?.includes("ui:rail")) {
+          contrib.rail = {
+            moduleId: mod.module_id,
+            icon,
+            label: mod.manifest.name,
+            viewTitle: mod.manifest.entrypoints.client?.title || mod.manifest.name,
+            onOpen: open,
+          };
+        }
+        if (mod.manifest.permissions?.includes("ui:command_palette") || mod.manifest.permissions?.includes("ui:rail")) {
+          contrib.spotlight = [
+            {
+              id: `mod-${mod.module_id}`,
+              moduleId: mod.module_id,
+              title: mod.manifest.name,
+              detail: mod.manifest.description || mod.module_id,
+              icon,
+              keys: `module plugin ${mod.module_id} ${mod.manifest.name}`,
+              onRun: open,
+            },
+          ];
+        }
+        return contrib;
+      });
+  }, [
+    modules,
+    onCreateKanbanFromMessage,
+    onOpenKanban,
+    onOpenWhiteboard,
+    openUnifiedSettings,
+    resolveModuleContributions,
+    session.role,
+    showNotice,
+  ]);
+
+  const railContributions = useMemo(
+    () => moduleContributions.map((c) => c.rail).filter((r): r is NonNullable<typeof r> => Boolean(r)),
+    [moduleContributions],
+  );
+  const spotlightContributions = useMemo(
+    () => moduleContributions.flatMap((c) => c.spotlight || []),
+    [moduleContributions],
+  );
+  const messageActionContributions = useMemo(
+    () => moduleContributions.flatMap((c) => c.messageActions || []),
+    [moduleContributions],
+  );
+  const contribByModuleId = useMemo(() => {
+    const map = new Map<string, ModuleContributions>();
+    for (const c of moduleContributions) {
+      const id = c.moduleId || c.rail?.moduleId;
+      if (id) map.set(id, c);
+    }
+    return map;
+  }, [moduleContributions]);
+
+  const effectivePinnedIds = useMemo(
+    () => pinnedModules ?? railContributions.map((r) => r.moduleId),
+    [pinnedModules, railContributions],
+  );
+
   const openModuleByState = useCallback(
     (mod: ModuleState) => {
-      if (!mod.enabled) {
+      if (!mod.enabled || !isModuleEnabled(mod.module_id)) {
         showNotice(`Модуль «${mod.manifest.name}» отключён`);
         return;
       }
       setPluginsOpen(false);
-      if (mod.module_id === BUILTIN_MODULE_IDS.WHITEBOARD) {
-        onOpenWhiteboard();
-      } else if (mod.module_id === BUILTIN_MODULE_IDS.KANBAN) {
-        onOpenKanban();
-      } else if (mod.module_id === BUILTIN_MODULE_IDS.MCP) {
-        if (session.role === "admin") openUnifiedSettings("mcp");
-        else showNotice("Управление MCP доступно только администраторам");
+      const contrib = contribByModuleId.get(mod.module_id);
+      if (contrib?.open) {
+        contrib.open();
       } else {
         setActiveCustomModule(mod);
       }
     },
-    [onOpenKanban, onOpenWhiteboard, openUnifiedSettings, session.role, showNotice],
+    [contribByModuleId, isModuleEnabled, showNotice],
   );
 
-  const togglePinModule = useCallback((moduleId: string) => {
-    setPinnedModules((prev) =>
-      prev.includes(moduleId) ? prev.filter((id) => id !== moduleId) : [...prev, moduleId],
-    );
-  }, []);
-
-  const iconForModuleId = (id: string, fallback = "puzzle"): string => {
-    if (id === BUILTIN_MODULE_IDS.WHITEBOARD) return "board";
-    if (id === BUILTIN_MODULE_IDS.KANBAN) return "check";
-    if (id === BUILTIN_MODULE_IDS.MCP) return "tiles";
-    return fallback;
-  };
+  const togglePinModule = useCallback(
+    (moduleId: string) => {
+      setPinnedModules((prev) => {
+        const base = prev ?? railContributions.map((r) => r.moduleId);
+        return base.includes(moduleId) ? base.filter((id) => id !== moduleId) : [...base, moduleId];
+      });
+    },
+    [railContributions],
+  );
 
   // Sidebar search filter
   const qLower = sidebarQuery.trim().toLocaleLowerCase("ru");
@@ -927,15 +1028,15 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         run: () => setShortcutsOpen(true),
       },
     ];
-    for (const mod of modules.filter((m) => m.enabled && m.module_id !== BUILTIN_MODULE_IDS.TAMAGOTCHI)) {
+    for (const sc of spotlightContributions) {
       list.push({
-        id: `mod-${mod.module_id}`,
+        id: sc.id,
         group: "Плагины",
-        title: mod.manifest.name,
-        detail: mod.manifest.description || mod.module_id,
-        icon: iconForModuleId(mod.module_id, mod.manifest.icon),
-        keys: `module plugin ${mod.module_id} ${mod.manifest.name}`,
-        run: () => openModuleByState(mod),
+        title: sc.title,
+        detail: sc.detail,
+        icon: sc.icon,
+        keys: sc.keys,
+        run: sc.onRun,
       });
     }
     for (const ch of textChannels) {
@@ -980,15 +1081,14 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
   }, [
     activeChannelId,
     humanPeers,
-    modules,
     onJoinVoiceChannel,
     onOpenOrCreateDM,
     onSelectChannel,
-    openModuleByState,
     openUnifiedFiles,
     openUnifiedSettings,
     resolvedQuiet,
     setSilentSend,
+    spotlightContributions,
     textChannels,
     voiceChannels,
     voiceRooms,
@@ -1514,27 +1614,26 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             <TIcon id="puzzle" />
           </button>
 
-          <div id="pinned-plugins" aria-label="Закреплённые модули" hidden={pinnedModules.length === 0}>
-            {pinnedModules.map((modId) => {
-              if (modId === BUILTIN_MODULE_IDS.TAMAGOTCHI) return null;
-              const mod = modules.find((m) => m.module_id === modId);
-              if (!mod || !mod.enabled) return null;
+          <div id="pinned-plugins" aria-label="Закреплённые модули" hidden={effectivePinnedIds.length === 0}>
+            {effectivePinnedIds.map((modId) => {
+              const rail = railContributions.find((r) => r.moduleId === modId);
+              if (!rail) return null;
               return (
                 <div key={modId} className="pinned-row" data-plugin={modId}>
                   <button
                     type="button"
                     className="icon pinned-icon"
-                    title={mod.manifest.name}
-                    aria-label={`Открыть модуль: ${mod.manifest.name}`}
-                    onClick={() => openModuleByState(mod)}
+                    title={rail.label}
+                    aria-label={`Открыть модуль: ${rail.label}`}
+                    onClick={rail.onOpen}
                   >
-                    <TIcon id={iconForModuleId(modId, mod.manifest.icon)} />
+                    <TIcon id={rail.icon} />
                   </button>
                   <button
                     type="button"
                     className="icon unpin"
                     title="Открепить"
-                    aria-label={`Открепить ${mod.manifest.name}`}
+                    aria-label={`Открепить ${rail.label}`}
                     onClick={() => togglePinModule(modId)}
                   >
                     <TIcon id="pin" />
@@ -2745,8 +2844,9 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                   Ответить в тред
                 </button>
               )}
-              {isModuleEnabled(BUILTIN_MODULE_IDS.KANBAN) && onCreateKanbanFromMessage && (
+              {messageActionContributions.map((act) => (
                 <button
+                  key={act.id}
                   type="button"
                   role="menuitem"
                   onClick={() => {
@@ -2755,17 +2855,20 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                       members.find((u) => u.user_id === ctxMenuState.msg.sender_user_id),
                       "Участник",
                     );
+                    const msgId = ctxMenuState.msg.message_id;
                     closeCtxMenu(false);
-                    onCreateKanbanFromMessage({
-                      title: preview.slice(0, 140),
-                      description: `Из сообщения ${author} (#${peerTitle}):\n\n${preview}`,
+                    act.onRun({
+                      messageId: msgId,
+                      previewText: preview,
+                      authorName: author,
+                      channelTitle: peerTitle,
                     });
                   }}
                 >
-                  <TIcon id="check" />
-                  Создать задачу в Kanban
+                  <TIcon id={act.icon} />
+                  {act.label}
                 </button>
-              )}
+              ))}
               <button
                 type="button"
                 role="menuitem"
@@ -3107,11 +3210,15 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         onClose={() => setPluginsOpen(false)}
         isAdmin={session.role === "admin"}
         modules={modules}
-        pinnedIds={pinnedModules}
+        registryState={registryState}
+        registryError={registryError}
+        onRefreshModules={onRefreshModules}
+        pinnedIds={effectivePinnedIds}
         onTogglePin={togglePinModule}
         onOpenModule={openModuleByState}
         onSetModuleEnabled={onSetModuleEnabled}
         onInstallModule={onInstallModule}
+        onUpdateModule={onUpdateModule}
         onUninstallModule={onUninstallModule}
         onUpdateModuleSettings={onUpdateModuleSettings}
       />
@@ -3120,6 +3227,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         mod={activeCustomModule}
         onClose={() => setActiveCustomModule(null)}
         onInvokeAction={onInvokeModuleAction}
+        onEmitEvent={onEmitModuleEvent}
       />
 
       <MessageSearchDialog

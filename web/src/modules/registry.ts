@@ -1,25 +1,86 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BUILTIN_MODULE_IDS,
   CORE_API_VERSION,
   ModulePermissionError,
+  type AdapterLifecycleState,
   type ClientModuleAdapter,
+  type EmitEventAck,
+  type EmitEventOptions,
+  type ModuleAvailability,
+  type ModuleContributionContext,
+  type ModuleContributions,
   type ModuleEvent,
   type ModuleKVEntry,
   type ModuleManifest,
   type ModulePermission,
+  type ModuleRegistryState,
   type ModuleState,
   type ScopedCoreAPI,
   type ScopedModuleStorage,
 } from "./contracts";
 import { ModuleEventBus } from "./event-bus";
 
-const STORAGE_PREFIX = "hc_mod_";
+/**
+ * Length-prefixed storage namespace format (HC-32).
+ * Prevents any key-collision between modules (e.g. "community.foo" + "bar__x" vs "community.foo__bar" + "x").
+ * Note: This provides collision-free namespace hygiene within the shared browser origin localStorage;
+ * it is NOT a cryptographic or OS/iframe security sandbox against arbitrary same-origin JS.
+ */
+const STORAGE_PREFIX_V2 = "hc_mod_v2:";
+const LEGACY_STORAGE_PREFIX = "hc_mod_";
+const MAX_DEDUPED_EVENT_IDS = 512;
 
-function safeStorageKey(moduleId: string, key: string): string {
-  return `${STORAGE_PREFIX}${moduleId}__${key}`;
+export function moduleStoragePrefix(moduleId: string): string {
+  return `${STORAGE_PREFIX_V2}${moduleId.length}:${moduleId}:`;
+}
+
+export function safeModuleStorageKey(moduleId: string, key: string): string {
+  return `${moduleStoragePrefix(moduleId)}${key}`;
+}
+
+export function generateModuleEventId(): string {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+  } catch {
+    // fallback below
+  }
+  return `evt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Bounded FIFO set used to deduplicate acknowledged module events against WS echoes (ARCH-08).
+ */
+export class BoundedEventDeduper {
+  private readonly maxSize: number;
+  private readonly seen = new Set<string>();
+
+  constructor(maxSize = MAX_DEDUPED_EVENT_IDS) {
+    this.maxSize = maxSize;
+  }
+
+  has(eventId: string): boolean {
+    return this.seen.has(eventId);
+  }
+
+  mark(eventId: string): boolean {
+    if (!eventId) return false;
+    if (this.seen.has(eventId)) return false;
+    this.seen.add(eventId);
+    if (this.seen.size > this.maxSize) {
+      const oldest = this.seen.values().next().value;
+      if (oldest !== undefined) this.seen.delete(oldest);
+    }
+    return true;
+  }
+
+  clear(): void {
+    this.seen.clear();
+  }
 }
 
 export function createIsolatedStorage(
@@ -38,7 +99,7 @@ export function createIsolatedStorage(
       ensure();
       if (!store) return null;
       try {
-        const raw = store.getItem(safeStorageKey(moduleId, key));
+        const raw = store.getItem(safeModuleStorageKey(moduleId, key));
         return raw == null ? null : (JSON.parse(raw) as T);
       } catch {
         return null;
@@ -47,17 +108,17 @@ export function createIsolatedStorage(
     set(key: string, value: unknown): void {
       ensure();
       if (!store) return;
-      store.setItem(safeStorageKey(moduleId, key), JSON.stringify(value));
+      store.setItem(safeModuleStorageKey(moduleId, key), JSON.stringify(value));
     },
     remove(key: string): void {
       ensure();
       if (!store) return;
-      store.removeItem(safeStorageKey(moduleId, key));
+      store.removeItem(safeModuleStorageKey(moduleId, key));
     },
     clear(): void {
       ensure();
       if (!store) return;
-      const prefix = `${STORAGE_PREFIX}${moduleId}__`;
+      const prefix = moduleStoragePrefix(moduleId);
       const keysToRemove: string[] = [];
       for (let i = 0; i < store.length; i++) {
         const k = store.key(i);
@@ -70,7 +131,12 @@ export function createIsolatedStorage(
 
 export interface CoreAPITransport {
   invokeAction(moduleId: string, action: string, payload?: Record<string, unknown>): Promise<Record<string, unknown>>;
-  emitEvent(moduleId: string, topic: string, payload: Record<string, unknown>): Promise<void>;
+  emitEvent(
+    moduleId: string,
+    topic: string,
+    payload: Record<string, unknown>,
+    opts?: EmitEventOptions,
+  ): Promise<EmitEventAck | void>;
   kvGet(moduleId: string, key: string, scope?: "global" | "me"): Promise<ModuleKVEntry | null>;
   kvSet(moduleId: string, key: string, value: unknown, scope?: "global" | "me"): Promise<ModuleKVEntry>;
   kvDelete(moduleId: string, key: string, scope?: "global" | "me"): Promise<void>;
@@ -81,6 +147,7 @@ export function createScopedCoreAPI(
   bus: ModuleEventBus,
   transport: CoreAPITransport,
   storageBacking?: Pick<Storage, "getItem" | "setItem" | "removeItem" | "length" | "key">,
+  deduper: BoundedEventDeduper = new BoundedEventDeduper(),
 ): ScopedCoreAPI {
   const initial = getState();
   const moduleId = initial?.module_id ?? "unknown";
@@ -117,7 +184,7 @@ export function createScopedCoreAPI(
       requirePerm("events:subscribe");
       return bus.subscribe(moduleId, pattern, handler);
     },
-    async emit(topic, payload) {
+    async emit(topic, payload, opts) {
       requirePerm("events:emit");
       const prefix = `mod.${moduleId}.`;
       if (!topic.startsWith(prefix)) {
@@ -127,13 +194,27 @@ export function createScopedCoreAPI(
           `Module "${moduleId}" may only emit topics starting with "${prefix}"`,
         );
       }
-      bus.publish({
-        topic,
-        sourceModule: moduleId,
-        timestamp: Math.floor(Date.now() / 1000),
-        payload,
+      // ARCH-08: Server-ack-first! Never publish locally before server authorizes & accepts the event.
+      const correlationId = opts?.eventId || generateModuleEventId();
+      const ack = await transport.emitEvent(moduleId, topic, payload, {
+        ...opts,
+        eventId: correlationId,
       });
-      await transport.emitEvent(moduleId, topic, payload);
+      const finalEventId = (ack && typeof ack.eventId === "string" && ack.eventId) || correlationId;
+      const timestamp = (ack && typeof ack.timestamp === "number" && ack.timestamp) || Math.floor(Date.now() / 1000);
+      // Deliver locally once ONLY if WS echo has not already delivered finalEventId.
+      if (deduper.mark(finalEventId)) {
+        bus.publish({
+          eventId: finalEventId,
+          topic,
+          sourceModule: moduleId,
+          audience: opts?.audience?.scope || "self",
+          channelId: opts?.audience?.channel_id,
+          timestamp,
+          payload,
+        });
+      }
+      return { eventId: finalEventId, timestamp };
     },
     storage: createIsolatedStorage(moduleId, hasPermission, storageBacking),
     async invokeServerAction(action, payload = {}) {
@@ -158,48 +239,83 @@ export function createScopedCoreAPI(
   };
 }
 
-export interface UseModulesParams {
-  token: string | null;
-  apiFetch: (path: string, opts?: RequestInit, tok?: string) => Promise<Record<string, unknown>>;
-  adapters?: ClientModuleAdapter[];
+export interface ModuleRuntimeSnapshot {
+  modules: ModuleState[];
+  registryState: ModuleRegistryState;
+  registryError: string | null;
+  loading: boolean;
+  moduleErrors: Record<string, string>;
+  adapterStates: Record<string, AdapterLifecycleState>;
 }
 
-export function useModules({ token, apiFetch, adapters = [] }: UseModulesParams) {
-  const [modules, setModules] = useState<ModuleState[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [moduleErrors, setModuleErrors] = useState<Record<string, string>>({});
+type ApiFetchFn = (path: string, opts?: RequestInit, tok?: string) => Promise<Record<string, unknown>>;
 
-  const modulesRef = useRef<ModuleState[]>(modules);
-  modulesRef.current = modules;
-  const activeAdaptersRef = useRef<Set<string>>(new Set());
+/**
+ * Pure, framework-independent client module runtime controller owning:
+ * - HC-37 tri-state fail-closed registry state ("idle" | "loading" | "ready" | "error")
+ * - HC-38 explicit per-adapter lifecycle state machine with serialized transition queues, rollback, and cleanup
+ * - ARCH-08 server-ack-first EventBus + bounded WS echo deduplication
+ */
+export class ModuleRuntimeController {
+  readonly bus: ModuleEventBus;
+  readonly transport: CoreAPITransport;
+  readonly deduper = new BoundedEventDeduper();
 
-  const bus = useMemo(
-    () =>
-      new ModuleEventBus((modId, topic, err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        setModuleErrors((prev) => ({ ...prev, [modId]: `${topic}: ${msg}` }));
-      }),
-    [],
-  );
+  private apiFetch: ApiFetchFn;
+  private adapters: ClientModuleAdapter[];
+  private token: string | null = null;
+  private disposed = false;
 
-  const transport = useMemo<CoreAPITransport>(
-    () => ({
-      async invokeAction(moduleId, action, payload = {}) {
-        const res = await apiFetch(
+  private modules: ModuleState[] = [];
+  private registryState: ModuleRegistryState = "idle";
+  private registryError: string | null = null;
+  private loading = false;
+  private moduleErrors: Record<string, string> = {};
+  private lifecycle = new Map<string, AdapterLifecycleState>();
+  private desiredActive = new Map<string, boolean>();
+  private queues = new Map<string, Promise<void>>();
+  private listeners = new Set<() => void>();
+
+  constructor(apiFetch: ApiFetchFn, adapters: ClientModuleAdapter[] = []) {
+    this.apiFetch = apiFetch;
+    this.adapters = adapters;
+    this.bus = new ModuleEventBus((modId, topic, err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setModuleError(modId, `${topic}: ${msg}`);
+    });
+    this.transport = {
+      invokeAction: async (moduleId, action, payload = {}) => {
+        const res = await this.apiFetch(
           `/api/modules/${encodeURIComponent(moduleId)}/actions/${encodeURIComponent(action)}`,
           { method: "POST", body: JSON.stringify({ payload }) },
         );
         return (res.result as Record<string, unknown>) ?? res;
       },
-      async emitEvent(moduleId, topic, payload) {
-        await apiFetch(`/api/modules/${encodeURIComponent(moduleId)}/events`, {
+      emitEvent: async (moduleId, topic, payload, opts) => {
+        const res = await this.apiFetch(`/api/modules/${encodeURIComponent(moduleId)}/events`, {
           method: "POST",
-          body: JSON.stringify({ topic, payload }),
+          body: JSON.stringify({
+            event_id: opts?.eventId,
+            topic,
+            payload,
+            audience: opts?.audience,
+          }),
         });
+        const eventId =
+          typeof res.event_id === "string"
+            ? res.event_id
+            : typeof (res.event as { event_id?: unknown } | undefined)?.event_id === "string"
+              ? String((res.event as { event_id: string }).event_id)
+              : opts?.eventId || generateModuleEventId();
+        const ts = (res.event as { timestamp?: unknown } | undefined)?.timestamp;
+        return {
+          eventId,
+          timestamp: typeof ts === "number" ? ts : Math.floor(Date.now() / 1000),
+        };
       },
-      async kvGet(moduleId, key, scope = "global") {
+      kvGet: async (moduleId, key, scope = "global") => {
         try {
-          const res = await apiFetch(
+          const res = await this.apiFetch(
             `/api/modules/${encodeURIComponent(moduleId)}/kv/${encodeURIComponent(key)}?scope=${encodeURIComponent(scope)}`,
           );
           return (res.entry as ModuleKVEntry) ?? null;
@@ -207,214 +323,466 @@ export function useModules({ token, apiFetch, adapters = [] }: UseModulesParams)
           return null;
         }
       },
-      async kvSet(moduleId, key, value, scope = "global") {
-        const res = await apiFetch(
+      kvSet: async (moduleId, key, value, scope = "global") => {
+        const res = await this.apiFetch(
           `/api/modules/${encodeURIComponent(moduleId)}/kv/${encodeURIComponent(key)}?scope=${encodeURIComponent(scope)}`,
           { method: "PUT", body: JSON.stringify({ value }) },
         );
         return res.entry as ModuleKVEntry;
       },
-      async kvDelete(moduleId, key, scope = "global") {
-        await apiFetch(
+      kvDelete: async (moduleId, key, scope = "global") => {
+        await this.apiFetch(
           `/api/modules/${encodeURIComponent(moduleId)}/kv/${encodeURIComponent(key)}?scope=${encodeURIComponent(scope)}`,
           { method: "DELETE" },
         );
       },
-    }),
-    [apiFetch],
-  );
+    };
+  }
 
-  const refreshModules = useCallback(
-    async (tok?: string) => {
-      const authTok = tok ?? token;
-      if (!authTok) return;
-      setLoading(true);
-      try {
-        const res = await apiFetch("/api/modules", undefined, authTok);
-        const list = Array.isArray(res.modules) ? (res.modules as ModuleState[]) : [];
-        setModules(list);
-      } catch {
-        // Keep last known list if offline
-      } finally {
-        setLoading(false);
-      }
-    },
-    [apiFetch, token],
-  );
+  setApiFetch(apiFetch: ApiFetchFn): void {
+    this.apiFetch = apiFetch;
+  }
 
-  useEffect(() => {
-    if (!token) {
-      setModules([]);
-      activeAdaptersRef.current.clear();
-      return;
+  setAdapters(adapters: ClientModuleAdapter[]): void {
+    this.adapters = adapters;
+    void this.syncAdapters();
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private notify(): void {
+    if (this.disposed) return;
+    for (const fn of this.listeners) fn();
+  }
+
+  getSnapshot(): ModuleRuntimeSnapshot {
+    const adapterStates: Record<string, AdapterLifecycleState> = {};
+    for (const [k, v] of this.lifecycle.entries()) adapterStates[k] = v;
+    return {
+      modules: this.modules,
+      registryState: this.registryState,
+      registryError: this.registryError,
+      loading: this.loading,
+      moduleErrors: { ...this.moduleErrors },
+      adapterStates,
+    };
+  }
+
+  private setAdapterState(id: string, next: AdapterLifecycleState): void {
+    if (this.lifecycle.get(id) === next) return;
+    this.lifecycle.set(id, next);
+    this.notify();
+  }
+
+  private setModuleError(id: string, msg: string | null): void {
+    if (msg == null) {
+      if (!(id in this.moduleErrors)) return;
+      const copy = { ...this.moduleErrors };
+      delete copy[id];
+      this.moduleErrors = copy;
+    } else {
+      this.moduleErrors = { ...this.moduleErrors, [id]: msg };
     }
-    void refreshModules(token);
-  }, [token, refreshModules]);
+    this.notify();
+  }
 
-  // Synchronize client module adapters whenever module states change.
-  useEffect(() => {
-    const byId = new Map(modules.map((m) => [m.module_id, m]));
-    for (const adapter of adapters) {
+  private enqueue(id: string, op: () => Promise<void>): Promise<void> {
+    const prev = this.queues.get(id) ?? Promise.resolve();
+    const next = prev.then(op, op).finally(() => {
+      if (this.queues.get(id) === next) this.queues.delete(id);
+    });
+    this.queues.set(id, next);
+    return next;
+  }
+
+  private deactivateAdapter(adapter: ClientModuleAdapter): Promise<void> {
+    this.desiredActive.set(adapter.id, false);
+    return this.enqueue(adapter.id, async () => {
+      const cur = this.lifecycle.get(adapter.id) ?? "idle";
+      if (cur === "idle" || cur === "deactivating") {
+        this.bus.unsubscribeModule(adapter.id);
+        return;
+      }
+      this.setAdapterState(adapter.id, "deactivating");
+      this.bus.unsubscribeModule(adapter.id);
+      try {
+        await Promise.resolve(adapter.onDeactivate?.());
+      } catch (err) {
+        this.setModuleError(adapter.id, `onDeactivate: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        this.setAdapterState(adapter.id, "idle");
+      }
+    });
+  }
+
+  async syncAdapters(): Promise<void> {
+    const byId = new Map(this.modules.map((m) => [m.module_id, m]));
+    const ops: Promise<void>[] = [];
+
+    for (const adapter of this.adapters) {
       const state = byId.get(adapter.id);
-      const shouldBeActive = Boolean(state && state.enabled && state.status === "active");
-      const isActive = activeAdaptersRef.current.has(adapter.id);
-      if (shouldBeActive && !isActive) {
-        activeAdaptersRef.current.add(adapter.id);
-        const api = createScopedCoreAPI(
-          () => modulesRef.current.find((m) => m.module_id === adapter.id),
-          bus,
-          transport,
+      const shouldBeActive = Boolean(
+        !this.disposed && this.token && this.registryState === "ready" && state && state.enabled && state.status === "active",
+      );
+      this.desiredActive.set(adapter.id, shouldBeActive);
+      const cur = this.lifecycle.get(adapter.id) ?? "idle";
+
+      if (shouldBeActive && (cur === "idle" || cur === "failed")) {
+        ops.push(
+          this.enqueue(adapter.id, async () => {
+            if (this.disposed || !this.desiredActive.get(adapter.id)) return;
+            const live = this.lifecycle.get(adapter.id) ?? "idle";
+            if (live === "active" || live === "activating") return;
+            this.setAdapterState(adapter.id, "activating");
+            const api = this.getScopedAPI(adapter.id);
+            try {
+              await Promise.resolve(adapter.onActivate?.(api));
+              if (this.disposed || !this.desiredActive.get(adapter.id)) {
+                this.bus.unsubscribeModule(adapter.id);
+                try {
+                  await Promise.resolve(adapter.onDeactivate?.());
+                } catch (deactErr) {
+                  this.setModuleError(
+                    adapter.id,
+                    `onDeactivate: ${deactErr instanceof Error ? deactErr.message : String(deactErr)}`,
+                  );
+                }
+                this.setAdapterState(adapter.id, "idle");
+                return;
+              }
+              this.setModuleError(adapter.id, null);
+              this.setAdapterState(adapter.id, "active");
+            } catch (err) {
+              this.bus.unsubscribeModule(adapter.id);
+              this.setAdapterState(adapter.id, "failed");
+              this.setModuleError(adapter.id, err instanceof Error ? err.message : String(err));
+            }
+          }),
         );
-        Promise.resolve(adapter.onActivate?.(api)).catch((err) => {
-          setModuleErrors((prev) => ({
-            ...prev,
-            [adapter.id]: err instanceof Error ? err.message : String(err),
-          }));
-        });
-      } else if (!shouldBeActive && isActive) {
-        activeAdaptersRef.current.delete(adapter.id);
-        bus.unsubscribeModule(adapter.id);
-        Promise.resolve(adapter.onDeactivate?.()).catch(() => {});
-      } else if (shouldBeActive && state) {
+      } else if (!shouldBeActive && (cur === "active" || cur === "activating")) {
+        ops.push(this.deactivateAdapter(adapter));
+      } else if (shouldBeActive && cur === "active" && state) {
         try {
           adapter.onSettingsChange?.(state.settings || {});
-        } catch {}
+        } catch (err) {
+          this.setModuleError(adapter.id, `onSettingsChange: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     }
-  }, [modules, adapters, bus, transport]);
+    await Promise.all(ops);
+  }
 
-  const isModuleEnabled = useCallback(
-    (moduleId: string): boolean => {
-      const m = modules.find((item) => item.module_id === moduleId);
-      if (!m) {
-        // Built-ins default to enabled before the initial /api/modules fetch resolves.
-        return Object.values(BUILTIN_MODULE_IDS).includes(moduleId as (typeof BUILTIN_MODULE_IDS)[keyof typeof BUILTIN_MODULE_IDS]);
+  async setToken(nextToken: string | null): Promise<void> {
+    if (this.token === nextToken) return;
+    this.token = nextToken;
+    if (!nextToken) {
+      this.modules = [];
+      this.registryState = "idle";
+      this.registryError = null;
+      this.deduper.clear();
+      this.notify();
+      await Promise.all(this.adapters.map((a) => this.deactivateAdapter(a)));
+      return;
+    }
+    await this.refreshModules(nextToken);
+  }
+
+  async refreshModules(tok?: string): Promise<void> {
+    const authTok = tok ?? this.token;
+    if (!authTok || this.disposed) return;
+    this.loading = true;
+    if (this.registryState !== "ready") {
+      this.registryState = "loading";
+    }
+    this.notify();
+    try {
+      const res = await this.apiFetch("/api/modules", undefined, authTok);
+      if (this.disposed || this.token !== authTok) return;
+      const list = Array.isArray(res.modules) ? (res.modules as ModuleState[]) : [];
+      this.modules = list;
+      this.registryState = "ready";
+      this.registryError = null;
+    } catch (err) {
+      if (this.disposed || this.token !== authTok) return;
+      // HC-37: Fail closed on unavailable/errored registry — never default built-ins to enabled.
+      this.modules = [];
+      this.registryState = "error";
+      this.registryError = err instanceof Error ? err.message : "Не удалось загрузить реестр модулей";
+    } finally {
+      if (!this.disposed) {
+        this.loading = false;
+        this.notify();
+        await this.syncAdapters();
       }
-      return m.enabled && m.status === "active";
-    },
-    [modules],
-  );
+    }
+  }
 
-  const installModule = useCallback(
-    async (manifest: ModuleManifest) => {
-      const res = await apiFetch("/api/modules", {
-        method: "POST",
-        body: JSON.stringify({ manifest }),
-      });
-      await refreshModules();
-      return res.module as ModuleState;
-    },
-    [apiFetch, refreshModules],
-  );
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    await Promise.all(this.adapters.map((a) => this.deactivateAdapter(a)));
+    this.listeners.clear();
+  }
 
-  const updateModule = useCallback(
-    async (moduleId: string, manifest: ModuleManifest) => {
-      const res = await apiFetch(`/api/modules/${encodeURIComponent(moduleId)}`, {
-        method: "PUT",
-        body: JSON.stringify({ manifest }),
-      });
-      await refreshModules();
-      return res.module as ModuleState;
-    },
-    [apiFetch, refreshModules],
-  );
+  // HC-37: Tri-state availability and strictly fail-closed isModuleEnabled
+  getModuleAvailability(moduleId: string): ModuleAvailability {
+    if (this.registryState === "loading") return "loading";
+    if (this.registryState !== "ready") return "unknown";
+    const m = this.modules.find((item) => item.module_id === moduleId);
+    return m && m.enabled && m.status === "active" ? "enabled" : "disabled";
+  }
 
-  const setModuleEnabled = useCallback(
-    async (moduleId: string, enabled: boolean) => {
-      const res = await apiFetch(`/api/modules/${encodeURIComponent(moduleId)}/state`, {
-        method: "PATCH",
-        body: JSON.stringify({ enabled }),
-      });
-      await refreshModules();
-      return res.module as ModuleState;
-    },
-    [apiFetch, refreshModules],
-  );
+  isModuleEnabled(moduleId: string): boolean {
+    if (this.registryState !== "ready") return false;
+    const m = this.modules.find((item) => item.module_id === moduleId);
+    return Boolean(m && m.enabled && m.status === "active");
+  }
 
-  const updateModuleSettings = useCallback(
-    async (moduleId: string, settings: Record<string, unknown>) => {
-      const res = await apiFetch(`/api/modules/${encodeURIComponent(moduleId)}/settings`, {
-        method: "PUT",
-        body: JSON.stringify({ settings }),
-      });
-      await refreshModules();
-      return res.module as ModuleState;
-    },
-    [apiFetch, refreshModules],
-  );
-
-  const uninstallModule = useCallback(
-    async (moduleId: string) => {
-      const existing = modulesRef.current.find((m) => m.module_id === moduleId);
-      if (existing?.builtin) {
-        throw new Error("Встроенные модули нельзя удалить — их можно только отключить");
-      }
-      await apiFetch(`/api/modules/${encodeURIComponent(moduleId)}`, { method: "DELETE" });
-      bus.unsubscribeModule(moduleId);
-      try {
-        const prefix = `${STORAGE_PREFIX}${moduleId}__`;
-        const toDel: string[] = [];
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (k && k.startsWith(prefix)) toDel.push(k);
+  resolveContributions(ctx: ModuleContributionContext): ModuleContributions[] {
+    if (this.registryState !== "ready") return [];
+    const adapterMap = new Map(this.adapters.map((a) => [a.id, a]));
+    const out: ModuleContributions[] = [];
+    for (const mod of this.modules) {
+      if (!mod.enabled || mod.status !== "active") continue;
+      const adapter = adapterMap.get(mod.module_id);
+      if (adapter?.getContributions) {
+        out.push({ moduleId: mod.module_id, ...adapter.getContributions(mod, ctx) });
+      } else if (mod.kind !== "server" && !mod.builtin) {
+        const openFn = () => ctx.openCustomModule?.(mod);
+        const contrib: ModuleContributions = { moduleId: mod.module_id, open: openFn };
+        if (mod.manifest.permissions?.includes("ui:rail")) {
+          contrib.rail = {
+            moduleId: mod.module_id,
+            icon: mod.manifest.icon || "puzzle",
+            label: mod.manifest.name,
+            viewTitle: mod.manifest.entrypoints.client?.title || mod.manifest.name,
+            onOpen: openFn,
+          };
         }
-        for (const k of toDel) localStorage.removeItem(k);
-      } catch {}
-      await refreshModules();
-    },
-    [apiFetch, bus, refreshModules],
-  );
-
-  const handleModuleWsEvent = useCallback(
-    (eventType: string, payload: Record<string, unknown>) => {
-      if (eventType === "module.updated") {
-        void refreshModules();
-        bus.publish({
-          topic: "core.module.updated",
-          sourceModule: "core",
-          timestamp: Math.floor(Date.now() / 1000),
-          payload,
-        });
-      } else if (eventType === "module.event") {
-        bus.publish({
-          topic: String(payload.topic || "mod.unknown"),
-          sourceModule: String(payload.module_id || "unknown"),
-          actorUserId: typeof payload.actor_user_id === "string" ? payload.actor_user_id : undefined,
-          timestamp: Number(payload.timestamp || Math.floor(Date.now() / 1000)),
-          payload: (payload.payload as Record<string, unknown>) || {},
-        });
+        if (mod.manifest.permissions?.includes("ui:command_palette") || mod.manifest.permissions?.includes("ui:rail")) {
+          contrib.spotlight = [
+            {
+              id: `mod:${mod.module_id}`,
+              moduleId: mod.module_id,
+              title: mod.manifest.name,
+              detail: mod.manifest.description || `Модуль (${mod.kind})`,
+              icon: mod.manifest.icon || "puzzle",
+              keys: `модуль плагин ${mod.module_id} ${mod.manifest.name}`,
+              onRun: openFn,
+            },
+          ];
+        }
+        out.push(contrib);
       }
-    },
-    [bus, refreshModules],
-  );
+    }
+    return out;
+  }
 
-  const getScopedAPI = useCallback(
-    (moduleId: string) =>
-      createScopedCoreAPI(
-        () => modulesRef.current.find((m) => m.module_id === moduleId),
-        bus,
-        transport,
-      ),
-    [bus, transport],
+  getScopedAPI(moduleId: string): ScopedCoreAPI {
+    return createScopedCoreAPI(
+      () => this.modules.find((m) => m.module_id === moduleId),
+      this.bus,
+      this.transport,
+      undefined,
+      this.deduper,
+    );
+  }
+
+  handleModuleWsEvent(eventType: string, payload: Record<string, unknown>): void {
+    if (eventType === "module.updated") {
+      void this.refreshModules();
+      this.bus.publish({
+        topic: "core.module.updated",
+        sourceModule: "core",
+        timestamp: Math.floor(Date.now() / 1000),
+        payload,
+      });
+    } else if (eventType === "module.event") {
+      const eventId = typeof payload.event_id === "string" && payload.event_id ? payload.event_id : undefined;
+      if (eventId && !this.deduper.mark(eventId)) {
+        return;
+      }
+      this.bus.publish({
+        eventId,
+        topic: String(payload.topic || "mod.unknown"),
+        sourceModule: String(payload.module_id || "unknown"),
+        actorUserId: typeof payload.actor_user_id === "string" ? payload.actor_user_id : undefined,
+        audience: typeof payload.audience === "string" ? payload.audience : undefined,
+        channelId: typeof payload.channel_id === "string" ? payload.channel_id : undefined,
+        timestamp: Number(payload.timestamp || Math.floor(Date.now() / 1000)),
+        payload: (payload.payload as Record<string, unknown>) || {},
+      });
+    }
+  }
+
+  async installModule(manifest: ModuleManifest): Promise<ModuleState> {
+    const res = await this.apiFetch("/api/modules", {
+      method: "POST",
+      body: JSON.stringify({ manifest }),
+    });
+    await this.refreshModules();
+    return res.module as ModuleState;
+  }
+
+  async updateModule(moduleId: string, manifest: ModuleManifest): Promise<ModuleState> {
+    const res = await this.apiFetch(`/api/modules/${encodeURIComponent(moduleId)}`, {
+      method: "PUT",
+      body: JSON.stringify({ manifest }),
+    });
+    await this.refreshModules();
+    return res.module as ModuleState;
+  }
+
+  async setModuleEnabled(moduleId: string, enabled: boolean): Promise<ModuleState> {
+    const res = await this.apiFetch(`/api/modules/${encodeURIComponent(moduleId)}/state`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    });
+    await this.refreshModules();
+    return res.module as ModuleState;
+  }
+
+  async updateModuleSettings(moduleId: string, settings: Record<string, unknown>): Promise<ModuleState> {
+    const res = await this.apiFetch(`/api/modules/${encodeURIComponent(moduleId)}/settings`, {
+      method: "PUT",
+      body: JSON.stringify({ settings }),
+    });
+    await this.refreshModules();
+    return res.module as ModuleState;
+  }
+
+  async uninstallModule(moduleId: string): Promise<void> {
+    const existing = this.modules.find((m) => m.module_id === moduleId);
+    if (existing?.builtin) {
+      throw new Error("Встроенные модули нельзя удалить — их можно только отключить");
+    }
+    await this.apiFetch(`/api/modules/${encodeURIComponent(moduleId)}`, { method: "DELETE" });
+    this.bus.unsubscribeModule(moduleId);
+    try {
+      const prefixV2 = moduleStoragePrefix(moduleId);
+      const legacyPrefix = `${LEGACY_STORAGE_PREFIX}${moduleId}__`;
+      const toDel: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith(prefixV2) || k.startsWith(legacyPrefix))) toDel.push(k);
+      }
+      for (const k of toDel) localStorage.removeItem(k);
+    } catch {}
+    await this.refreshModules();
+  }
+}
+
+export interface UseModulesParams {
+  token: string | null;
+  apiFetch: ApiFetchFn;
+  adapters?: ClientModuleAdapter[];
+}
+
+export function useModules({ token, apiFetch, adapters = [] }: UseModulesParams) {
+  const controllerRef = useRef<ModuleRuntimeController | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = new ModuleRuntimeController(apiFetch, adapters);
+  }
+  const ctrl = controllerRef.current;
+  ctrl.setApiFetch(apiFetch);
+
+  const [snapshot, setSnapshot] = useState<ModuleRuntimeSnapshot>(() => ctrl.getSnapshot());
+
+  useEffect(() => {
+    const unsub = ctrl.subscribe(() => setSnapshot(ctrl.getSnapshot()));
+    setSnapshot(ctrl.getSnapshot());
+    return () => {
+      unsub();
+    };
+  }, [ctrl]);
+
+  useEffect(() => {
+    ctrl.setAdapters(adapters);
+  }, [ctrl, adapters]);
+
+  useEffect(() => {
+    void ctrl.setToken(token);
+  }, [ctrl, token]);
+
+  useEffect(() => {
+    return () => {
+      void ctrl.dispose();
+    };
+  }, [ctrl]);
+
+  const refreshModules = useCallback((tok?: string) => ctrl.refreshModules(tok), [ctrl]);
+  const getModuleAvailability = useCallback(
+    (moduleId: string) => ctrl.getModuleAvailability(moduleId),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [ctrl, snapshot.modules, snapshot.registryState],
   );
+  const isModuleEnabled = useCallback(
+    (moduleId: string) => ctrl.isModuleEnabled(moduleId),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [ctrl, snapshot.modules, snapshot.registryState],
+  );
+  const resolveContributions = useCallback(
+    (ctx: ModuleContributionContext) => ctrl.resolveContributions(ctx),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [ctrl, snapshot.modules, snapshot.registryState],
+  );
+  const installModule = useCallback((manifest: ModuleManifest) => ctrl.installModule(manifest), [ctrl]);
+  const updateModule = useCallback(
+    (moduleId: string, manifest: ModuleManifest) => ctrl.updateModule(moduleId, manifest),
+    [ctrl],
+  );
+  const setModuleEnabled = useCallback(
+    (moduleId: string, enabled: boolean) => ctrl.setModuleEnabled(moduleId, enabled),
+    [ctrl],
+  );
+  const updateModuleSettings = useCallback(
+    (moduleId: string, settings: Record<string, unknown>) => ctrl.updateModuleSettings(moduleId, settings),
+    [ctrl],
+  );
+  const uninstallModule = useCallback((moduleId: string) => ctrl.uninstallModule(moduleId), [ctrl]);
+  const handleModuleWsEvent = useCallback(
+    (eventType: string, payload: Record<string, unknown>) => ctrl.handleModuleWsEvent(eventType, payload),
+    [ctrl],
+  );
+  const getScopedAPI = useCallback((moduleId: string) => ctrl.getScopedAPI(moduleId), [ctrl]);
 
   return {
-    modules,
-    loading,
-    moduleErrors,
-    bus,
+    modules: snapshot.modules,
+    registryState: snapshot.registryState,
+    registryError: snapshot.registryError,
+    loading: snapshot.loading,
+    moduleErrors: snapshot.moduleErrors,
+    adapterStates: snapshot.adapterStates,
+    bus: ctrl.bus,
     refreshModules,
+    getModuleAvailability,
     isModuleEnabled,
+    resolveContributions,
     installModule,
     updateModule,
     setModuleEnabled,
     updateModuleSettings,
     uninstallModule,
     handleModuleWsEvent,
-    invokeModuleAction: transport.invokeAction,
+    invokeModuleAction: ctrl.transport.invokeAction,
+    emitModuleEvent: ctrl.transport.emitEvent,
     getScopedAPI,
   };
 }
 
 export { BUILTIN_MODULE_IDS };
-export type { ModuleManifest, ModuleState, ModuleEvent, ModuleKVEntry, ScopedCoreAPI };
+export type {
+  AdapterLifecycleState,
+  ClientModuleAdapter,
+  ModuleAvailability,
+  ModuleContributionContext,
+  ModuleContributions,
+  ModuleEvent,
+  ModuleKVEntry,
+  ModuleManifest,
+  ModuleRegistryState,
+  ModuleState,
+  ScopedCoreAPI,
+};

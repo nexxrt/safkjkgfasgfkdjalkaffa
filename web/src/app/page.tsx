@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import packageJson from "../../package.json";
 import { Minimize2, ZoomIn, ZoomOut } from "lucide-react";
@@ -33,6 +33,7 @@ import { TotpResetSetupModal } from "@/components/auth/TotpResetSetupModal";
 import type { TelemetryPoint } from "@/components/ServerMonitorModal";
 import { TemplateWorkspace } from "@/components/template/TemplateWorkspace";
 import { BUILTIN_MODULE_IDS, useModules } from "@/modules/registry";
+import { createBuiltinClientAdapters } from "@/modules/builtin-adapters";
 import { useTypingIndicator } from "@/hooks/useTypingIndicator";
 import { useOutboxAndSync } from "@/hooks/useOutboxAndSync";
 import { useAuthSession } from "@/hooks/useAuthSession";
@@ -131,9 +132,11 @@ export default function HyperCordPage() {
     onLogoutCleanup: () => logoutCleanupRef.current(),
   });
 
+  const builtinAdapters = useMemo(() => createBuiltinClientAdapters(), []);
   const modulesMgr = useModules({
     token: auth.session?.token ?? null,
     apiFetch: auth.apiFetch,
+    adapters: builtinAdapters,
   });
 
   const typing = useTypingIndicator();
@@ -632,12 +635,18 @@ export default function HyperCordPage() {
         }}
         onCancelP2P={p2p.cancelP2PTransfer}
         modules={modulesMgr.modules}
+        registryState={modulesMgr.registryState}
+        registryError={modulesMgr.registryError}
+        onRefreshModules={modulesMgr.refreshModules}
         isModuleEnabled={modulesMgr.isModuleEnabled}
+        resolveModuleContributions={modulesMgr.resolveContributions}
         onSetModuleEnabled={modulesMgr.setModuleEnabled}
         onInstallModule={modulesMgr.installModule}
+        onUpdateModule={modulesMgr.updateModule}
         onUninstallModule={modulesMgr.uninstallModule}
         onUpdateModuleSettings={modulesMgr.updateModuleSettings}
         onInvokeModuleAction={modulesMgr.invokeModuleAction}
+        onEmitModuleEvent={modulesMgr.emitModuleEvent}
         clientSettings={clientSettings}
         onUpdateClientSettings={handleUpdateClientSettings}
         onSaveProfile={handleSaveProfile}

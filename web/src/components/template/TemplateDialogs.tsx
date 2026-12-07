@@ -8,7 +8,10 @@ import type { ClientSettings } from "@/components/SettingsModal";
 import {
   BUILTIN_MODULE_IDS,
   CORE_API_VERSION,
+  type EmitEventAck,
+  type EmitEventOptions,
   type ModuleManifest,
+  type ModuleRegistryState,
   type ModuleState,
 } from "@/modules/contracts";
 import { TemplateAvatar, memberDisplayName } from "./TemplateAvatar";
@@ -526,11 +529,15 @@ export function PluginsDialog({
   onClose,
   isAdmin,
   modules,
+  registryState = "ready",
+  registryError = null,
+  onRefreshModules,
   pinnedIds,
   onTogglePin,
   onOpenModule,
   onSetModuleEnabled,
   onInstallModule,
+  onUpdateModule,
   onUninstallModule,
   onUpdateModuleSettings,
 }: {
@@ -538,17 +545,23 @@ export function PluginsDialog({
   onClose: () => void;
   isAdmin: boolean;
   modules: ModuleState[];
+  registryState?: ModuleRegistryState;
+  registryError?: string | null;
+  onRefreshModules?: () => Promise<unknown>;
   pinnedIds: string[];
   onTogglePin: (moduleId: string) => void;
   onOpenModule: (mod: ModuleState) => void;
   onSetModuleEnabled: (moduleId: string, enabled: boolean) => Promise<unknown>;
   onInstallModule: (manifest: ModuleManifest) => Promise<unknown>;
+  onUpdateModule?: (moduleId: string, manifest: ModuleManifest) => Promise<unknown>;
   onUninstallModule: (moduleId: string) => Promise<unknown>;
   onUpdateModuleSettings: (moduleId: string, settings: Record<string, unknown>) => Promise<unknown>;
 }) {
-  // HC-16: Exact v14 Public / Personal tabs + inline Add form toggled from footer
+  // HC-16: Exact v14 Public / Personal tabs + inline Add & Update forms
   const [tab, setTab] = useState<"public" | "personal">("public");
   const [showInstallForm, setShowInstallForm] = useState(false);
+  const [updatingMod, setUpdatingMod] = useState<ModuleState | null>(null);
+  const [updateRawJson, setUpdateRawJson] = useState("");
   const [search, setSearch] = useState("");
   const [onlyPinned, setOnlyPinned] = useState(false);
   const [feedback, setFeedback] = useState("");
@@ -569,6 +582,7 @@ export function PluginsDialog({
     if (!open) return;
     setFeedback("");
     setShowInstallForm(false);
+    setUpdatingMod(null);
     setTimeout(() => searchInputRef.current?.focus({ preventScroll: true }), 25);
   }, [open]);
 
@@ -710,6 +724,35 @@ export function PluginsDialog({
               <TIcon id="pin" />
             </button>
           )}
+          {isAdmin && (m.manifest.settings_schema?.length || 0) > 0 && (
+            <button
+              type="button"
+              className="catalog-icon-btn"
+              aria-label={`Настройки ${m.manifest.name}`}
+              title="Настройки модуля"
+              onClick={() => setSelectedSettingsMod((prev) => (prev?.module_id === m.module_id ? null : m))}
+            >
+              <TIcon id="tune" />
+            </button>
+          )}
+          {isAdmin && !m.builtin && onUpdateModule && (
+            <button
+              type="button"
+              className="secondary"
+              style={{ padding: "4px 7px", fontSize: "10.5px" }}
+              disabled={busyId === m.module_id}
+              aria-label={`Обновить ${m.manifest.name}`}
+              title="Обновить пакет модуля (PUT /api/modules/{id})"
+              onClick={() => {
+                setShowInstallForm(false);
+                setUpdatingMod(m);
+                setUpdateRawJson(JSON.stringify(m.manifest, null, 2));
+                setFeedback("");
+              }}
+            >
+              Обновить
+            </button>
+          )}
           {isAdmin && (
             <button
               type="button"
@@ -826,6 +869,45 @@ export function PluginsDialog({
           </details>
 
           <div id="plugin-catalog">
+            {registryState === "error" && (
+              <div
+                id="plugins-registry-error"
+                role="alert"
+                style={{
+                  marginBottom: "10px",
+                  padding: "10px 12px",
+                  borderRadius: "10px",
+                  background: "rgba(225, 67, 77, 0.14)",
+                  border: "1px solid rgba(225, 67, 77, 0.34)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "10px",
+                }}
+              >
+                <div style={{ fontSize: "12.5px", color: "#ffd1d4" }}>
+                  <strong>Реестр модулей недоступен</strong>
+                  <div style={{ opacity: 0.85, marginTop: "2px" }}>
+                    {registryError || "Модули временно скрыты (fail-closed) до восстановления ответа сервера."}
+                  </div>
+                </div>
+                {onRefreshModules && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    id="plugins-retry-btn"
+                    onClick={() => void onRefreshModules()}
+                  >
+                    Повторить
+                  </button>
+                )}
+              </div>
+            )}
+
+            {registryState === "loading" && visibleModules.length === 0 && (
+              <p className="empty">Загрузка реестра модулей…</p>
+            )}
+
             {tab === "public" ? (
               <>
                 {popularBuiltins.length > 0 && (
@@ -876,8 +958,52 @@ export function PluginsDialog({
               </div>
             )}
 
-            {filtered.length === 0 && <p className="empty">Плагины не найдены.</p>}
+            {filtered.length === 0 && registryState === "ready" && <p className="empty">Плагины не найдены.</p>}
           </div>
+
+          {updatingMod && isAdmin && onUpdateModule && (
+            <form
+              id="update-plugin-form"
+              className="new-plugin"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setFeedback("");
+                setBusyId(updatingMod.module_id);
+                try {
+                  const parsed = JSON.parse(updateRawJson) as ModuleManifest;
+                  await onUpdateModule(updatingMod.module_id, parsed);
+                  setFeedback(`Пакет «${updatingMod.module_id}» обновлён до v${parsed.version} (совместимые настройки сохранены)`);
+                  setUpdatingMod(null);
+                } catch (err) {
+                  setFeedback(err instanceof Error ? err.message : "Ошибка обновления пакета");
+                } finally {
+                  setBusyId(null);
+                }
+              }}
+            >
+              <p className="group-caption" style={{ marginTop: 0 }}>
+                ОБНОВЛЕНИЕ ПАКЕТА: {updatingMod.module_id} (v{updatingMod.version})
+              </p>
+              <label className="field">
+                Новый манифест пакета (JSON)
+                <textarea
+                  id="update-plugin-manifest"
+                  rows={8}
+                  required
+                  value={updateRawJson}
+                  onChange={(e) => setUpdateRawJson(e.target.value)}
+                />
+              </label>
+              <div className="actions" style={{ justifyContent: "flex-end", marginTop: "6px" }}>
+                <button type="button" className="secondary" onClick={() => setUpdatingMod(null)}>
+                  Отмена
+                </button>
+                <button type="submit" className="primary" disabled={busyId === updatingMod.module_id}>
+                  {busyId === updatingMod.module_id ? "Обновление…" : "Применить обновление"}
+                </button>
+              </div>
+            </form>
+          )}
 
           {showInstallForm && isAdmin && (
             <form id="new-plugin-form" className="new-plugin" onSubmit={handleInstallSubmit}>
@@ -995,22 +1121,42 @@ export function PluginsDialog({
   );
 }
 
-/* ---------------- 4. THIRD-PARTY MODULE RUNTIME MODAL ---------------- */
+/* ---------------- 4. THIRD-PARTY MODULE RUNTIME MODAL (ARCH-04 DECLARATIVE ACTIONS) ---------------- */
 export function CustomModuleDialog({
   mod,
   onClose,
   onInvokeAction,
+  onEmitEvent,
 }: {
   mod: ModuleState | null;
   onClose: () => void;
   onInvokeAction: (moduleId: string, action: string, payload?: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  onEmitEvent?: (
+    moduleId: string,
+    topic: string,
+    payload: Record<string, unknown>,
+    opts?: EmitEventOptions,
+  ) => Promise<EmitEventAck | void>;
 }) {
   const [actionOutput, setActionOutput] = useState<string>("");
+  const [actionInputs, setActionInputs] = useState<Record<string, string>>({});
   const [running, setRunning] = useState(false);
 
   useEffect(() => {
     setActionOutput("");
+    setActionInputs({});
   }, [mod?.module_id]);
+
+  const clientEntry = mod?.manifest.entrypoints.client;
+  const viewType = clientEntry?.view_type;
+  const unsupportedViewType = Boolean(viewType && viewType !== "declarative" && viewType !== "builtin");
+  const declarativeActions = clientEntry?.actions || [];
+  const declaredClientServerActions = new Set(
+    declarativeActions.map((a) => a.server_action).filter((x): x is string => Boolean(x)),
+  );
+  const extraServerActions = (mod?.manifest.entrypoints.server?.actions || []).filter(
+    (act) => !declaredClientServerActions.has(act),
+  );
 
   return (
     <StudioDialog id="custom-module-dialog" open={Boolean(mod)} onClose={onClose} labelledBy="custom-module-title">
@@ -1020,8 +1166,11 @@ export function CustomModuleDialog({
             <div className="modal-heading">
               <span className="item-icon"><TIcon id={mod.manifest.icon || "puzzle"} /></span>
               <div>
-                <h3 id="custom-module-title">{mod.manifest.name}</h3>
-                <p>{mod.module_id} · v{mod.version} · {mod.kind}</p>
+                <h3 id="custom-module-title">{clientEntry?.title || mod.manifest.name}</h3>
+                <p>
+                  {mod.module_id} · v{mod.version} · {mod.kind}
+                  {clientEntry?.subtitle ? ` · ${clientEntry.subtitle}` : ""}
+                </p>
               </div>
             </div>
             <button type="button" className="x" aria-label="Закрыть модуль" onClick={onClose}>
@@ -1029,12 +1178,100 @@ export function CustomModuleDialog({
             </button>
           </header>
           <div className="modal-body">
-            <p style={{ fontSize: "13px", color: "var(--ink)", margin: "0 0 10px" }}>
-              {mod.manifest.entrypoints.client?.declarative_markdown || mod.manifest.description || "Модуль активен."}
+            {unsupportedViewType && (
+              <p
+                role="alert"
+                style={{
+                  fontSize: "12.5px",
+                  color: "#ffd1d4",
+                  background: "rgba(225,67,77,0.14)",
+                  border: "1px solid rgba(225,67,77,0.3)",
+                  padding: "8px 10px",
+                  borderRadius: "8px",
+                  margin: "0 0 10px",
+                }}
+              >
+                Неподдерживаемый клиентский тип отображения: «{viewType}». Поддерживаются только declarative и builtin.
+              </p>
+            )}
+            <p style={{ fontSize: "13px", color: "var(--ink)", margin: "0 0 10px", whiteSpace: "pre-wrap" }}>
+              {clientEntry?.declarative_markdown || mod.manifest.description || "Модуль активен."}
             </p>
-            {mod.manifest.entrypoints.server?.actions && mod.manifest.entrypoints.server.actions.length > 0 && (
+
+            {declarativeActions.length > 0 && (
+              <div style={{ display: "grid", gap: "8px", marginBottom: "10px" }}>
+                {declarativeActions.map((act) => {
+                  const val = actionInputs[act.id] ?? "";
+                  const hasTarget = Boolean(act.server_action || act.event_topic);
+                  return (
+                    <form
+                      key={act.id}
+                      style={{
+                        display: "grid",
+                        gap: "6px",
+                        padding: "8px 10px",
+                        borderRadius: "9px",
+                        background: "rgba(255,255,255,0.03)",
+                        border: "1px solid rgba(255,255,255,0.08)",
+                      }}
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (!hasTarget) {
+                          setActionOutput(`Действие «${act.label}» не привязано ни к server_action, ни к event_topic.`);
+                          return;
+                        }
+                        setRunning(true);
+                        try {
+                          const payload: Record<string, unknown> = act.input_label ? { input: val } : {};
+                          if (act.server_action) {
+                            const res = await onInvokeAction(mod.module_id, act.server_action, payload);
+                            setActionOutput(JSON.stringify(res, null, 2));
+                          } else if (act.event_topic) {
+                            if (!onEmitEvent) {
+                              throw new Error("Отправка событий модуля недоступна");
+                            }
+                            const ack = await onEmitEvent(mod.module_id, act.event_topic, payload);
+                            setActionOutput(JSON.stringify({ ok: true, topic: act.event_topic, ack }, null, 2));
+                          }
+                        } catch (err) {
+                          setActionOutput(err instanceof Error ? err.message : "Ошибка выполнения");
+                        } finally {
+                          setRunning(false);
+                        }
+                      }}
+                    >
+                      {act.input_label && (
+                        <label className="field" style={{ margin: 0 }}>
+                          {act.input_label}
+                          <input
+                            type="text"
+                            value={val}
+                            onChange={(e) => setActionInputs((prev) => ({ ...prev, [act.id]: e.target.value }))}
+                            placeholder={act.input_label}
+                          />
+                        </label>
+                      )}
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                        <small style={{ color: "var(--sub)", fontSize: "11px" }}>
+                          {act.server_action
+                            ? `server_action: ${act.server_action}`
+                            : act.event_topic
+                              ? `event_topic: ${act.event_topic}`
+                              : "нет обработчика"}
+                        </small>
+                        <button type="submit" className="secondary" disabled={running || !hasTarget}>
+                          {act.label}
+                        </button>
+                      </div>
+                    </form>
+                  );
+                })}
+              </div>
+            )}
+
+            {extraServerActions.length > 0 && (
               <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginBottom: "10px" }}>
-                {mod.manifest.entrypoints.server.actions.map((act) => (
+                {extraServerActions.map((act) => (
                   <button
                     key={act}
                     type="button"
@@ -1057,8 +1294,16 @@ export function CustomModuleDialog({
                 ))}
               </div>
             )}
+
+            {declarativeActions.length === 0 && extraServerActions.length === 0 && !unsupportedViewType && (
+              <p className="empty" style={{ margin: "0 0 8px" }}>
+                Модуль не объявляет интерактивных действий.
+              </p>
+            )}
+
             {actionOutput && (
               <pre
+                id="custom-module-output"
                 style={{
                   background: "var(--fill-side)",
                   padding: "8px",
