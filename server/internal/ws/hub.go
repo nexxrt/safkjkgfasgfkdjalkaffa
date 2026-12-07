@@ -306,6 +306,12 @@ func NewHub(st *store.Store, log *slog.Logger) *Hub {
 	h.sfu = sfu.NewManager(func(deviceID, eventType string, payload map[string]any) {
 		h.SendToDevice(deviceID, eventType, payload)
 	}, log, nil)
+	h.sfu.SetOnPeerRemoved(func(roomID, deviceID, reason string) {
+		// Keep voice room state synchronized if SFU evicts a peer after transport failure.
+		if reason == "ice_failed" || reason == "connection_closed" {
+			h.removeDeviceFromVoice(deviceID)
+		}
+	})
 	return h
 }
 
@@ -864,13 +870,21 @@ func (h *Hub) register(c *Client) bool {
 }
 
 func (h *Hub) unregister(c *Client) {
+	wasCurrent := false
 	h.mu.Lock()
 	if cur, ok := h.clients[c.DeviceID]; ok && cur == c {
 		delete(h.clients, c.DeviceID)
 		c.closeSend()
+		wasCurrent = true
 	}
 	h.mu.Unlock()
-	_ = c.Conn.Close(websocket.StatusNormalClosure, "bye")
+	if c.Conn != nil {
+		_ = c.Conn.Close(websocket.StatusNormalClosure, "bye")
+	}
+	if !wasCurrent {
+		// Replaced by a newer WS connection for the same device; never tear down its active SFU/voice session!
+		return
+	}
 	if h.sfu != nil {
 		h.sfu.RemoveDevice(c.DeviceID)
 	}
@@ -1996,9 +2010,10 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			Deafened  bool   `json:"deafened"`
 			CamOn     bool   `json:"cam_on"`
 			ScreenOn  bool   `json:"screen_on"`
+			MediaE2EE bool   `json:"media_e2ee"`
 		}
 		if err := json.Unmarshal(env.Payload, &p); err == nil && p.ChannelID != "" {
-			h.handleVoiceJoin(c, p.ChannelID, p.Muted, p.Deafened, p.CamOn, p.ScreenOn)
+			h.handleVoiceJoin(c, p.ChannelID, p.Muted, p.Deafened, p.CamOn, p.ScreenOn, p.MediaE2EE)
 		}
 
 	case "voice.leave":
@@ -2089,6 +2104,13 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		}
 		answerSDP, err := h.sfu.HandleOffer(p.RoomID, c.DeviceID, p.SDP)
 		if err != nil {
+			if errors.Is(err, sfu.ErrPeerMissing) {
+				h.SendToDevice(c.DeviceID, "sfu.rejoin_required", map[string]any{
+					"room_id": p.RoomID,
+					"reason":  "peer_missing",
+				})
+				return
+			}
 			h.SendToDevice(c.DeviceID, "sfu.error", map[string]any{
 				"room_id": p.RoomID,
 				"error":   err.Error(),
@@ -2216,11 +2238,15 @@ func (h *Hub) sendPresenceSnapshot(c *Client) {
 
 func (h *Hub) broadcastPresence(userID, deviceID string, online bool) {
 	aggOnline := h.IsUserOnline(userID)
+	status := "online"
+	if h.store != nil {
+		status = h.store.GetUserPresenceStatus(userID)
+	}
 	h.BroadcastEvent("presence", map[string]any{
 		"user_id":         userID,
 		"device_id":       deviceID,
 		"online":          aggOnline,
 		"platforms":       h.UserPlatforms(userID),
-		"presence_status": h.store.GetUserPresenceStatus(userID),
+		"presence_status": status,
 	}, "")
 }

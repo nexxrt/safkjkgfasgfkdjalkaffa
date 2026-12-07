@@ -71,14 +71,18 @@ func NewServer(cfg config.Config, st *store.Store, am *auth.Manager, hub *ws.Hub
 }
 
 func (s *Server) buildSFUICEServers() []webrtc.ICEServer {
-	isLocalHost := s.cfg.TurnHost == "" || s.cfg.TurnHost == "localhost" || s.cfg.TurnHost == "127.0.0.1"
+	turnHost := strings.TrimSpace(s.cfg.SFUTurnHost)
+	if turnHost == "" {
+		turnHost = strings.TrimSpace(s.cfg.TurnHost)
+	}
+	isLocalHost := turnHost == "" || turnHost == "localhost" || turnHost == "127.0.0.1"
 	if isLocalHost {
 		return []webrtc.ICEServer{
 			{URLs: []string{"stun:stun.l.google.com:19302"}},
 		}
 	}
 	servers := []webrtc.ICEServer{
-		{URLs: []string{"stun:stun.l.google.com:19302", fmt.Sprintf("stun:%s:%d", s.cfg.TurnHost, s.cfg.TurnPort)}},
+		{URLs: []string{"stun:stun.l.google.com:19302", fmt.Sprintf("stun:%s:%d", turnHost, s.cfg.TurnPort)}},
 	}
 	if s.cfg.TurnSecret != "" {
 		ttlHours := s.cfg.TurnTTLHours
@@ -90,15 +94,29 @@ func (s *Server) buildSFUICEServers() []webrtc.ICEServer {
 		mac := hmac.New(sha1.New, []byte(s.cfg.TurnSecret))
 		mac.Write([]byte(username))
 		credential := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-		servers = append(servers, webrtc.ICEServer{
-			URLs: []string{
-				fmt.Sprintf("turn:%s:%d?transport=udp", s.cfg.TurnHost, s.cfg.TurnPort),
-				fmt.Sprintf("turn:%s:%d?transport=tcp", s.cfg.TurnHost, s.cfg.TurnPort),
+		// Separate UDP and TCP TURN entries so Pion attempts both transports independently.
+		servers = append(servers,
+			webrtc.ICEServer{
+				URLs:           []string{fmt.Sprintf("turn:%s:%d?transport=udp", turnHost, s.cfg.TurnPort)},
+				Username:       username,
+				Credential:     credential,
+				CredentialType: webrtc.ICECredentialTypePassword,
 			},
-			Username:       username,
-			Credential:     credential,
-			CredentialType: webrtc.ICECredentialTypePassword,
-		})
+			webrtc.ICEServer{
+				URLs:           []string{fmt.Sprintf("turn:%s:%d?transport=tcp", turnHost, s.cfg.TurnPort)},
+				Username:       username,
+				Credential:     credential,
+				CredentialType: webrtc.ICECredentialTypePassword,
+			},
+		)
+		if s.cfg.TurnTLSPort > 0 {
+			servers = append(servers, webrtc.ICEServer{
+				URLs:           []string{fmt.Sprintf("turns:%s:%d?transport=tcp", turnHost, s.cfg.TurnTLSPort)},
+				Username:       username,
+				Credential:     credential,
+				CredentialType: webrtc.ICECredentialTypePassword,
+			})
+		}
 	}
 	return servers
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ const (
 	MaxRooms               = 32
 	rtpForwardBufSize      = 4096
 	pliRateLimitInterval   = 500 * time.Millisecond
+	iceFailEvictionGrace   = 8 * time.Second
 )
 
 var (
@@ -52,6 +54,7 @@ type peerSession struct {
 	iceBuffered        bool
 	pendingICE         []webrtc.ICECandidateInit
 	needsRenegotiation bool
+	failTimer          *time.Timer
 	closed             bool
 }
 
@@ -78,18 +81,26 @@ type room struct {
 // packets, preserving client-side WebRTC Encoded Transform (Insertable Streams)
 // Media E2EE v4 without server access to plaintext audio/video.
 type Manager struct {
-	mu          sync.Mutex
-	rooms       map[string]*room
-	byDevice    map[string]string // deviceID -> roomID
-	signal      SignalFunc
-	log         *slog.Logger
-	ice         []webrtc.ICEServer
-	iceProvider func() []webrtc.ICEServer
-	api         *webrtc.API
+	mu            sync.Mutex
+	rooms         map[string]*room
+	byDevice      map[string]string // deviceID -> roomID
+	signal        SignalFunc
+	onPeerRemoved func(roomID, deviceID, reason string)
+	log           *slog.Logger
+	ice           []webrtc.ICEServer
+	iceProvider   func() []webrtc.ICEServer
+	api           *webrtc.API
 
 	forwardedPackets atomic.Uint64
 	forwardedBytes   atomic.Uint64
 	plisForwarded    atomic.Uint64
+}
+
+// SetOnPeerRemoved registers a callback invoked when the SFU evicts a peer due to transport failure/close.
+func (m *Manager) SetOnPeerRemoved(fn func(roomID, deviceID, reason string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onPeerRemoved = fn
 }
 
 func NewManager(signal SignalFunc, log *slog.Logger, iceServers []webrtc.ICEServer) *Manager {
@@ -113,11 +124,27 @@ func NewManager(signal SignalFunc, log *slog.Logger, iceServers []webrtc.ICEServ
 
 func buildDefaultWebRTCAPI(log *slog.Logger) *webrtc.API {
 	se := webrtc.SettingEngine{}
-	minPort, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("SFU_UDP_MIN_PORT")))
-	maxPort, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("SFU_UDP_MAX_PORT")))
-	if minPort > 0 && maxPort >= minPort && maxPort <= 65535 {
-		if err := se.SetEphemeralUDPPortRange(uint16(minPort), uint16(maxPort)); err != nil && log != nil {
-			log.Warn("invalid SFU UDP port range ignored", "min", minPort, "max", maxPort, "err", err)
+	// Prefer IPv4 UDP+TCP so IPv4-only Docker bridges never stall on unreachable link-local IPv6 candidates.
+	se.SetNetworkTypes([]webrtc.NetworkType{
+		webrtc.NetworkTypeUDP4,
+		webrtc.NetworkTypeTCP4,
+	})
+	if muxPort, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("SFU_UDP_PORT"))); muxPort > 0 && muxPort <= 65535 {
+		if udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: muxPort}); err == nil {
+			se.SetICEUDPMux(webrtc.NewICEUDPMux(nil, udpConn))
+			if log != nil {
+				log.Info("sfu single-port ICEUDPMux enabled", "udp_port", muxPort)
+			}
+		} else if log != nil {
+			log.Warn("sfu failed to bind SFU_UDP_PORT; falling back to ephemeral/TURN", "udp_port", muxPort, "err", err)
+		}
+	} else {
+		minPort, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("SFU_UDP_MIN_PORT")))
+		maxPort, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("SFU_UDP_MAX_PORT")))
+		if minPort > 0 && maxPort >= minPort && maxPort <= 65535 {
+			if err := se.SetEphemeralUDPPortRange(uint16(minPort), uint16(maxPort)); err != nil && log != nil {
+				log.Warn("invalid SFU UDP port range ignored", "min", minPort, "max", maxPort, "err", err)
+			}
 		}
 	}
 	if natIP := strings.TrimSpace(os.Getenv("SFU_NAT_1TO1_IP")); natIP != "" {
@@ -184,7 +211,10 @@ func (m *Manager) newPeerConnection(ice []webrtc.ICEServer) (*webrtc.PeerConnect
 	m.mu.Lock()
 	api := m.api
 	m.mu.Unlock()
-	cfg := webrtc.Configuration{ICEServers: ice}
+	cfg := webrtc.Configuration{
+		ICEServers:   ice,
+		BundlePolicy: webrtc.BundlePolicyMaxBundle,
+	}
 	if api != nil {
 		return api.NewPeerConnection(cfg)
 	}
@@ -246,6 +276,7 @@ func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPe
 		if c == nil || m.signal == nil {
 			return
 		}
+		m.log.Debug("sfu ice candidate gathered", "room_id", roomID, "device_id", deviceID, "type", c.Typ.String(), "protocol", c.Protocol.String())
 		init := c.ToJSON()
 		peer.mu.Lock()
 		if peer.closed {
@@ -264,9 +295,31 @@ func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPe
 		})
 	})
 
+	pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
+		m.log.Info("sfu ice connection state", "room_id", roomID, "device_id", deviceID, "state", state.String())
+	})
+
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
-			go m.leaveIfSame(roomID, deviceID, peer)
+		m.log.Info("sfu peer connection state", "room_id", roomID, "device_id", deviceID, "state", state.String())
+		switch state {
+		case webrtc.PeerConnectionStateConnected, webrtc.PeerConnectionStateConnecting:
+			peer.mu.Lock()
+			if peer.failTimer != nil {
+				peer.failTimer.Stop()
+				peer.failTimer = nil
+			}
+			peer.mu.Unlock()
+		case webrtc.PeerConnectionStateFailed:
+			// Give client ICE restart a bounded grace window before evicting so sfu.offer restart succeeds cleanly.
+			peer.mu.Lock()
+			if !peer.closed && peer.failTimer == nil {
+				peer.failTimer = time.AfterFunc(iceFailEvictionGrace, func() {
+					m.evictTransportFailure(roomID, deviceID, peer, "ice_failed")
+				})
+			}
+			peer.mu.Unlock()
+		case webrtc.PeerConnectionStateClosed:
+			go m.evictTransportFailure(roomID, deviceID, peer, "connection_closed")
 		}
 	})
 
@@ -780,17 +833,35 @@ func (m *Manager) Leave(roomID, deviceID string) {
 	m.leaveIfSame(roomID, deviceID, nil)
 }
 
-func (m *Manager) leaveIfSame(roomID, deviceID string, expected *peerSession) {
+func (m *Manager) evictTransportFailure(roomID, deviceID string, expected *peerSession, reason string) {
+	if !m.leaveIfSame(roomID, deviceID, expected) {
+		return
+	}
+	m.mu.Lock()
+	cb := m.onPeerRemoved
+	m.mu.Unlock()
+	if cb != nil {
+		cb(roomID, deviceID, reason)
+	}
+	if m.signal != nil {
+		m.signal(deviceID, "sfu.rejoin_required", map[string]any{
+			"room_id": roomID,
+			"reason":  reason,
+		})
+	}
+}
+
+func (m *Manager) leaveIfSame(roomID, deviceID string, expected *peerSession) bool {
 	m.mu.Lock()
 	rm, ok := m.rooms[roomID]
 	if !ok {
 		m.mu.Unlock()
-		return
+		return false
 	}
 	peer, exists := rm.peers[deviceID]
 	if !exists || (expected != nil && peer != expected) {
 		m.mu.Unlock()
-		return
+		return false
 	}
 	delete(rm.peers, deviceID)
 	if m.byDevice[deviceID] == roomID {
@@ -814,6 +885,10 @@ func (m *Manager) leaveIfSame(roomID, deviceID string, expected *peerSession) {
 
 	peer.mu.Lock()
 	peer.closed = true
+	if peer.failTimer != nil {
+		peer.failTimer.Stop()
+		peer.failTimer = nil
+	}
 	pc := peer.pc
 	peer.pc = nil
 	peer.pendingICE = nil
@@ -835,6 +910,7 @@ func (m *Manager) leaveIfSame(roomID, deviceID string, expected *peerSession) {
 			})
 		}
 	}
+	return true
 }
 
 // RemoveDevice cleans up any SFU room membership when a client disconnects from WebSocket.
@@ -907,6 +983,10 @@ func (m *Manager) CloseAll() {
 		for _, peer := range rm.peers {
 			peer.mu.Lock()
 			peer.closed = true
+			if peer.failTimer != nil {
+				peer.failTimer.Stop()
+				peer.failTimer = nil
+			}
 			if peer.pc != nil {
 				pcs = append(pcs, peer.pc)
 				peer.pc = nil

@@ -21,6 +21,7 @@ type Config struct {
 	TurnSecret           string
 	TurnRealm            string
 	TurnHost             string
+	SFUTurnHost          string
 	TurnPort             int
 	TurnTLSPort          int
 	TurnTTLHours         int
@@ -50,6 +51,7 @@ func Load() Config {
 		TurnSecret:           envStr("TURN_SECRET", ""),
 		TurnRealm:            envStr("TURN_REALM", "localhost"),
 		TurnHost:             envStr("TURN_HOST", "localhost"),
+		SFUTurnHost:          strings.TrimSpace(os.Getenv("SFU_TURN_HOST")),
 		TurnPort:             envInt("TURN_PORT", 3478),
 		TurnTLSPort:          envInt("TURN_TLS_PORT", 5349),
 		TurnTTLHours:         envInt("TURN_TTL_HOURS", 12),

@@ -13,14 +13,15 @@ import (
 
 // VoiceParticipant describes one live connected device inside a multi-user voice channel.
 type VoiceParticipant struct {
-	UserID   string `json:"user_id"`
-	DeviceID string `json:"device_id"`
-	Muted    bool   `json:"muted"`
-	Deafened bool   `json:"deafened"`
-	Speaking bool   `json:"speaking"`
-	CamOn    bool   `json:"cam_on"`
-	ScreenOn bool   `json:"screen_on"`
-	JoinedAt int64  `json:"joined_at"`
+	UserID    string `json:"user_id"`
+	DeviceID  string `json:"device_id"`
+	Muted     bool   `json:"muted"`
+	Deafened  bool   `json:"deafened"`
+	Speaking  bool   `json:"speaking"`
+	CamOn     bool   `json:"cam_on"`
+	ScreenOn  bool   `json:"screen_on"`
+	MediaE2EE bool   `json:"media_e2ee"`
+	JoinedAt  int64  `json:"joined_at"`
 }
 
 // VoiceRoomSnapshot summarizes active participants for a single voice channel.
@@ -145,7 +146,7 @@ func (h *Hub) broadcastVoiceRoomUpdate(channelID string) {
 	}, "")
 }
 
-func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camOn, screenOn bool) {
+func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camOn, screenOn, mediaE2EE bool) {
 	if c == nil || c.isMCPClient() {
 		return
 	}
@@ -225,15 +226,17 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 		existing.Deafened = deafened
 		existing.CamOn = camOn
 		existing.ScreenOn = screenOn
+		existing.MediaE2EE = mediaE2EE
 	} else {
 		roomMembers[c.DeviceID] = &VoiceParticipant{
-			UserID:   c.UserID,
-			DeviceID: c.DeviceID,
-			Muted:    muted,
-			Deafened: deafened,
-			CamOn:    camOn,
-			ScreenOn: screenOn,
-			JoinedAt: now,
+			UserID:    c.UserID,
+			DeviceID:  c.DeviceID,
+			Muted:     muted,
+			Deafened:  deafened,
+			CamOn:     camOn,
+			ScreenOn:  screenOn,
+			MediaE2EE: mediaE2EE,
+			JoinedAt:  now,
 		}
 	}
 	h.voiceDeviceRoom[c.DeviceID] = channelID
