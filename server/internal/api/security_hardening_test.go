@@ -141,17 +141,18 @@ func TestModuleCallerACLKvActionsEventsAndSecrets(t *testing.T) {
 	aliceWS := dialTestWS(t, ts.URL, memberAToken)
 	bobWS := dialTestWS(t, ts.URL, memberBToken)
 
+	fixtureSecret := "fixture-redacted-value-000"
 	if rr := doJSON(t, handler, http.MethodPut, "/api/modules/community.acl-test/settings", adminToken, map[string]any{
 		"settings": map[string]any{
 			"public_note": "visible",
-			"api_token":   "synthetic-secret-xyz-789",
+			"api_token":   fixtureSecret,
 		},
 	}); rr.Code != http.StatusOK {
 		t.Fatalf("update settings with secret: %d %s", rr.Code, rr.Body.String())
 	}
 	wsUpd := readWSEvent(t, aliceWS, "module.updated", 3*time.Second)
 	wsBytes, _ := json.Marshal(wsUpd)
-	if strings.Contains(string(wsBytes), "synthetic-secret-xyz-789") || strings.Contains(string(wsBytes), "hooks.example.com") {
+	if strings.Contains(string(wsBytes), fixtureSecret) || strings.Contains(string(wsBytes), "hooks.example.com") {
 		t.Fatalf("HC-50 violation: WS module.updated leaked secret or webhook_url: %s", string(wsBytes))
 	}
 	for _, ep := range []string{"/api/modules", "/api/modules/community.acl-test"} {
@@ -159,7 +160,7 @@ func TestModuleCallerACLKvActionsEventsAndSecrets(t *testing.T) {
 		if rr.Code != http.StatusOK {
 			t.Fatalf("GET %s failed: %d", ep, rr.Code)
 		}
-		if strings.Contains(rr.Body.String(), "synthetic-secret-xyz-789") || strings.Contains(rr.Body.String(), "hooks.example.com") {
+		if strings.Contains(rr.Body.String(), fixtureSecret) || strings.Contains(rr.Body.String(), "hooks.example.com") {
 			t.Fatalf("HC-50 violation: %s leaked secret or webhook_url: %s", ep, rr.Body.String())
 		}
 	}
@@ -167,7 +168,7 @@ func TestModuleCallerACLKvActionsEventsAndSecrets(t *testing.T) {
 		t.Fatalf("member GET /secrets must be 403, got %d", rr.Code)
 	}
 	rrAdminSec := doJSON(t, handler, http.MethodGet, "/api/modules/community.acl-test/secrets", adminToken, nil)
-	if rrAdminSec.Code != http.StatusOK || !strings.Contains(rrAdminSec.Body.String(), "synthetic-secret-xyz-789") {
+	if rrAdminSec.Code != http.StatusOK || !strings.Contains(rrAdminSec.Body.String(), fixtureSecret) {
 		t.Fatalf("admin GET /secrets failed: %d %s", rrAdminSec.Code, rrAdminSec.Body.String())
 	}
 
