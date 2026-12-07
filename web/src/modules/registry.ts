@@ -31,7 +31,28 @@ import { ModuleEventBus } from "./event-bus";
  */
 const STORAGE_PREFIX_V2 = "hc_mod_v2:";
 const LEGACY_STORAGE_PREFIX = "hc_mod_";
+const CLIENT_DISABLED_MODULES_PREF = "hc_client_disabled_modules_v1";
 const MAX_DEDUPED_EVENT_IDS = 512;
+
+function readClientDisabledModules(): Set<string> {
+  if (typeof window === "undefined") return new Set();
+  try {
+    const raw = window.localStorage.getItem(CLIENT_DISABLED_MODULES_PREF);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((v): v is string => typeof v === "string" && v.length > 0));
+    }
+  } catch {}
+  return new Set();
+}
+
+function writeClientDisabledModules(ids: Set<string>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(CLIENT_DISABLED_MODULES_PREF, JSON.stringify(Array.from(ids)));
+  } catch {}
+}
 
 export function moduleStoragePrefix(moduleId: string): string {
   return `${STORAGE_PREFIX_V2}${moduleId.length}:${moduleId}:`;
@@ -241,6 +262,7 @@ export function createScopedCoreAPI(
 
 export interface ModuleRuntimeSnapshot {
   modules: ModuleState[];
+  localDisabledIds: string[];
   registryState: ModuleRegistryState;
   registryError: string | null;
   loading: boolean;
@@ -267,6 +289,7 @@ export class ModuleRuntimeController {
   private disposed = false;
 
   private modules: ModuleState[] = [];
+  private localDisabledIds: Set<string> = readClientDisabledModules();
   private registryState: ModuleRegistryState = "idle";
   private registryError: string | null = null;
   private loading = false;
@@ -363,12 +386,27 @@ export class ModuleRuntimeController {
     for (const [k, v] of this.lifecycle.entries()) adapterStates[k] = v;
     return {
       modules: this.modules,
+      localDisabledIds: Array.from(this.localDisabledIds),
       registryState: this.registryState,
       registryError: this.registryError,
       loading: this.loading,
       moduleErrors: { ...this.moduleErrors },
       adapterStates,
     };
+  }
+
+  isModuleLocallyDisabled(moduleId: string): boolean {
+    return this.localDisabledIds.has(moduleId);
+  }
+
+  setModuleLocallyDisabled(moduleId: string, disabled: boolean): void {
+    const next = new Set(this.localDisabledIds);
+    if (disabled) next.add(moduleId);
+    else next.delete(moduleId);
+    this.localDisabledIds = next;
+    writeClientDisabledModules(next);
+    this.notify();
+    void this.syncAdapters();
   }
 
   private setAdapterState(id: string, next: AdapterLifecycleState): void {
@@ -425,7 +463,13 @@ export class ModuleRuntimeController {
     for (const adapter of this.adapters) {
       const state = byId.get(adapter.id);
       const shouldBeActive = Boolean(
-        !this.disposed && this.token && this.registryState === "ready" && state && state.enabled && state.status === "active",
+        !this.disposed &&
+          this.token &&
+          this.registryState === "ready" &&
+          state &&
+          state.enabled &&
+          state.status === "active" &&
+          !this.localDisabledIds.has(adapter.id),
       );
       this.desiredActive.set(adapter.id, shouldBeActive);
       const cur = this.lifecycle.get(adapter.id) ?? "idle";
@@ -527,17 +571,18 @@ export class ModuleRuntimeController {
   }
 
   // HC-37: Tri-state availability and strictly fail-closed isModuleEnabled
+  // Combines authoritative server-side enabled state with per-client local disable preference.
   getModuleAvailability(moduleId: string): ModuleAvailability {
     if (this.registryState === "loading") return "loading";
     if (this.registryState !== "ready") return "unknown";
     const m = this.modules.find((item) => item.module_id === moduleId);
-    return m && m.enabled && m.status === "active" ? "enabled" : "disabled";
+    return m && m.enabled && m.status === "active" && !this.localDisabledIds.has(moduleId) ? "enabled" : "disabled";
   }
 
   isModuleEnabled(moduleId: string): boolean {
     if (this.registryState !== "ready") return false;
     const m = this.modules.find((item) => item.module_id === moduleId);
-    return Boolean(m && m.enabled && m.status === "active");
+    return Boolean(m && m.enabled && m.status === "active" && !this.localDisabledIds.has(moduleId));
   }
 
   resolveContributions(ctx: ModuleContributionContext): ModuleContributions[] {
@@ -545,7 +590,7 @@ export class ModuleRuntimeController {
     const adapterMap = new Map(this.adapters.map((a) => [a.id, a]));
     const out: ModuleContributions[] = [];
     for (const mod of this.modules) {
-      if (!mod.enabled || mod.status !== "active") continue;
+      if (!mod.enabled || mod.status !== "active" || this.localDisabledIds.has(mod.module_id)) continue;
       const adapter = adapterMap.get(mod.module_id);
       if (adapter?.getContributions) {
         out.push({ moduleId: mod.module_id, ...adapter.getContributions(mod, ctx) });
@@ -716,17 +761,26 @@ export function useModules({ token, apiFetch, adapters = [] }: UseModulesParams)
   const getModuleAvailability = useCallback(
     (moduleId: string) => ctrl.getModuleAvailability(moduleId),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ctrl, snapshot.modules, snapshot.registryState],
+    [ctrl, snapshot.modules, snapshot.registryState, snapshot.localDisabledIds],
   );
   const isModuleEnabled = useCallback(
     (moduleId: string) => ctrl.isModuleEnabled(moduleId),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ctrl, snapshot.modules, snapshot.registryState],
+    [ctrl, snapshot.modules, snapshot.registryState, snapshot.localDisabledIds],
+  );
+  const isModuleLocallyDisabled = useCallback(
+    (moduleId: string) => ctrl.isModuleLocallyDisabled(moduleId),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [ctrl, snapshot.localDisabledIds],
+  );
+  const setModuleLocallyDisabled = useCallback(
+    (moduleId: string, disabled: boolean) => ctrl.setModuleLocallyDisabled(moduleId, disabled),
+    [ctrl],
   );
   const resolveContributions = useCallback(
     (ctx: ModuleContributionContext) => ctrl.resolveContributions(ctx),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ctrl, snapshot.modules, snapshot.registryState],
+    [ctrl, snapshot.modules, snapshot.registryState, snapshot.localDisabledIds],
   );
   const installModule = useCallback((manifest: ModuleManifest) => ctrl.installModule(manifest), [ctrl]);
   const updateModule = useCallback(
@@ -750,6 +804,7 @@ export function useModules({ token, apiFetch, adapters = [] }: UseModulesParams)
 
   return {
     modules: snapshot.modules,
+    localDisabledIds: snapshot.localDisabledIds,
     registryState: snapshot.registryState,
     registryError: snapshot.registryError,
     loading: snapshot.loading,
@@ -759,6 +814,8 @@ export function useModules({ token, apiFetch, adapters = [] }: UseModulesParams)
     refreshModules,
     getModuleAvailability,
     isModuleEnabled,
+    isModuleLocallyDisabled,
+    setModuleLocallyDisabled,
     resolveContributions,
     installModule,
     updateModule,

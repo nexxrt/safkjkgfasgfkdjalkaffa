@@ -338,7 +338,7 @@ export function AdminMcpKeysTab({
   return (
     <div className="space-y-5" data-testid="admin-mcp-keys-panel">
       {/* Summary & refresh bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-700/80 bg-[#1e1f22] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-700/80 bg-[#1a1a1f] px-4 py-3">
         <div className="flex flex-wrap items-center gap-4 text-xs">
           <div>
             <span className="text-zinc-400">Всего ключей: </span>
@@ -359,7 +359,7 @@ export function AdminMcpKeysTab({
               type="checkbox"
               checked={showRevoked}
               onChange={(e) => setShowRevoked(e.target.checked)}
-              className="rounded border-zinc-600 bg-zinc-800 accent-indigo-500"
+              className="rounded border-zinc-600 bg-zinc-800 accent-[#6986a8]"
             />
             Показать отозванные
           </label>
@@ -415,7 +415,7 @@ export function AdminMcpKeysTab({
                 <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-300">
                   <span>Единый Zero-Knowledge ключ для E2EE-чата (только для локального hypercord-mcp / ботов — эпох выдано: {createdSecret.e2eeEpochsGranted ?? 0})</span>
                 </div>
-                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/40 bg-[#1e1f22] px-3 py-2">
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/40 bg-[#1a1a1f] px-3 py-2">
                   <code
                     data-testid="mcp-created-e2ee-secret-value"
                     className="flex-1 break-all font-mono text-xs text-emerald-300 select-all"
@@ -440,7 +440,7 @@ export function AdminMcpKeysTab({
                   ? "Стандартный HTTP API-ключ (для прямого HTTP MCP без E2EE-чата: Kanban, каналы, FX, метрики)"
                   : "API-ключ (только URL + этот ключ)"}
               </div>
-              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-[#1e1f22] px-3 py-2">
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-[#1a1a1f] px-3 py-2">
                 <code
                   data-testid="mcp-created-secret-value"
                   className="flex-1 break-all font-mono text-xs text-emerald-300 select-all"
@@ -464,7 +464,7 @@ export function AdminMcpKeysTab({
                 data-testid="mcp-test-connection-btn"
                 onClick={handleTestConnection}
                 disabled={testingConn}
-                className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                className="flex items-center gap-1.5 rounded-lg bg-[#6986a8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#7b97b8] disabled:opacity-50"
               >
                 <Shield className="h-3.5 w-3.5" />
                 {testingConn ? "Проверка..." : "Проверить подключение (mcp_whoami)"}
@@ -503,7 +503,7 @@ export function AdminMcpKeysTab({
                       onClick={() => setSnippetTab(tab.id)}
                       className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
                         snippetTab === tab.id
-                          ? "bg-indigo-600 text-white"
+                          ? "bg-[#6986a8] text-white"
                           : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
                       }`}
                     >
@@ -513,13 +513,13 @@ export function AdminMcpKeysTab({
                 </div>
 
                 {snippetTab === "http" && (
-                  <div className="rounded-lg border border-zinc-700/80 bg-[#1e1f22] p-2.5">
+                  <div className="rounded-lg border border-zinc-700/80 bg-[#1a1a1f] p-2.5">
                     <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-zinc-400">
                       <span>Streamable HTTP MCP JSON (только URL + API-ключ)</span>
                       <button
                         type="button"
                         onClick={() => markCopied("http", snippets.httpConfigJson)}
-                        className="flex items-center gap-1 text-indigo-400 hover:text-indigo-300"
+                        className="flex items-center gap-1 text-[#89acd7] hover:text-[#a4c3e8]"
                       >
                         {copiedId === "http" ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                         {copiedId === "http" ? "Скопировано" : "Копировать"}
@@ -532,13 +532,13 @@ export function AdminMcpKeysTab({
                 )}
 
                 {snippetTab === "stdio" && (
-                  <div className="rounded-lg border border-zinc-700/80 bg-[#1e1f22] p-2.5">
+                  <div className="rounded-lg border border-zinc-700/80 bg-[#1a1a1f] p-2.5">
                     <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-zinc-400">
                       <span>hypercord-mcp stdio (URL + 1 ключ, авто-E2EE всех эпох)</span>
                       <button
                         type="button"
                         onClick={() => markCopied("stdio", snippets.stdioConfigJson)}
-                        className="flex items-center gap-1 text-indigo-400 hover:text-indigo-300"
+                        className="flex items-center gap-1 text-[#89acd7] hover:text-[#a4c3e8]"
                       >
                         {copiedId === "stdio" ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                         {copiedId === "stdio" ? "Скопировано" : "Копировать"}
@@ -551,13 +551,13 @@ export function AdminMcpKeysTab({
                 )}
 
                 {snippetTab === "bot" && (
-                  <div className="rounded-lg border border-zinc-700/80 bg-[#1e1f22] p-2.5">
+                  <div className="rounded-lg border border-zinc-700/80 bg-[#1a1a1f] p-2.5">
                     <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-zinc-400">
                       <span>hypercord-kanban-bot .env (2 строки, без ROOM_KEY и EPOCH)</span>
                       <button
                         type="button"
                         onClick={() => markCopied("bot-env", snippets.kanbanBotEnv)}
-                        className="flex items-center gap-1 text-indigo-400 hover:text-indigo-300"
+                        className="flex items-center gap-1 text-[#89acd7] hover:text-[#a4c3e8]"
                       >
                         {copiedId === "bot-env" ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                         {copiedId === "bot-env" ? "Скопировано" : "Копировать"}
@@ -575,13 +575,13 @@ export function AdminMcpKeysTab({
                       { id: "curl", label: "curl (POST /mcp)", value: snippets.curlCmd },
                       { id: "ps", label: "PowerShell", value: snippets.powershellCmd },
                     ].map((item) => (
-                      <div key={item.id} className="rounded-lg border border-zinc-700/80 bg-[#1e1f22] p-2.5">
+                      <div key={item.id} className="rounded-lg border border-zinc-700/80 bg-[#1a1a1f] p-2.5">
                         <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-zinc-400">
                           <span>{item.label}</span>
                           <button
                             type="button"
                             onClick={() => markCopied(item.id, item.value)}
-                            className="flex items-center gap-1 text-indigo-400 hover:text-indigo-300"
+                            className="flex items-center gap-1 text-[#89acd7] hover:text-[#a4c3e8]"
                           >
                             {copiedId === item.id ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                             {copiedId === item.id ? "Скопировано" : "Копировать"}
@@ -603,11 +603,11 @@ export function AdminMcpKeysTab({
       {/* Create Key Form */}
       <form
         onSubmit={handleCreateKey}
-        className="rounded-xl border border-zinc-700/80 bg-[#1e1f22] p-4 space-y-4"
+        className="rounded-xl border border-zinc-700/80 bg-[#1a1a1f] p-4 space-y-4"
       >
         <div className="flex items-center justify-between">
           <h3 className="flex items-center gap-2 text-sm font-bold text-white">
-            <Plus className="h-4 w-4 text-indigo-400" />
+            <Plus className="h-4 w-4 text-[#89acd7]" />
             Выпустить новый MCP-ключ
           </h3>
           <span className="text-[11px] text-zinc-400">SHA-256 на сервере • Заголовок Authorization: Bearer</span>
@@ -623,7 +623,7 @@ export function AdminMcpKeysTab({
               onChange={(e) => setKeyName(e.target.value)}
               placeholder="Например: cursor-kanban"
               maxLength={80}
-              className="w-full rounded-lg border border-zinc-700 bg-[#2b2d31] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+              className="w-full rounded-lg border border-zinc-700 bg-[#242429] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-[#6986a8] focus:outline-none"
             />
           </div>
 
@@ -633,7 +633,7 @@ export function AdminMcpKeysTab({
               data-testid="mcp-key-owner-select"
               value={ownerUserId}
               onChange={(e) => setOwnerUserId(e.target.value)}
-              className="w-full rounded-lg border border-zinc-700 bg-[#2b2d31] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+              className="w-full rounded-lg border border-zinc-700 bg-[#242429] px-3 py-2 text-sm text-white focus:border-[#6986a8] focus:outline-none"
             >
               {members.map((m) => (
                 <option key={m.user_id} value={m.user_id}>
@@ -649,7 +649,7 @@ export function AdminMcpKeysTab({
               <select
                 value={expiryMode}
                 onChange={(e) => setExpiryMode(e.target.value as typeof expiryMode)}
-                className="w-full rounded-lg border border-zinc-700 bg-[#2b2d31] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-zinc-700 bg-[#242429] px-3 py-2 text-sm text-white focus:border-[#6986a8] focus:outline-none"
               >
                 <option value="24">24 часа</option>
                 <option value="168">7 дней</option>
@@ -665,7 +665,7 @@ export function AdminMcpKeysTab({
                   max={87600}
                   value={customExpiryHours}
                   onChange={(e) => setCustomExpiryHours(e.target.value)}
-                  className="w-24 rounded-lg border border-zinc-700 bg-[#2b2d31] px-2.5 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                  className="w-24 rounded-lg border border-zinc-700 bg-[#242429] px-2.5 py-2 text-sm text-white focus:border-[#6986a8] focus:outline-none"
                 />
               )}
             </div>
@@ -689,8 +689,8 @@ export function AdminMcpKeysTab({
                   title={MCP_PRESET_META[preset].description}
                   className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
                     active
-                      ? "border-indigo-500 bg-indigo-600/25 text-indigo-200"
-                      : "border-zinc-700 bg-[#2b2d31] text-zinc-300 hover:border-zinc-500"
+                      ? "border-[#6986a8] bg-[#6986a8]/25 text-[#cfe0f5]"
+                      : "border-zinc-700 bg-[#242429] text-zinc-300 hover:border-zinc-500"
                   }`}
                 >
                   {MCP_PRESET_META[preset].label}
@@ -700,7 +700,7 @@ export function AdminMcpKeysTab({
             <button
               type="button"
               onClick={() => setShowCustomScopes((v) => !v)}
-              className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-[#2b2d31] px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-500"
+              className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-[#242429] px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-500"
             >
               Настроить права вручную
               {showCustomScopes ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
@@ -716,7 +716,7 @@ export function AdminMcpKeysTab({
 
         {/* Granular scopes grid */}
         {showCustomScopes && (
-          <div className="grid gap-3 rounded-lg border border-zinc-700/70 bg-[#2b2d31]/70 p-3 md:grid-cols-2">
+          <div className="grid gap-3 rounded-lg border border-zinc-700/70 bg-[#242429]/70 p-3 md:grid-cols-2">
             {MCP_SCOPE_GROUPS.map((group) => (
               <div key={group.id} className="space-y-1.5">
                 <div className="text-[11px] font-bold uppercase text-zinc-400">{group.label}</div>
@@ -740,7 +740,7 @@ export function AdminMcpKeysTab({
                             disabled={disabled}
                             checked={checked}
                             onChange={() => toggleScope(scope)}
-                            className="rounded border-zinc-600 bg-zinc-800 accent-indigo-500"
+                            className="rounded border-zinc-600 bg-zinc-800 accent-[#6986a8]"
                           />
                           <span className="truncate text-zinc-200">{label}</span>
                         </span>
@@ -776,7 +776,7 @@ export function AdminMcpKeysTab({
                     className={`rounded-md border px-2 py-1 text-xs transition ${
                       selected
                         ? "border-emerald-500 bg-emerald-600/20 text-emerald-200"
-                        : "border-zinc-700 bg-[#2b2d31] text-zinc-300 hover:border-zinc-500"
+                        : "border-zinc-700 bg-[#242429] text-zinc-300 hover:border-zinc-500"
                     }`}
                   >
                     #{ch.name}
@@ -792,7 +792,7 @@ export function AdminMcpKeysTab({
             data-testid="mcp-key-create-btn"
             type="submit"
             disabled={creating}
-            className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+            className="flex items-center gap-1.5 rounded-lg bg-[#6986a8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#7b97b8] disabled:opacity-50"
           >
             <Key className="h-3.5 w-3.5" />
             {creating ? "Создание..." : "Создать MCP-ключ"}
@@ -807,11 +807,11 @@ export function AdminMcpKeysTab({
         </h3>
 
         {loading && keys.length === 0 ? (
-          <div className="rounded-xl border border-zinc-700/80 bg-[#1e1f22] p-6 text-center text-xs text-zinc-400">
+          <div className="rounded-xl border border-zinc-700/80 bg-[#1a1a1f] p-6 text-center text-xs text-zinc-400">
             Загрузка MCP-ключей...
           </div>
         ) : visibleKeys.length === 0 ? (
-          <div className="rounded-xl border border-zinc-700/80 bg-[#1e1f22] p-6 text-center text-xs text-zinc-400">
+          <div className="rounded-xl border border-zinc-700/80 bg-[#1a1a1f] p-6 text-center text-xs text-zinc-400">
             {showRevoked ? "MCP-ключи ещё не создавались." : "Нет активных MCP-ключей."}
           </div>
         ) : (
@@ -823,13 +823,13 @@ export function AdminMcpKeysTab({
                 <div
                   key={k.key_id}
                   data-testid={`mcp-key-row-${k.key_id}`}
-                  className="rounded-xl border border-zinc-700/80 bg-[#1e1f22] p-3.5 space-y-2.5"
+                  className="rounded-xl border border-zinc-700/80 bg-[#1a1a1f] p-3.5 space-y-2.5"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-semibold text-sm text-white">{k.name}</span>
-                        <code className="rounded bg-[#2b2d31] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                        <code className="rounded bg-[#242429] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
                           {k.key_prefix}...
                         </code>
                         <span
@@ -905,7 +905,7 @@ export function AdminMcpKeysTab({
                     {k.scopes.map((s) => (
                       <code
                         key={s}
-                        className="rounded bg-[#2b2d31] px-1.5 py-0.5 font-mono text-[10px] text-indigo-300"
+                        className="rounded bg-[#242429] px-1.5 py-0.5 font-mono text-[10px] text-[#a4c3e8]"
                       >
                         {s}
                       </code>
@@ -920,7 +920,7 @@ export function AdminMcpKeysTab({
                       k.allowed_channels.map((chId) => (
                         <span
                           key={chId}
-                          className="rounded bg-[#2b2d31] px-1.5 py-0.5 text-[10px] text-emerald-300"
+                          className="rounded bg-[#242429] px-1.5 py-0.5 text-[10px] text-emerald-300"
                         >
                           #{channelMap.get(chId)?.name || chId}
                         </span>

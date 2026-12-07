@@ -165,9 +165,45 @@ export function TemplateSettingsDialog({
   ];
 
   const [tab, setTab] = useState<UnifiedSettingsTab>("appearance");
-  const [draftUi, setDraftUi] = useState<TemplateUIPrefs>(uiPrefs);
-  const [draftClient, setDraftClient] = useState<ClientSettings>(clientSettings);
   const [capturingPtt, setCapturingPtt] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const markSaved = useCallback(() => {
+    setSavedNotice(true);
+    if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+    savedTimerRef.current = setTimeout(() => setSavedNotice(false), 1800);
+  }, []);
+
+  const commitUi = useCallback(
+    (patch: Partial<TemplateUIPrefs>) => {
+      const nextUi: TemplateUIPrefs = { ...uiPrefs, ...patch };
+      onSaveUiPrefs(nextUi);
+      if ("sounds" in patch || "compact" in patch) {
+        onUpdateClientSettings({
+          ...clientSettings,
+          messageSounds: nextUi.sounds,
+          chatMode: nextUi.compact ? "compact" : "cozy",
+        });
+      }
+      markSaved();
+    },
+    [uiPrefs, clientSettings, onSaveUiPrefs, onUpdateClientSettings, markSaved],
+  );
+
+  const commitClient = useCallback(
+    (patch: Partial<ClientSettings>) => {
+      onUpdateClientSettings({ ...clientSettings, ...patch });
+      markSaved();
+    },
+    [clientSettings, onUpdateClientSettings, markSaved],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+    };
+  }, []);
 
   // Media devices
   const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([]);
@@ -199,15 +235,14 @@ export function TemplateSettingsDialog({
     if (!open) return;
     const allowedIds = new Set<UnifiedSettingsTab>(visibleTabs.map((t) => t.id));
     setTab(allowedIds.has(initialTab) ? initialTab : "appearance");
-    setDraftUi(uiPrefs);
-    setDraftClient(clientSettings);
     setCapturingPtt(false);
+    setSavedNotice(false);
     if (typeof window !== "undefined" && "Notification" in window) {
       setNotifyPerm(Notification.permission);
     }
     setLogEntries([...logger.getEntries()]);
     return logger.subscribe(() => setLogEntries([...logger.getEntries()]));
-  }, [open, initialTab, uiPrefs, clientSettings, isAdmin]);
+  }, [open, initialTab, isAdmin]);
 
   // Enumerate media devices when opening Media tab
   useEffect(() => {
@@ -263,7 +298,7 @@ export function TemplateSettingsDialog({
     }
   }, [open, tab, mcpSubTab, isAdmin, loadServerFiles]);
 
-  // Push-to-Talk key capture
+  // Push-to-Talk key capture (auto-saves immediately)
   useEffect(() => {
     if (!capturingPtt) return;
     const onKey = (e: KeyboardEvent) => {
@@ -273,12 +308,12 @@ export function TemplateSettingsDialog({
         setCapturingPtt(false);
         return;
       }
-      setDraftClient((prev) => ({ ...prev, pttKey: e.code }));
+      commitClient({ pttKey: e.code });
       setCapturingPtt(false);
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [capturingPtt]);
+  }, [capturingPtt, commitClient]);
 
   const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
@@ -307,28 +342,25 @@ export function TemplateSettingsDialog({
             </span>
             <div>
               <h3 id="settings-title">Настройки</h3>
-              <p>Интерфейс, сообщения, уведомления и параметры HyperCord.</p>
+              <p>Интерфейс, сообщения, уведомления и параметры HyperCord. Сохраняются в этом браузере автоматически.</p>
             </div>
           </div>
-          <button type="button" className="x" aria-label="Закрыть настройки" onClick={onClose}>
-            <TIcon id="studio-x" />
-          </button>
+          <div className="modal-head-actions">
+            <span
+              className={`soft-badge settings-autosave-badge${savedNotice ? " is-saved" : ""}`}
+              data-testid="settings-autosave-status"
+              role="status"
+              aria-live="polite"
+            >
+              {savedNotice ? "Сохранено" : "Автосохранение"}
+            </span>
+            <button type="button" className="x" aria-label="Закрыть настройки" onClick={onClose}>
+              <TIcon id="studio-x" />
+            </button>
+          </div>
         </header>
 
-        <form
-          id="settings-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            onSaveUiPrefs(draftUi);
-            onUpdateClientSettings({
-              ...draftClient,
-              messageSounds: draftUi.sounds,
-              callSounds: draftClient.callSounds,
-              chatMode: draftUi.compact ? "compact" : "cozy",
-            });
-            onClose();
-          }}
-        >
+        <div id="settings-form">
           <div className="modal-body settings-layout">
             <div className="settings-nav" role="tablist" aria-label="Категории настроек">
               {visibleTabs.map((item, idx) => {
@@ -377,8 +409,8 @@ export function TemplateSettingsDialog({
                   <input
                     id="profile-compact"
                     type="checkbox"
-                    checked={draftUi.compact}
-                    onChange={(e) => setDraftUi({ ...draftUi, compact: e.target.checked })}
+                    checked={uiPrefs.compact}
+                    onChange={(e) => commitUi({ compact: e.target.checked })}
                   />
                 </label>
                 <label className="pref">
@@ -389,8 +421,8 @@ export function TemplateSettingsDialog({
                   <input
                     id="profile-seasonal"
                     type="checkbox"
-                    checked={draftUi.seasonal}
-                    onChange={(e) => setDraftUi({ ...draftUi, seasonal: e.target.checked })}
+                    checked={uiPrefs.seasonal}
+                    onChange={(e) => commitUi({ seasonal: e.target.checked })}
                   />
                 </label>
                 <label className="pref">
@@ -401,8 +433,8 @@ export function TemplateSettingsDialog({
                   <input
                     id="profile-smooth"
                     type="checkbox"
-                    checked={draftUi.smoothScroll}
-                    onChange={(e) => setDraftUi({ ...draftUi, smoothScroll: e.target.checked })}
+                    checked={uiPrefs.smoothScroll}
+                    onChange={(e) => commitUi({ smoothScroll: e.target.checked })}
                   />
                 </label>
                 <div className="settings-layout-reset">
@@ -436,8 +468,8 @@ export function TemplateSettingsDialog({
                   <input
                     id="profile-enter"
                     type="checkbox"
-                    checked={draftUi.enterToSend}
-                    onChange={(e) => setDraftUi({ ...draftUi, enterToSend: e.target.checked })}
+                    checked={uiPrefs.enterToSend}
+                    onChange={(e) => commitUi({ enterToSend: e.target.checked })}
                   />
                 </label>
                 <label className="pref">
@@ -448,8 +480,8 @@ export function TemplateSettingsDialog({
                   <input
                     id="profile-quiet"
                     type="checkbox"
-                    checked={draftUi.quietByDefault}
-                    onChange={(e) => setDraftUi({ ...draftUi, quietByDefault: e.target.checked })}
+                    checked={uiPrefs.quietByDefault}
+                    onChange={(e) => commitUi({ quietByDefault: e.target.checked })}
                   />
                 </label>
               </section>
@@ -472,8 +504,8 @@ export function TemplateSettingsDialog({
                   <input
                     id="profile-sounds"
                     type="checkbox"
-                    checked={draftUi.sounds}
-                    onChange={(e) => setDraftUi({ ...draftUi, sounds: e.target.checked })}
+                    checked={uiPrefs.sounds}
+                    onChange={(e) => commitUi({ sounds: e.target.checked })}
                   />
                 </label>
                 <label className="pref">
@@ -483,8 +515,8 @@ export function TemplateSettingsDialog({
                   </span>
                   <input
                     type="checkbox"
-                    checked={draftClient.callSounds}
-                    onChange={(e) => setDraftClient({ ...draftClient, callSounds: e.target.checked })}
+                    checked={clientSettings.callSounds}
+                    onChange={(e) => commitClient({ callSounds: e.target.checked })}
                   />
                 </label>
                 <label className="pref">
@@ -494,10 +526,9 @@ export function TemplateSettingsDialog({
                   </span>
                   <select
                     className="settings-select"
-                    value={draftClient.callNotifyMode}
+                    value={clientSettings.callNotifyMode}
                     onChange={(e) =>
-                      setDraftClient({
-                        ...draftClient,
+                      commitClient({
                         callNotifyMode: e.target.value as ClientSettings["callNotifyMode"],
                       })
                     }
@@ -555,8 +586,8 @@ export function TemplateSettingsDialog({
                   </span>
                   <input
                     type="checkbox"
-                    checked={draftClient.mediaE2EE}
-                    onChange={(e) => setDraftClient({ ...draftClient, mediaE2EE: e.target.checked })}
+                    checked={clientSettings.mediaE2EE}
+                    onChange={(e) => commitClient({ mediaE2EE: e.target.checked })}
                   />
                 </label>
                 <label className="pref">
@@ -566,8 +597,8 @@ export function TemplateSettingsDialog({
                   </span>
                   <input
                     type="checkbox"
-                    checked={draftClient.sfuEnabled !== false}
-                    onChange={(e) => setDraftClient({ ...draftClient, sfuEnabled: e.target.checked })}
+                    checked={clientSettings.sfuEnabled !== false}
+                    onChange={(e) => commitClient({ sfuEnabled: e.target.checked })}
                   />
                 </label>
                 <label className="pref">
@@ -582,12 +613,12 @@ export function TemplateSettingsDialog({
                       onClick={() => setCapturingPtt(true)}
                       title="Нажмите для смены клавиши"
                     >
-                      {capturingPtt ? "Нажмите клавишу…" : formatPttKeyLabel(draftClient.pttKey || "KeyV")}
+                      {capturingPtt ? "Нажмите клавишу…" : formatPttKeyLabel(clientSettings.pttKey || "KeyV")}
                     </button>
                     <input
                       type="checkbox"
-                      checked={Boolean(draftClient.pushToTalk)}
-                      onChange={(e) => setDraftClient({ ...draftClient, pushToTalk: e.target.checked })}
+                      checked={Boolean(clientSettings.pushToTalk)}
+                      onChange={(e) => commitClient({ pushToTalk: e.target.checked })}
                     />
                   </div>
                 </label>
@@ -598,8 +629,8 @@ export function TemplateSettingsDialog({
                   </span>
                   <select
                     className="settings-select"
-                    value={draftClient.audioInputId}
-                    onChange={(e) => setDraftClient({ ...draftClient, audioInputId: e.target.value })}
+                    value={clientSettings.audioInputId}
+                    onChange={(e) => commitClient({ audioInputId: e.target.value })}
                   >
                     <option value="">По умолчанию</option>
                     {audioInputs.map((d, i) => (
@@ -616,8 +647,8 @@ export function TemplateSettingsDialog({
                   </span>
                   <select
                     className="settings-select"
-                    value={draftClient.audioOutputId}
-                    onChange={(e) => setDraftClient({ ...draftClient, audioOutputId: e.target.value })}
+                    value={clientSettings.audioOutputId}
+                    onChange={(e) => commitClient({ audioOutputId: e.target.value })}
                   >
                     <option value="">По умолчанию</option>
                     {audioOutputs.map((d, i) => (
@@ -634,8 +665,8 @@ export function TemplateSettingsDialog({
                   </span>
                   <select
                     className="settings-select"
-                    value={draftClient.videoInputId}
-                    onChange={(e) => setDraftClient({ ...draftClient, videoInputId: e.target.value })}
+                    value={clientSettings.videoInputId}
+                    onChange={(e) => commitClient({ videoInputId: e.target.value })}
                   >
                     <option value="">По умолчанию</option>
                     {videoInputs.map((d, i) => (
@@ -652,10 +683,9 @@ export function TemplateSettingsDialog({
                   </span>
                   <input
                     type="checkbox"
-                    checked={draftClient.echoCancellation && draftClient.noiseSuppression}
+                    checked={clientSettings.echoCancellation && clientSettings.noiseSuppression}
                     onChange={(e) =>
-                      setDraftClient({
-                        ...draftClient,
+                      commitClient({
                         echoCancellation: e.target.checked,
                         noiseSuppression: e.target.checked,
                         autoGainControl: e.target.checked,
@@ -670,10 +700,9 @@ export function TemplateSettingsDialog({
                   </span>
                   <select
                     className="settings-select"
-                    value={draftClient.videoCodec}
+                    value={clientSettings.videoCodec}
                     onChange={(e) =>
-                      setDraftClient({
-                        ...draftClient,
+                      commitClient({
                         videoCodec: e.target.value as ClientSettings["videoCodec"],
                       })
                     }
@@ -692,8 +721,8 @@ export function TemplateSettingsDialog({
                   </span>
                   <input
                     type="checkbox"
-                    checked={draftClient.screenAudio}
-                    onChange={(e) => setDraftClient({ ...draftClient, screenAudio: e.target.checked })}
+                    checked={clientSettings.screenAudio}
+                    onChange={(e) => commitClient({ screenAudio: e.target.checked })}
                   />
                 </label>
               </section>
@@ -877,10 +906,10 @@ export function TemplateSettingsDialog({
                             key={lvl}
                             type="button"
                             className="filter-pill"
-                            aria-pressed={draftClient.logLevel === lvl}
+                            aria-pressed={clientSettings.logLevel === lvl}
                             onClick={() => {
                               logger.setMode(lvl);
-                              setDraftClient((prev) => ({ ...prev, logLevel: lvl }));
+                              commitClient({ logLevel: lvl });
                             }}
                           >
                             {lvl}
@@ -1038,19 +1067,7 @@ export function TemplateSettingsDialog({
               )}
             </div>
           </div>
-
-          <footer className="modal-foot">
-            <p>Сохраняются в этом браузере</p>
-            <div className="actions">
-              <button type="button" className="secondary" onClick={onClose}>
-                Отмена
-              </button>
-              <button type="submit" className="primary">
-                Сохранить
-              </button>
-            </div>
-          </footer>
-        </form>
+        </div>
       </section>
     </StudioDialog>
   );

@@ -96,6 +96,7 @@ export interface UseWebSocketConnectionParams {
   handleIncomingVoiceEvent?: (eventType: string, payload: Record<string, unknown>) => void;
   onWsReconnected?: () => void;
   handleModuleWsEvent?: (eventType: string, payload: Record<string, unknown>) => void;
+  isSoundpadEnabledRef?: React.MutableRefObject<boolean>;
   setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
   setMembers: React.Dispatch<React.SetStateAction<Member[]>>;
   setHasMoreByChannel: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
@@ -157,6 +158,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     handleIncomingVoiceEvent,
     onWsReconnected,
     handleModuleWsEvent,
+    isSoundpadEnabledRef,
     setMessages,
     setMembers,
     setHasMoreByChannel,
@@ -840,6 +842,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
               // Strict DND: silence Soundpad audio and visual FX notifications completely while in DND.
               if (myPresenceStatusRef.current === "dnd") break;
               if (p.effect === "soundpad" && p.sound_id) {
+                if (isSoundpadEnabledRef && !isSoundpadEnabledRef.current) break;
                 playSoundpadEffect(String(p.sound_id), sess.token);
                 break;
               }

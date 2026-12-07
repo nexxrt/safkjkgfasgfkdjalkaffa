@@ -130,6 +130,36 @@ export function createKanbanAdapter() {
   });
 }
 
+export function createSoundpadAdapter() {
+  return makeStatefulBuiltinAdapter(BUILTIN_MODULE_IDS.SOUNDPAD, (state, ctx) => {
+    const open = () => ctx.openSoundpad?.();
+    const title = state.manifest.entrypoints.client?.title || state.manifest.name;
+    const icon = state.manifest.icon || "music";
+    return {
+      moduleId: state.module_id,
+      rail: {
+        moduleId: state.module_id,
+        icon,
+        label: state.manifest.name,
+        viewTitle: title,
+        onOpen: open,
+      },
+      spotlight: [
+        {
+          id: `mod-${state.module_id}`,
+          moduleId: state.module_id,
+          title: state.manifest.name,
+          detail: state.manifest.description || "Общие звуковые эффекты и сэмплы комнаты",
+          icon,
+          keys: `module plugin soundpad звуки саундпад ${state.module_id} ${state.manifest.name}`,
+          onRun: open,
+        },
+      ],
+      open,
+    };
+  });
+}
+
 export function createMcpAdapter() {
   return makeStatefulBuiltinAdapter(BUILTIN_MODULE_IDS.MCP, (state, ctx) => {
     const open = () => {
@@ -162,5 +192,5 @@ export function createMcpAdapter() {
  * Note: builtin.tamagotchi is intentionally omitted from client UI surfaces per design.md §9 (A3).
  */
 export function createBuiltinClientAdapters(): ClientModuleAdapter[] {
-  return [createWhiteboardAdapter(), createKanbanAdapter(), createMcpAdapter()];
+  return [createWhiteboardAdapter(), createKanbanAdapter(), createSoundpadAdapter(), createMcpAdapter()];
 }

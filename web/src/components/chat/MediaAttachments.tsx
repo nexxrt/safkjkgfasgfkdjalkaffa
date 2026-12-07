@@ -26,32 +26,32 @@ export function FileTransferBar({ transfer }: { transfer?: FileTransferProgress 
   return (
     <div
       data-testid={transfer.direction === "upload" ? "file-upload-progress" : "file-download-progress"}
-      className="mt-1.5 w-full max-w-sm rounded-lg border border-zinc-700/80 bg-[#1e1f22] px-2.5 py-1.5 text-[11px]"
+      className="mt-1.5 w-full max-w-sm rounded-lg border border-white/10 bg-[#1a1a1f] px-2.5 py-1.5 text-[11px]"
     >
-      <div className="mb-1 flex items-center justify-between gap-2 text-zinc-300">
+      <div className="mb-1 flex items-center justify-between gap-2 text-[#e2e2e8]">
         <span className="truncate font-medium">
           {phaseLabel}: {transfer.fileName}
         </span>
-        <span className="shrink-0 font-mono text-[10px] text-indigo-300">
+        <span className="shrink-0 font-mono text-[10px] text-[#9dc4ef]">
           {transfer.percent}%
           {transfer.totalBytes > 0
             ? ` (${formatBytes(transfer.loadedBytes)} / ${formatBytes(transfer.totalBytes)})`
             : ""}
         </span>
       </div>
-      <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
         <div
           className={`h-full transition-all duration-150 ${
             transfer.phase === "error"
-              ? "bg-rose-500"
+              ? "bg-[#e15c64]"
               : transfer.phase === "done"
-                ? "bg-emerald-500"
-                : "bg-indigo-500"
+                ? "bg-[#6dc2a8]"
+                : "bg-[#6986a8]"
           }`}
           style={{ width: `${Math.max(4, transfer.percent)}%` }}
         />
       </div>
-      {transfer.error && <div className="mt-1 text-[10px] text-rose-400">{transfer.error}</div>}
+      {transfer.error && <div className="mt-1 text-[10px] text-[#f3a8aa]">{transfer.error}</div>}
     </div>
   );
 }
@@ -87,7 +87,7 @@ export function FileGridThumb({
     };
   }, [cacheKey]);
 
-  if (!url) return <ImageIcon className="h-6 w-6 animate-pulse text-indigo-400/70" />;
+  if (!url) return <ImageIcon className="h-6 w-6 animate-pulse text-[#89acd7]/70" />;
   return <img src={url} alt={msg.file_name || "preview"} className="h-full w-full object-cover" />;
 }
 
@@ -183,7 +183,7 @@ export function ImageAttachment({
             onSaveAs();
           }}
           title={`Сохранить как... (${msg.file_name || "image"})`}
-          className="absolute right-2 top-2 hidden items-center justify-center rounded-md bg-black/75 p-1.5 text-white shadow hover:bg-indigo-600 group-hover/img:flex"
+          className="absolute right-2 top-2 hidden items-center justify-center rounded-md bg-black/75 p-1.5 text-white shadow hover:bg-[#6986a8] group-hover/img:flex"
         >
           <Download className="h-4 w-4" />
         </button>
@@ -245,7 +245,7 @@ export function MediaAttachment({
     );
   }
   return (
-    <div data-testid="inline-media-player" className="mt-1.5 flex max-w-md flex-col gap-1.5 rounded-lg border border-zinc-700/70 bg-[#2b2d31] p-2">
+    <div data-testid="inline-media-player" className="mt-1.5 flex max-w-md flex-col gap-1.5 rounded-lg border border-white/10 bg-[#242429] p-2">
       {video ? (
         <video src={url} controls playsInline className="max-h-72 w-full rounded bg-black" />
       ) : (
@@ -256,7 +256,7 @@ export function MediaAttachment({
         <button
           onClick={onSaveAs}
           title="Скачать"
-          className="flex items-center gap-1 rounded bg-zinc-700 px-2 py-0.5 text-zinc-200 hover:bg-indigo-600 hover:text-white"
+          className="flex items-center gap-1 rounded bg-white/10 px-2 py-0.5 text-zinc-200 hover:bg-[#6986a8] hover:text-white"
         >
           <Download className="h-3 w-3" /> Скачать
         </button>

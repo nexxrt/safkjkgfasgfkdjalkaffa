@@ -516,7 +516,7 @@ export function TemplateFilesDialog({
             >
               {uploading ? "Шифрование…" : "Добавить файл"}
             </button>
-            <button type="button" className="secondary" onClick={onClose}>
+            <button type="button" className="secondary modal-close-mobile" onClick={onClose}>
               Закрыть
             </button>
             <button

@@ -52,22 +52,23 @@ export function SoundpadModal({
 
   return (
     <div data-testid="soundpad-modal" className="animate-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={onClose}>
-      <div className="animate-modal-in w-full max-w-lg rounded-2xl border border-zinc-700 bg-[#2b2d31] p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+      <div className="animate-modal-in w-full max-w-lg rounded-2xl border border-white/10 bg-[#242429] p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
         <div className="mb-4 flex items-center justify-between">
-          <h3 className="flex items-center gap-2 text-base font-bold text-white">
-            <Volume2 className="h-4 w-4 text-indigo-400" /> Soundpad (общий для комнаты)
+          <h3 className="flex items-center gap-2 text-base font-bold text-[#f3f3f6]">
+            <Volume2 className="h-4 w-4 text-[#89acd7]" /> Soundpad (общий для комнаты)
           </h3>
-          <button onClick={onClose} className="text-zinc-400 hover:text-white"><X className="h-4 w-4" /></button>
+          <button type="button" onClick={onClose} aria-label="Закрыть Soundpad" className="text-[#9e9eaa] hover:text-white"><X className="h-4 w-4" /></button>
         </div>
 
-        <div className="mb-3 text-[11px] font-bold uppercase text-zinc-400">Встроенные звуки</div>
+        <div className="mb-3 text-[11px] font-bold uppercase text-[#9e9eaa]">Встроенные звуки</div>
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 mb-4">
           {BUILTIN_SOUNDS.map((s) => (
             <button
               key={s.id}
+              type="button"
               data-testid={`soundpad-builtin-${s.id}`}
               onClick={() => onPlay(`builtin:${s.id}`, s.name)}
-              className="rounded-lg border border-zinc-700 bg-[#1e1f22] px-3 py-2 text-xs font-semibold text-zinc-200 hover:border-indigo-500 hover:bg-indigo-600/20"
+              className="rounded-lg border border-white/10 bg-[#1a1a1f] px-3 py-2 text-xs font-semibold text-[#e2e2e8] hover:border-[#6986a8] hover:bg-[#6986a8]/20"
             >
               {s.name}
             </button>
@@ -75,8 +76,8 @@ export function SoundpadModal({
         </div>
 
         <div className="mb-2 flex items-center justify-between">
-          <span className="text-[11px] font-bold uppercase text-zinc-400">Пользовательские звуки на сервере</span>
-          <label className="flex cursor-pointer items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-500">
+          <span className="text-[11px] font-bold uppercase text-[#9e9eaa]">Пользовательские звуки на сервере</span>
+          <label className="flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#6986a8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#7b97b8]">
             <Upload className="h-3.5 w-3.5" /> {uploading ? "Загрузка..." : "Загрузить (MP3/WAV ≤2МБ)"}
             <input
               type="file"
@@ -108,22 +109,24 @@ export function SoundpadModal({
 
         <div className="max-h-48 space-y-1.5 overflow-y-auto">
           {custom.length === 0 ? (
-            <div className="py-4 text-center text-xs text-zinc-500">Пока нет загруженных звуков</div>
+            <div className="py-4 text-center text-xs text-[#8a8a98]">Пока нет загруженных звуков</div>
           ) : (
             custom.map((c) => (
-              <div key={c.sound_id} className="flex items-center justify-between rounded-lg border border-zinc-700 bg-[#1e1f22] px-3 py-1.5 text-xs">
+              <div key={c.sound_id} className="flex items-center justify-between rounded-lg border border-white/10 bg-[#1a1a1f] px-3 py-1.5 text-xs">
                 <button
+                  type="button"
                   onClick={() => onPlay(c.sound_id, c.name)}
-                  className="flex flex-1 items-center gap-2 text-left font-semibold text-zinc-200 hover:text-indigo-300"
+                  className="flex flex-1 items-center gap-2 text-left font-semibold text-[#e2e2e8] hover:text-[#9dc4ef]"
                 >
-                  <Volume2 className="h-3.5 w-3.5 text-emerald-400" /> {c.name}
+                  <Volume2 className="h-3.5 w-3.5 text-[#78cdb3]" /> {c.name}
                 </button>
                 <button
+                  type="button"
                   onClick={async () => {
                     await fetch(`/api/soundpad/${c.sound_id}`, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
                     setCustom((prev) => prev.filter((x) => x.sound_id !== c.sound_id));
                   }}
-                  className="ml-2 text-zinc-500 hover:text-rose-400"
+                  className="ml-2 text-[#8a8a98] hover:text-[#f18a8e]"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>

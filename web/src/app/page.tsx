@@ -218,6 +218,9 @@ export default function HyperCordPage() {
     void chat.clearLocalSearchIndex().catch(() => {});
   };
 
+  const soundpadEnabledRef = useRef<boolean>(false);
+  soundpadEnabledRef.current = modulesMgr.isModuleEnabled(BUILTIN_MODULE_IDS.SOUNDPAD);
+
   const wsConn = useWebSocketConnection({
     session: auth.session,
     sessionRef: auth.sessionRef,
@@ -253,6 +256,7 @@ export default function HyperCordPage() {
     handleIncomingVoiceEvent: call.handleIncomingVoiceEvent,
     onWsReconnected: call.handleWsReconnected,
     handleModuleWsEvent: modulesMgr.handleModuleWsEvent,
+    isSoundpadEnabledRef: soundpadEnabledRef,
     setMessages: chat.setMessages,
     setMembers: chat.setMembers,
     setHasMoreByChannel: chat.setHasMoreByChannel,
@@ -523,6 +527,7 @@ export default function HyperCordPage() {
   const typingUserIds = typing.getActiveTypingUserIds(activeChannelId, session.userId);
   const whiteboardEnabled = modulesMgr.isModuleEnabled(BUILTIN_MODULE_IDS.WHITEBOARD);
   const kanbanEnabled = modulesMgr.isModuleEnabled(BUILTIN_MODULE_IDS.KANBAN);
+  const soundpadEnabled = modulesMgr.isModuleEnabled(BUILTIN_MODULE_IDS.SOUNDPAD);
   const tamagotchiEnabled = modulesMgr.isModuleEnabled(BUILTIN_MODULE_IDS.TAMAGOTCHI);
 
   return (
@@ -659,6 +664,8 @@ export default function HyperCordPage() {
         }}
         onCancelP2P={p2p.cancelP2PTransfer}
         modules={modulesMgr.modules}
+        localDisabledIds={modulesMgr.localDisabledIds}
+        onSetModuleLocallyDisabled={modulesMgr.setModuleLocallyDisabled}
         registryState={modulesMgr.registryState}
         registryError={modulesMgr.registryError}
         onRefreshModules={modulesMgr.refreshModules}
@@ -697,7 +704,7 @@ export default function HyperCordPage() {
         onSendThreadReply={async (rootMessageId, text) => {
           await chat.sendThreadReply(rootMessageId, text, outbox);
         }}
-        onOpenSoundpad={() => setShowSoundpad(true)}
+        onOpenSoundpad={soundpadEnabled ? () => setShowSoundpad(true) : undefined}
         activeUploadProgress={chat.activeUploadProgress}
         onDismissUploadProgress={chat.dismissUploadProgress}
         fileTransfers={chat.fileTransfers}
@@ -928,27 +935,28 @@ export default function HyperCordPage() {
           onClick={() => setCipherEmojis(null)}
         >
           <div
-            className="w-full max-w-md rounded-2xl border border-zinc-700 bg-[#2b2d31] p-6 text-center shadow-2xl"
+            className="w-full max-w-md rounded-2xl border border-white/10 bg-[#242429] p-6 text-center shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="text-lg font-bold text-white">Отпечаток ключа шифрования (E2EE)</h3>
-            <p className="mt-1 text-xs text-zinc-400">
+            <h3 className="text-lg font-bold text-[#f3f3f6]">Отпечаток ключа шифрования (E2EE)</h3>
+            <p className="mt-1 text-xs text-[#a4a4b0]">
               Сравните этот набор эмодзи с собеседником. Если он совпадает, MITM-атака исключена:
             </p>
             <div
               data-testid="cipher-emoji-hash"
-              className="my-5 flex flex-wrap items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-[#1e1f22] p-4 text-3xl"
+              className="my-5 flex flex-wrap items-center justify-center gap-2 rounded-xl border border-white/10 bg-[#1a1a1f] p-4 text-3xl"
             >
               {cipherEmojis.map((em, idx) => (
                 <span key={idx}>{em}</span>
               ))}
             </div>
-            <div className="mb-4 text-[11px] font-mono text-emerald-400">
+            <div className="mb-4 text-[11px] font-mono text-[#78cdb3]">
               {auth.currentRoomKey ? safetyCode(auth.currentRoomKey.key) : ""}
             </div>
             <button
+              type="button"
               onClick={() => setCipherEmojis(null)}
-              className="rounded-lg bg-indigo-600 px-5 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+              className="rounded-lg bg-[#6986a8] px-5 py-2 text-xs font-semibold text-white hover:bg-[#7b97b8]"
             >
               Закрыть
             </button>
@@ -956,19 +964,21 @@ export default function HyperCordPage() {
         </div>
       )}
 
-      <SoundpadModal
-        isOpen={showSoundpad}
-        token={session.token}
-        onPlay={(soundId, soundName) => {
-          sendWsEvent(wsRef.current, "fx.trigger", {
-            effect: "soundpad",
-            channel_id: activeChannelId,
-            sound_id: soundId,
-            sound_name: soundName,
-          });
-        }}
-        onClose={() => setShowSoundpad(false)}
-      />
+      {soundpadEnabled && (
+        <SoundpadModal
+          isOpen={showSoundpad}
+          token={session.token}
+          onPlay={(soundId, soundName) => {
+            sendWsEvent(wsRef.current, "fx.trigger", {
+              effect: "soundpad",
+              channel_id: activeChannelId,
+              sound_id: soundId,
+              sound_name: soundName,
+            });
+          }}
+          onClose={() => setShowSoundpad(false)}
+        />
+      )}
 
       {whiteboardEnabled && (
         <WhiteboardModal

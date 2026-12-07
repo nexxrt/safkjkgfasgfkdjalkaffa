@@ -1590,3 +1590,48 @@ html[data-smooth-scroll=true] dialog.studio-window[data-layout-window]>.modal{sc
 .dm-card-head>div:last-child{min-width:0;flex:1}
 .dm-card-head strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .composer textarea::placeholder{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* PR 5: Unified Graphite modals, autosave badge, compact + header action, smooth transitions & desktop close cleanup */
+.modal-head-actions{display:flex;align-items:center;gap:6px;flex:none}
+.settings-autosave-badge{font-size:11px;padding:3px 8px;border-radius:999px;background:rgba(255,255,255,.07);color:#c9c9d2;transition:background-color 180ms ease,color 180ms ease}
+.settings-autosave-badge.is-saved{background:rgba(120,205,179,.16);color:#8ce0c5}
+.plugin-add-btn{background:rgba(105,134,168,.24);color:#e2ecf8}
+.plugin-add-btn:hover,.plugin-add-btn.is-active{background:rgba(105,134,168,.42);color:#fff}
+.catalog-pair.is-module-disabled>.item{opacity:.62}
+dialog.studio-window[open]{
+ transition:width 180ms cubic-bezier(.22,.74,.28,1),height 180ms cubic-bezier(.22,.74,.28,1);
+}
+dialog.studio-window .modal{
+ transition:max-height 180ms cubic-bezier(.22,.74,.28,1),opacity 150ms ease;
+}
+dialog.studio-window .settings-content{
+ min-height:280px;
+ transition:min-height 180ms cubic-bezier(.22,.74,.28,1),opacity 140ms ease;
+}
+dialog.studio-window .settings-panel:not([hidden]),
+dialog.studio-window .new-plugin{
+ animation:hcModalFadeIn 160ms cubic-bezier(.22,.74,.28,1);
+}
+@keyframes hcModalFadeIn{
+ from{opacity:0;transform:translateY(4px)}
+ to{opacity:1;transform:translateY(0)}
+}
+html[data-layout-resizing] dialog.studio-window,
+html[data-layout-resizing] dialog.studio-window .modal,
+html[data-layout-resizing] dialog.studio-window .settings-content{
+ transition:none!important;
+ animation:none!important;
+}
+@media(prefers-reduced-motion:reduce){
+ dialog.studio-window,
+ dialog.studio-window .modal,
+ dialog.studio-window .settings-content,
+ dialog.studio-window .settings-panel,
+ dialog.studio-window .new-plugin{
+  transition:none!important;
+  animation:none!important;
+ }
+}
+@media(min-width:761px){
+ .modal-close-mobile{display:none!important}
+}

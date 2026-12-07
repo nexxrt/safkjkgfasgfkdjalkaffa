@@ -288,16 +288,19 @@ describe("PR 4 Modular Runtime, Lifecycle, Storage, EventBus, and Architecture B
     expect(adapters.map((a) => a.id)).toEqual([
       BUILTIN_MODULE_IDS.WHITEBOARD,
       BUILTIN_MODULE_IDS.KANBAN,
+      BUILTIN_MODULE_IDS.SOUNDPAD,
       BUILTIN_MODULE_IDS.MCP,
     ]);
 
     const openWb = vi.fn();
     const openKb = vi.fn();
+    const openSp = vi.fn();
     const openMcp = vi.fn();
     const createKb = vi.fn();
 
     const wbState = makeModule(BUILTIN_MODULE_IDS.WHITEBOARD);
     const kbState = makeModule(BUILTIN_MODULE_IDS.KANBAN);
+    const spState = makeModule(BUILTIN_MODULE_IDS.SOUNDPAD);
     const mcpState = makeModule(BUILTIN_MODULE_IDS.MCP);
 
     const wbContrib = adapters[0].getContributions!(wbState, { isAdmin: true, openWhiteboard: openWb });
@@ -306,12 +309,16 @@ describe("PR 4 Modular Runtime, Lifecycle, Storage, EventBus, and Architecture B
       openKanban: openKb,
       createKanbanFromMessage: createKb,
     });
-    const mcpAdminContrib = adapters[2].getContributions!(mcpState, { isAdmin: true, openSettingsMcp: openMcp });
-    const mcpMemberContrib = adapters[2].getContributions!(mcpState, { isAdmin: false, openSettingsMcp: openMcp });
+    const spContrib = adapters[2].getContributions!(spState, { isAdmin: true, openSoundpad: openSp });
+    const mcpAdminContrib = adapters[3].getContributions!(mcpState, { isAdmin: true, openSettingsMcp: openMcp });
+    const mcpMemberContrib = adapters[3].getContributions!(mcpState, { isAdmin: false, openSettingsMcp: openMcp });
 
     expect(wbContrib.rail?.moduleId).toBe(BUILTIN_MODULE_IDS.WHITEBOARD);
     wbContrib.rail?.onOpen();
     expect(openWb).toHaveBeenCalledTimes(1);
+    expect(spContrib.rail?.moduleId).toBe(BUILTIN_MODULE_IDS.SOUNDPAD);
+    spContrib.rail?.onOpen();
+    expect(openSp).toHaveBeenCalledTimes(1);
 
     expect(kbContrib.messageActions).toHaveLength(1);
     kbContrib.messageActions![0].onRun({

@@ -197,7 +197,7 @@ export interface TemplateCallSurfaceProps {
   onToggleDeafen: () => void;
   onToggleCam: () => void;
   onToggleScreen: () => void;
-  onOpenSoundpad: () => void;
+  onOpenSoundpad?: () => void;
   onOpenStreamSettings: () => void;
   onFinish: () => void;
   onFullscreenStream: (stream: MediaStream) => void;
@@ -1195,18 +1195,20 @@ export function TemplateCallSurface({
             <span>Файлы</span>
           </button>
 
-          <button
-            type="button"
-            className="call-action"
-            aria-label="Soundpad"
-            title="Soundpad"
-            onClick={onOpenSoundpad}
-          >
-            <span className="call-key">
-              <TIcon id="music" />
-            </span>
-            <span>Звуки</span>
-          </button>
+          {onOpenSoundpad && (
+            <button
+              type="button"
+              className="call-action"
+              aria-label="Soundpad"
+              title="Soundpad"
+              onClick={onOpenSoundpad}
+            >
+              <span className="call-key">
+                <TIcon id="music" />
+              </span>
+              <span>Звуки</span>
+            </button>
+          )}
 
           <button
             type="button"

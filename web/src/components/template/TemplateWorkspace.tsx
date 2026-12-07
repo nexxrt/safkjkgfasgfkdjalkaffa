@@ -238,6 +238,8 @@ export interface TemplateWorkspaceProps {
   onCancelP2P: () => void;
   // Modular Architecture
   modules: ModuleState[];
+  localDisabledIds?: string[];
+  onSetModuleLocallyDisabled?: (moduleId: string, disabled: boolean) => void;
   registryState?: ModuleRegistryState;
   registryError?: string | null;
   onRefreshModules?: () => Promise<unknown>;
@@ -276,7 +278,7 @@ export interface TemplateWorkspaceProps {
   onSendThreadReply?: (rootMessageId: string, text: string) => Promise<void>;
   onOpenTamagotchi?: () => void;
   onOpenMediaPlayer?: () => void;
-  onOpenSoundpad: () => void;
+  onOpenSoundpad?: () => void;
   // Unified Graphite Files & Settings props (HC-06, HC-07, HC-14)
   activeUploadProgress?: FileTransferProgress | null;
   onDismissUploadProgress?: () => void;
@@ -401,6 +403,8 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     onSendGroupP2PFile,
     onCancelP2P,
     modules,
+    localDisabledIds = [],
+    onSetModuleLocallyDisabled,
     registryState = "ready",
     registryError = null,
     onRefreshModules,
@@ -885,6 +889,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
       isAdmin: session.role === "admin",
       openWhiteboard: onOpenWhiteboard,
       openKanban: onOpenKanban,
+      openSoundpad: onOpenSoundpad,
       openSettingsMcp: () => openUnifiedSettings("mcp"),
       createKanbanFromMessage: onCreateKanbanFromMessage,
       openCustomModule: (mod) => setActiveCustomModule(mod),
@@ -928,6 +933,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     modules,
     onCreateKanbanFromMessage,
     onOpenKanban,
+    onOpenSoundpad,
     onOpenWhiteboard,
     openUnifiedSettings,
     resolveModuleContributions,
@@ -3434,6 +3440,8 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         onClose={() => setPluginsOpen(false)}
         isAdmin={session.role === "admin"}
         modules={modules}
+        localDisabledIds={localDisabledIds}
+        onSetModuleLocallyDisabled={onSetModuleLocallyDisabled}
         registryState={registryState}
         registryError={registryError}
         onRefreshModules={onRefreshModules}
@@ -3576,7 +3584,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
           <footer className="modal-foot">
             <p id="members-dialog-count">Всего: {members.length}</p>
             <div className="actions">
-              <button type="button" className="secondary" onClick={() => setMembersDrawerOpen(false)}>
+              <button type="button" className="secondary modal-close-mobile" onClick={() => setMembersDrawerOpen(false)}>
                 Закрыть
               </button>
             </div>
@@ -3611,7 +3619,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
           <footer className="modal-foot">
             <p>Личные сообщения</p>
             <div className="actions">
-              <button type="button" className="secondary" onClick={() => setDmDrawerOpen(false)}>
+              <button type="button" className="secondary modal-close-mobile" onClick={() => setDmDrawerOpen(false)}>
                 Закрыть
               </button>
             </div>
@@ -3735,7 +3743,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             <footer className="modal-foot">
               <p>Нажмите Ctrl+C / Cmd+C</p>
               <div className="actions">
-                <button type="button" className="primary" onClick={() => setCopyFallbackText(null)}>
+                <button type="button" className="primary modal-close-mobile" onClick={() => setCopyFallbackText(null)}>
                   Закрыть
                 </button>
               </div>

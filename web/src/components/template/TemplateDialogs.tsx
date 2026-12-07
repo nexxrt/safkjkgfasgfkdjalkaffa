@@ -8,6 +8,7 @@ import type { ClientSettings } from "@/components/SettingsModal";
 import {
   BUILTIN_MODULE_IDS,
   CORE_API_VERSION,
+  canPinModuleToRail,
   type EmitEventAck,
   type EmitEventOptions,
   type ModuleManifest,
@@ -114,7 +115,7 @@ export function ProfileDialog({
   const [displayName, setDisplayName] = useState("");
   const [bio, setBio] = useState("");
   const [statusText, setStatusText] = useState("");
-  const [avatarColor, setAvatarColor] = useState("#5865F2");
+  const [avatarColor, setAvatarColor] = useState("#6986a8");
   const [avatarUrl, setAvatarUrl] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -123,7 +124,7 @@ export function ProfileDialog({
     setDisplayName(selfMember?.display_name || session.username);
     setBio(selfMember?.bio || "");
     setStatusText(selfMember?.status_text || "");
-    setAvatarColor(selfMember?.avatar_color || "#5865F2");
+    setAvatarColor(selfMember?.avatar_color || "#6986a8");
     setAvatarUrl(selfMember?.avatar_url || "");
   }, [open, selfMember, session.username]);
 
@@ -160,7 +161,7 @@ export function ProfileDialog({
                 avatar_color: avatarColor,
                 avatar_url: avatarUrl,
                 status_text: statusText.trim(),
-                status_color: selfMember?.status_color || "#5865F2",
+                status_color: selfMember?.status_color || "#6986a8",
               });
               onClose();
             } finally {
@@ -529,6 +530,8 @@ export function PluginsDialog({
   onClose,
   isAdmin,
   modules,
+  localDisabledIds = [],
+  onSetModuleLocallyDisabled,
   registryState = "ready",
   registryError = null,
   onRefreshModules,
@@ -545,6 +548,8 @@ export function PluginsDialog({
   onClose: () => void;
   isAdmin: boolean;
   modules: ModuleState[];
+  localDisabledIds?: string[];
+  onSetModuleLocallyDisabled?: (moduleId: string, disabled: boolean) => void;
   registryState?: ModuleRegistryState;
   registryError?: string | null;
   onRefreshModules?: () => Promise<unknown>;
@@ -614,6 +619,7 @@ export function PluginsDialog({
   const iconForModule = (m: ModuleState): string => {
     if (m.module_id === BUILTIN_MODULE_IDS.WHITEBOARD) return "board";
     if (m.module_id === BUILTIN_MODULE_IDS.KANBAN) return "check";
+    if (m.module_id === BUILTIN_MODULE_IDS.SOUNDPAD) return "music";
     if (m.module_id === BUILTIN_MODULE_IDS.MCP) return "tiles";
     return m.manifest.icon || "puzzle";
   };
@@ -680,19 +686,39 @@ export function PluginsDialog({
   };
 
   const renderCard = (m: ModuleState) => {
+    const serverEnabled = m.enabled && m.status === "active";
+    const locallyDisabled = localDisabledIds.includes(m.module_id);
+    const effectiveEnabled = serverEnabled && !locallyDisabled;
     const isPinned = pinnedIds.includes(m.module_id);
-    const canPin = m.kind !== "server" && m.enabled;
+    const canPin = canPinModuleToRail(m) && effectiveEnabled;
+    const canLocalToggle = Boolean(onSetModuleLocallyDisabled && serverEnabled && m.kind !== "server");
+    const statusNote = !serverEnabled
+      ? "Отключён администратором"
+      : locallyDisabled
+        ? "Скрыт на этом устройстве"
+        : m.last_error || m.manifest.description || m.module_id;
     return (
-      <div key={m.module_id} className="catalog-pair" data-catalog-plugin={m.module_id}>
+      <div
+        key={m.module_id}
+        className={`catalog-pair${!effectiveEnabled ? " is-module-disabled" : ""}`}
+        data-catalog-plugin={m.module_id}
+      >
         <button
           type="button"
           className="item"
           aria-pressed={isPinned}
           onClick={() => {
-            if (m.enabled) onOpenModule(m);
-            else setFeedback(`Модуль «${m.manifest.name}» отключён`);
+            if (effectiveEnabled) onOpenModule(m);
+            else if (!serverEnabled) setFeedback(`Модуль «${m.manifest.name}» отключён администратором на сервере`);
+            else setFeedback(`Модуль «${m.manifest.name}» скрыт на этом устройстве`);
           }}
-          title={m.enabled ? `Открыть ${m.manifest.name}` : "Модуль отключён"}
+          title={
+            effectiveEnabled
+              ? `Открыть ${m.manifest.name}`
+              : !serverEnabled
+                ? "Отключён администратором"
+                : "Скрыт на этом устройстве"
+          }
         >
           <span className="item-icon">
             <TIcon id={iconForModule(m)} />
@@ -704,7 +730,7 @@ export function PluginsDialog({
                 v{m.version} · {m.kind}
               </span>
             </strong>
-            <small>{m.last_error || m.manifest.description || m.module_id}</small>
+            <small>{statusNote}</small>
           </span>
         </button>
 
@@ -722,6 +748,31 @@ export function PluginsDialog({
               }}
             >
               <TIcon id="pin" />
+            </button>
+          )}
+          {canLocalToggle && (
+            <button
+              type="button"
+              className="secondary"
+              style={{ padding: "4px 7px", fontSize: "10.5px" }}
+              data-testid={`module-local-toggle-${m.module_id}`}
+              aria-pressed={!locallyDisabled}
+              aria-label={
+                locallyDisabled
+                  ? `Включить ${m.manifest.name} на этом устройстве`
+                  : `Скрыть ${m.manifest.name} на этом устройстве`
+              }
+              title="Включить или скрыть модуль только у вас (не влияет на других участников)"
+              onClick={() => {
+                onSetModuleLocallyDisabled?.(m.module_id, !locallyDisabled);
+                setFeedback(
+                  locallyDisabled
+                    ? `«${m.manifest.name}» снова показан на этом устройстве`
+                    : `«${m.manifest.name}» скрыт на этом устройстве`,
+                );
+              }}
+            >
+              {locallyDisabled ? "У меня: Выкл" : "У меня: Вкл"}
             </button>
           )}
           {isAdmin && (m.manifest.settings_schema?.length || 0) > 0 && (
@@ -758,13 +809,15 @@ export function PluginsDialog({
               type="button"
               className="secondary"
               style={{ padding: "4px 7px", fontSize: "10.5px" }}
+              data-testid={`module-server-toggle-${m.module_id}`}
               disabled={busyId === m.module_id}
-              aria-label={m.enabled ? `Отключить ${m.manifest.name}` : `Включить ${m.manifest.name}`}
+              aria-label={m.enabled ? `Отключить ${m.manifest.name} на сервере` : `Включить ${m.manifest.name} на сервере`}
+              title="Глобальный переключатель на сервере для всех участников"
               onClick={async () => {
                 setBusyId(m.module_id);
                 try {
                   await onSetModuleEnabled(m.module_id, !m.enabled);
-                  setFeedback(`${m.manifest.name}: ${!m.enabled ? "включён" : "отключён"}`);
+                  setFeedback(`${m.manifest.name} (сервер): ${!m.enabled ? "включён" : "отключён"}`);
                 } catch (err) {
                   setFeedback(err instanceof Error ? err.message : "Ошибка");
                 } finally {
@@ -772,7 +825,7 @@ export function PluginsDialog({
                 }
               }}
             >
-              {m.enabled ? "Вкл" : "Выкл"}
+              {m.enabled ? "Сервер: Вкл" : "Сервер: Выкл"}
             </button>
           )}
           {isAdmin && !m.builtin && (
@@ -816,9 +869,27 @@ export function PluginsDialog({
               <p>Добавляйте и закрепляйте инструменты для HyperCord (API v{CORE_API_VERSION}).</p>
             </div>
           </div>
-          <button type="button" className="x" aria-label="Закрыть плагины" onClick={onClose}>
-            <TIcon id="studio-x" />
-          </button>
+          <div className="modal-head-actions">
+            {isAdmin && (
+              <button
+                type="button"
+                className={`x plugin-add-btn${showInstallForm ? " is-active" : ""}`}
+                id="plugin-new"
+                aria-label={showInstallForm ? "Скрыть форму добавления модуля" : "Добавить модуль"}
+                title={showInstallForm ? "Скрыть форму" : "Добавить модуль"}
+                aria-expanded={showInstallForm}
+                onClick={() => {
+                  setUpdatingMod(null);
+                  setShowInstallForm((v) => !v);
+                }}
+              >
+                <TIcon id="plus" />
+              </button>
+            )}
+            <button type="button" className="x" aria-label="Закрыть плагины" onClick={onClose}>
+              <TIcon id="studio-x" />
+            </button>
+          </div>
         </header>
 
         <div className="modal-body">
@@ -854,6 +925,139 @@ export function PluginsDialog({
               Личные
             </button>
           </div>
+
+          {showInstallForm && isAdmin && (
+            <form id="new-plugin-form" className="new-plugin" onSubmit={handleInstallSubmit}>
+              <label className="choice" style={{ marginBottom: "8px" }}>
+                <input
+                  type="checkbox"
+                  checked={rawJsonMode}
+                  onChange={(e) => setRawJsonMode(e.target.checked)}
+                />
+                Вставить полный JSON-манифест вручную
+              </label>
+              {rawJsonMode ? (
+                <label className="field">
+                  Манифест модуля (JSON)
+                  <textarea
+                    rows={6}
+                    required
+                    value={rawJson}
+                    onChange={(e) => setRawJson(e.target.value)}
+                    placeholder='{"id":"community.demo","name":"Demo","version":"1.0.0","kind":"hybrid","api_version":"2.0",...}'
+                  />
+                </label>
+              ) : (
+                <>
+                  <label className="field">
+                    Идентификатор (например community.notes)
+                    <input
+                      value={newId}
+                      onChange={(e) => setNewId(e.target.value)}
+                      placeholder="community.standup"
+                      maxLength={64}
+                    />
+                  </label>
+                  <label className="field">
+                    Название
+                    <input
+                      id="new-plugin-name"
+                      required
+                      maxLength={64}
+                      value={newName}
+                      onChange={(e) => setNewName(e.target.value)}
+                      placeholder="Стендап-помощник"
+                    />
+                  </label>
+                  <label className="field">
+                    Описание
+                    <input
+                      id="new-plugin-description"
+                      maxLength={200}
+                      value={newDesc}
+                      onChange={(e) => setNewDesc(e.target.value)}
+                      placeholder="Что делает плагин"
+                    />
+                  </label>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+                    <label className="field">
+                      Тип архитектуры
+                      <select
+                        className="control-select"
+                        value={newKind}
+                        onChange={(e) => setNewKind(e.target.value as "client" | "server" | "hybrid")}
+                      >
+                        <option value="hybrid">Hybrid (клиент + сервер)</option>
+                        <option value="client">Client-side</option>
+                        <option value="server">Server-side</option>
+                      </select>
+                    </label>
+                    <label className="field">
+                      Версия (SemVer)
+                      <input value={newVersion} onChange={(e) => setNewVersion(e.target.value)} />
+                    </label>
+                  </div>
+                </>
+              )}
+              <div className="actions" style={{ justifyContent: "flex-end", marginTop: "6px" }}>
+                <button
+                  type="button"
+                  className="secondary"
+                  id="new-plugin-cancel"
+                  onClick={() => setShowInstallForm(false)}
+                >
+                  Отмена
+                </button>
+                <button type="submit" className="primary" disabled={busyId === "install"}>
+                  {busyId === "install" ? "Установка…" : "Создать"}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {updatingMod && isAdmin && onUpdateModule && (
+            <form
+              id="update-plugin-form"
+              className="new-plugin"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setFeedback("");
+                setBusyId(updatingMod.module_id);
+                try {
+                  const parsed = JSON.parse(updateRawJson) as ModuleManifest;
+                  await onUpdateModule(updatingMod.module_id, parsed);
+                  setFeedback(`Пакет «${updatingMod.module_id}» обновлён до v${parsed.version} (совместимые настройки сохранены)`);
+                  setUpdatingMod(null);
+                } catch (err) {
+                  setFeedback(err instanceof Error ? err.message : "Ошибка обновления пакета");
+                } finally {
+                  setBusyId(null);
+                }
+              }}
+            >
+              <p className="group-caption" style={{ marginTop: 0 }}>
+                ОБНОВЛЕНИЕ ПАКЕТА: {updatingMod.module_id} (v{updatingMod.version})
+              </p>
+              <label className="field">
+                Новый манифест пакета (JSON)
+                <textarea
+                  id="update-plugin-manifest"
+                  rows={8}
+                  required
+                  value={updateRawJson}
+                  onChange={(e) => setUpdateRawJson(e.target.value)}
+                />
+              </label>
+              <div className="actions" style={{ justifyContent: "flex-end", marginTop: "6px" }}>
+                <button type="button" className="secondary" onClick={() => setUpdatingMod(null)}>
+                  Отмена
+                </button>
+                <button type="submit" className="primary" disabled={busyId === updatingMod.module_id}>
+                  {busyId === updatingMod.module_id ? "Обновление…" : "Применить обновление"}
+                </button>
+              </div>
+            </form>
+          )}
 
           <details className="studio-options" id="plugin-settings">
             <summary>Настройки каталога</summary>
@@ -960,160 +1164,17 @@ export function PluginsDialog({
 
             {filtered.length === 0 && registryState === "ready" && <p className="empty">Плагины не найдены.</p>}
           </div>
-
-          {updatingMod && isAdmin && onUpdateModule && (
-            <form
-              id="update-plugin-form"
-              className="new-plugin"
-              onSubmit={async (e) => {
-                e.preventDefault();
-                setFeedback("");
-                setBusyId(updatingMod.module_id);
-                try {
-                  const parsed = JSON.parse(updateRawJson) as ModuleManifest;
-                  await onUpdateModule(updatingMod.module_id, parsed);
-                  setFeedback(`Пакет «${updatingMod.module_id}» обновлён до v${parsed.version} (совместимые настройки сохранены)`);
-                  setUpdatingMod(null);
-                } catch (err) {
-                  setFeedback(err instanceof Error ? err.message : "Ошибка обновления пакета");
-                } finally {
-                  setBusyId(null);
-                }
-              }}
-            >
-              <p className="group-caption" style={{ marginTop: 0 }}>
-                ОБНОВЛЕНИЕ ПАКЕТА: {updatingMod.module_id} (v{updatingMod.version})
-              </p>
-              <label className="field">
-                Новый манифест пакета (JSON)
-                <textarea
-                  id="update-plugin-manifest"
-                  rows={8}
-                  required
-                  value={updateRawJson}
-                  onChange={(e) => setUpdateRawJson(e.target.value)}
-                />
-              </label>
-              <div className="actions" style={{ justifyContent: "flex-end", marginTop: "6px" }}>
-                <button type="button" className="secondary" onClick={() => setUpdatingMod(null)}>
-                  Отмена
-                </button>
-                <button type="submit" className="primary" disabled={busyId === updatingMod.module_id}>
-                  {busyId === updatingMod.module_id ? "Обновление…" : "Применить обновление"}
-                </button>
-              </div>
-            </form>
-          )}
-
-          {showInstallForm && isAdmin && (
-            <form id="new-plugin-form" className="new-plugin" onSubmit={handleInstallSubmit}>
-              <label className="choice" style={{ marginBottom: "8px" }}>
-                <input
-                  type="checkbox"
-                  checked={rawJsonMode}
-                  onChange={(e) => setRawJsonMode(e.target.checked)}
-                />
-                Вставить полный JSON-манифест вручную
-              </label>
-              {rawJsonMode ? (
-                <label className="field">
-                  Манифест модуля (JSON)
-                  <textarea
-                    rows={6}
-                    required
-                    value={rawJson}
-                    onChange={(e) => setRawJson(e.target.value)}
-                    placeholder='{"id":"community.demo","name":"Demo","version":"1.0.0","kind":"hybrid","api_version":"2.0",...}'
-                  />
-                </label>
-              ) : (
-                <>
-                  <label className="field">
-                    Идентификатор (например community.notes)
-                    <input
-                      value={newId}
-                      onChange={(e) => setNewId(e.target.value)}
-                      placeholder="community.standup"
-                      maxLength={64}
-                    />
-                  </label>
-                  <label className="field">
-                    Название
-                    <input
-                      id="new-plugin-name"
-                      required
-                      maxLength={64}
-                      value={newName}
-                      onChange={(e) => setNewName(e.target.value)}
-                      placeholder="Стендап-помощник"
-                    />
-                  </label>
-                  <label className="field">
-                    Описание
-                    <input
-                      id="new-plugin-description"
-                      maxLength={200}
-                      value={newDesc}
-                      onChange={(e) => setNewDesc(e.target.value)}
-                      placeholder="Что делает плагин"
-                    />
-                  </label>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
-                    <label className="field">
-                      Тип архитектуры
-                      <select
-                        className="control-select"
-                        value={newKind}
-                        onChange={(e) => setNewKind(e.target.value as "client" | "server" | "hybrid")}
-                      >
-                        <option value="hybrid">Hybrid (клиент + сервер)</option>
-                        <option value="client">Client-side</option>
-                        <option value="server">Server-side</option>
-                      </select>
-                    </label>
-                    <label className="field">
-                      Версия (SemVer)
-                      <input value={newVersion} onChange={(e) => setNewVersion(e.target.value)} />
-                    </label>
-                  </div>
-                </>
-              )}
-              <div className="actions" style={{ justifyContent: "flex-end", marginTop: "6px" }}>
-                <button
-                  type="button"
-                  className="secondary"
-                  id="new-plugin-cancel"
-                  onClick={() => setShowInstallForm(false)}
-                >
-                  Отмена
-                </button>
-                <button type="submit" className="primary" disabled={busyId === "install"}>
-                  {busyId === "install" ? "Установка…" : "Создать"}
-                </button>
-              </div>
-            </form>
-          )}
         </div>
 
         <footer className="modal-foot">
           <p id="plugin-feedback" role="status" aria-live="polite">
             {feedback ||
-              `Активно плагинов: ${visibleModules.filter((m) => m.enabled).length} из ${visibleModules.length}`}
+              `Активно плагинов: ${visibleModules.filter((m) => m.enabled && !localDisabledIds.includes(m.module_id)).length} из ${visibleModules.length}`}
           </p>
           <div className="actions">
-            <button type="button" className="secondary" onClick={onClose}>
+            <button type="button" className="secondary modal-close-mobile" onClick={onClose}>
               Закрыть
             </button>
-            {isAdmin && (
-              <button
-                type="button"
-                className="primary"
-                id="plugin-new"
-                onClick={() => setShowInstallForm((v) => !v)}
-              >
-                {showInstallForm ? "Скрыть форму" : "Добавить"}
-              </button>
-            )}
           </div>
         </footer>
       </section>
@@ -1321,7 +1382,7 @@ export function CustomModuleDialog({
           <footer className="modal-foot">
             <p>Core API v{CORE_API_VERSION}</p>
             <div className="actions">
-              <button type="button" className="secondary" onClick={onClose}>
+              <button type="button" className="secondary modal-close-mobile" onClick={onClose}>
                 Закрыть
               </button>
             </div>
@@ -1753,7 +1814,7 @@ export function GifDialog({
         <footer className="modal-foot">
           <p>{loading ? "Загрузка…" : "Giphy и локальный файл"}</p>
           <div className="actions">
-            <button type="button" className="secondary" onClick={onClose}>
+            <button type="button" className="secondary modal-close-mobile" onClick={onClose}>
               Закрыть
             </button>
             <button type="button" className="primary" id="gif-local-button" onClick={() => localRef.current?.click()}>
@@ -1799,7 +1860,7 @@ export function MediaViewerDialog({
               <a className="secondary" href={media.url} download={media.name} style={{ textDecoration: "none" }}>
                 Скачать
               </a>
-              <button type="button" className="secondary" onClick={onClose}>
+              <button type="button" className="secondary modal-close-mobile" onClick={onClose}>
                 Закрыть
               </button>
             </div>
@@ -1866,7 +1927,7 @@ export function VoiceRoomDialog({
           <footer className="modal-foot">
             <p>Go-SFU голосовой канал</p>
             <div className="actions">
-              <button type="button" className="secondary" onClick={onClose}>
+              <button type="button" className="secondary modal-close-mobile" onClick={onClose}>
                 Закрыть
               </button>
               <button
@@ -2097,7 +2158,7 @@ export function ThreadDialog({
           <footer className="modal-foot">
             <p>Сквозное шифрование E2EE</p>
             <div className="actions">
-              <button type="button" className="secondary" onClick={onClose}>
+              <button type="button" className="secondary modal-close-mobile" onClick={onClose}>
                 Закрыть
               </button>
             </div>
@@ -2203,7 +2264,7 @@ export function InviteDialog({
         <footer className="modal-foot">
           <p>HyperCord Invite</p>
           <div className="actions">
-            <button type="button" className="secondary" onClick={onClose}>
+            <button type="button" className="secondary modal-close-mobile" onClick={onClose}>
               Закрыть
             </button>
             {isAdmin && (
@@ -2263,7 +2324,7 @@ export function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () 
         <footer className="modal-foot">
           <p>Доступно на десктопе</p>
           <div className="actions">
-            <button type="button" className="secondary" onClick={onClose}>
+            <button type="button" className="secondary modal-close-mobile" onClick={onClose}>
               Закрыть
             </button>
           </div>

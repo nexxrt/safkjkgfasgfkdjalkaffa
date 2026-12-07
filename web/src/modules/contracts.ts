@@ -4,6 +4,7 @@ export const BUILTIN_MODULE_IDS = {
   WHITEBOARD: "builtin.whiteboard",
   KANBAN: "builtin.kanban",
   MCP: "builtin.mcp",
+  SOUNDPAD: "builtin.soundpad",
   TAMAGOTCHI: "builtin.tamagotchi",
 } as const;
 
@@ -237,10 +238,22 @@ export interface ModuleContributionContext {
   isAdmin: boolean;
   openWhiteboard?: () => void;
   openKanban?: () => void;
+  openSoundpad?: () => void;
   openSettingsMcp?: () => void;
   createKanbanFromMessage?: (draft: { title: string; description: string }) => void;
   openCustomModule?: (mod: ModuleState) => void;
   notify?: (msg: string) => void;
+}
+
+/**
+ * Returns true only when a module actually contributes a rail surface and may be pinned
+ * to the left rail (excludes server-only modules and settings-tab/background modules like builtin.mcp).
+ */
+export function canPinModuleToRail(mod: ModuleState): boolean {
+  if (mod.kind === "server") return false;
+  const slot = mod.manifest.entrypoints?.client?.slot;
+  if (slot === "settings_tab" || slot === "background") return false;
+  return Boolean(mod.manifest.permissions?.includes("ui:rail"));
 }
 
 export interface ClientModuleAdapter {
