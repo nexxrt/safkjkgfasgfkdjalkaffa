@@ -298,6 +298,14 @@ func (b *bridge) refreshRoomKeys() error {
 			continue
 		}
 		ep := int(epF)
+		// Defense-in-depth: never overwrite an already-unsealed room-key epoch in memory.
+		if _, exists := b.roomKeys[ep]; exists {
+			unsealed++
+			if ep > b.latestEpoch {
+				b.latestEpoch = ep
+			}
+			continue
+		}
 		encKey, _ := m["encrypted_room_key"].(string)
 		if encKey == "" {
 			continue

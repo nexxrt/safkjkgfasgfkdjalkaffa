@@ -12,6 +12,7 @@ import type {
 } from "@/hooks/useCallManager";
 import type { ClientSettings } from "@/components/SettingsModal";
 import type { P2PTransferState } from "@/hooks/useP2PFileTransfer";
+import type { IncomingFileP2PConsent } from "@/lib/p2p-signal-guard";
 import { soundManager } from "@/lib/sound";
 import { TemplateAvatar, memberDisplayName } from "./TemplateAvatar";
 import { TIcon } from "./TemplateIcons";
@@ -206,6 +207,9 @@ export interface TemplateCallSurfaceProps {
   p2pSendProgress: P2PTransferState | null;
   p2pRecvProgress: P2PTransferState | null;
   p2pPendingOffer?: { id: string; name: string; size: number } | null;
+  pendingFileP2PConnect?: IncomingFileP2PConsent | null;
+  onAcceptFileP2PConnect?: () => void;
+  onRejectFileP2PConnect?: () => void;
   p2pReceivedFiles?: { id: string; name: string; size: number; url: string }[];
   onP2PDecision?: (accept: boolean) => void;
   onRemoveP2PFile?: (fileId: string) => void;
@@ -277,6 +281,9 @@ export function TemplateCallSurface({
   p2pSendProgress,
   p2pRecvProgress,
   p2pPendingOffer,
+  pendingFileP2PConnect = null,
+  onAcceptFileP2PConnect,
+  onRejectFileP2PConnect,
   p2pReceivedFiles = [],
   onP2PDecision,
   onRemoveP2PFile,
@@ -729,6 +736,53 @@ export function TemplateCallSurface({
       </header>
 
       <div className="modal-body call-layout">
+        {pendingFileP2PConnect && (
+          <div
+            data-testid="p2p-connect-consent"
+            role="alertdialog"
+            aria-label="Запрос прямого P2P-соединения для передачи файла"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "10px",
+              flexWrap: "wrap",
+              padding: "9px 12px",
+              marginBottom: "8px",
+              borderRadius: "10px",
+              background: "rgba(96, 165, 250, 0.14)",
+              border: "1px solid rgba(96, 165, 250, 0.38)",
+              fontSize: "12.5px",
+            }}
+          >
+            <span style={{ flex: "1 1 200px", minWidth: 0 }}>
+              <strong>
+                {memberDisplayName(members.find((m) => m.user_id === pendingFileP2PConnect.fromUserId))}
+              </strong>{" "}
+              запрашивает прямое P2P-соединение для передачи файла (раскроет ваш IP-адрес этому участнику).
+            </span>
+            <div style={{ display: "flex", gap: "6px", flexShrink: 0 }}>
+              <button
+                type="button"
+                id="p2p-connect-accept"
+                className="primary"
+                style={{ padding: "5px 10px", fontSize: "12px" }}
+                onClick={onAcceptFileP2PConnect}
+              >
+                Принять P2P
+              </button>
+              <button
+                type="button"
+                id="p2p-connect-reject"
+                className="secondary"
+                style={{ padding: "5px 10px", fontSize: "12px" }}
+                onClick={onRejectFileP2PConnect}
+              >
+                Отклонить
+              </button>
+            </div>
+          </div>
+        )}
         <div
           className="call-media"
           id="call-media"

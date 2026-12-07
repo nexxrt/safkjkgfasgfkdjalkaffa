@@ -515,11 +515,18 @@ func (b *kanbanBot) ensureRoomKey(ctx context.Context, force bool) error {
 		b.deviceID = strings.TrimSpace(res.DeviceID)
 	}
 	for ep, k := range unsealedMap {
-		b.roomKeys[ep] = k
+		if _, exists := b.roomKeys[ep]; !exists {
+			b.roomKeys[ep] = k
+		}
 	}
 	if len(bestKey) == e2ee.KeySize {
-		b.roomEpoch = bestEpoch
-		b.roomKey = bestKey
+		if existing, exists := b.roomKeys[bestEpoch]; exists {
+			b.roomEpoch = bestEpoch
+			b.roomKey = existing
+		} else {
+			b.roomEpoch = bestEpoch
+			b.roomKey = bestKey
+		}
 	}
 	b.mu.Unlock()
 	if len(bestKey) != e2ee.KeySize {

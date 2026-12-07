@@ -341,10 +341,15 @@ func (s *Server) handleVerifyTotp(w http.ResponseWriter, r *http.Request) {
 
 	s.auth.ClearAccountFailures(u.Username)
 	if !wasVerified && u.Role != "admin" {
-		s.hub.BroadcastEvent("room.member_joined", map[string]any{
+		// Only admins distribute sealed room keys; do not trigger key-grant events on non-admin clients.
+		s.hub.BroadcastAdminEvent("room.member_joined", map[string]any{
 			"user_id":         u.UserID,
 			"username":        u.Username,
 			"identity_pubkey": base64.RawURLEncoding.EncodeToString(u.IdentityPubkey),
+		}, "")
+		s.hub.BroadcastEvent("room.members_changed", map[string]any{
+			"user_id":  u.UserID,
+			"username": u.Username,
 		}, "")
 	}
 

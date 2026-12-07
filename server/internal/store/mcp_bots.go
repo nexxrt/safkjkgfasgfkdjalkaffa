@@ -446,8 +446,9 @@ func (s *Store) SaveMCPKeyRoomKeys(keyID string, keys []RoomKey) error {
 	}
 	for _, rk := range keys {
 		if _, err := tx.Exec(
-			`INSERT OR REPLACE INTO mcp_key_room_keys (key_id, epoch, encrypted_room_key, granted_by, created_at)
-			 VALUES (?, ?, ?, ?, ?)`,
+			`INSERT INTO mcp_key_room_keys (key_id, epoch, encrypted_room_key, granted_by, created_at)
+			 VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT(key_id, epoch) DO NOTHING`,
 			keyID, rk.Epoch, rk.EncryptedRoomKey, rk.GrantedBy, rk.CreatedAt,
 		); err != nil {
 			return err
@@ -718,6 +719,11 @@ func (s *Store) UpdateBot(botID string, patch BotPatch, now int64) (Bot, error) 
 		cur.Scopes = *patch.Scopes
 	}
 	if patch.IdentityPubkey != nil {
+		if string(cur.IdentityPubkey) != string(*patch.IdentityPubkey) {
+			if _, err := tx.Exec(`DELETE FROM room_keys WHERE user_id = ?`, cur.UserID); err != nil {
+				return Bot{}, err
+			}
+		}
 		cur.IdentityPubkey = *patch.IdentityPubkey
 		cur.HasClientE2EEKey = len(cur.IdentityPubkey) == 32
 	}

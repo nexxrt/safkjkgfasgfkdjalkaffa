@@ -1869,17 +1869,6 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			h.BroadcastChannelEvent(p.ChannelID, "media.sync", out, "")
 		}
 
-	case "file.p2p.request":
-		var p map[string]any
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return
-		}
-		p["from_user_id"] = c.UserID
-		p["from_device_id"] = c.DeviceID
-		if toDev, ok := p["to_device_id"].(string); ok && toDev != "" {
-			h.SendToDevice(toDev, "file.p2p.request", p)
-		}
-
 	case "client.focus":
 		var p struct {
 			Active bool `json:"active"`

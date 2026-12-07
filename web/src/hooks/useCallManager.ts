@@ -47,6 +47,13 @@ import {
   normalizePttKeyCode,
 } from "@/lib/push-to-talk";
 import {
+  IncomingFileP2PRateLimiter,
+  appendBoundedIceCandidate,
+  trackBoundedRemoteSeq,
+  validateIncomingFileP2POffer,
+  type IncomingFileP2PConsent,
+} from "@/lib/p2p-signal-guard";
+import {
   buildSfuRoomId,
   selectCallTopology,
   shouldArmMediaE2EEWatchdog,
@@ -285,6 +292,10 @@ export function useCallManager({
   const fileP2PPcRef = useRef<RTCPeerConnection | null>(null);
   const fileP2PTargetRef = useRef<{ callId: string; userId: string; deviceId: string } | null>(null);
   const fileP2PPendingIceRef = useRef<Record<string, RTCIceCandidateInit[]>>({});
+  const [pendingFileP2PConnect, setPendingFileP2PConnect] = useState<IncomingFileP2PConsent | null>(null);
+  const pendingFileP2PConnectRef = useRef<IncomingFileP2PConsent | null>(null);
+  const pendingFileP2PTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fileP2PRateLimiterRef = useRef<IncomingFileP2PRateLimiter>(new IncomingFileP2PRateLimiter(4, 60_000));
   const voiceMemberDevicesRef = useRef<Set<string>>(new Set());
   const voiceNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [pttActive, setPttActive] = useState(false);
@@ -736,6 +747,18 @@ export function useCallManager({
       }
       fileP2PTargetRef.current = null;
       fileP2PPendingIceRef.current = {};
+      if (pendingFileP2PTimerRef.current) {
+        clearTimeout(pendingFileP2PTimerRef.current);
+        pendingFileP2PTimerRef.current = null;
+      }
+      if (pendingFileP2PConnectRef.current) {
+        const pending = pendingFileP2PConnectRef.current;
+        pendingFileP2PConnectRef.current = null;
+        setPendingFileP2PConnect(null);
+        if (notify) {
+          sendEncryptedSignal({ kind: "file.p2p.close", reason: "call_ended" }, pending.callId, pending.fromUserId, pending.fromDeviceId);
+        }
+      }
       localSpeakingRef.current = false;
       setLocalSpeaking(false);
       setRemoteSpeaking(false);
@@ -2386,6 +2409,18 @@ export function useCallManager({
       }
       fileP2PTargetRef.current = null;
       fileP2PPendingIceRef.current = {};
+      if (pendingFileP2PTimerRef.current) {
+        clearTimeout(pendingFileP2PTimerRef.current);
+        pendingFileP2PTimerRef.current = null;
+      }
+      if (pendingFileP2PConnectRef.current) {
+        const pending = pendingFileP2PConnectRef.current;
+        pendingFileP2PConnectRef.current = null;
+        setPendingFileP2PConnect(null);
+        if (notify) {
+          sendEncryptedSignal({ kind: "file.p2p.close", reason: "call_ended" }, pending.callId, pending.fromUserId, pending.fromDeviceId);
+        }
+      }
       resetP2POnCallCleanup();
       if (reason) showVoiceNotice(reason);
     },
@@ -2447,7 +2482,7 @@ export function useCallManager({
           resolve(true);
           return;
         }
-        const timer = window.setTimeout(() => resolve(false), 15_000);
+        const timer = window.setTimeout(() => resolve(false), 35_000);
         const origOnOpen = dc.onopen;
         dc.onopen = (ev) => {
           window.clearTimeout(timer);
@@ -2499,6 +2534,114 @@ export function useCallManager({
     ],
   );
 
+  const clearPendingFileP2PConnect = useCallback(
+    (notifyPeer: boolean, reason = "rejected") => {
+      if (pendingFileP2PTimerRef.current) {
+        clearTimeout(pendingFileP2PTimerRef.current);
+        pendingFileP2PTimerRef.current = null;
+      }
+      const pending = pendingFileP2PConnectRef.current;
+      pendingFileP2PConnectRef.current = null;
+      setPendingFileP2PConnect(null);
+      if (pending) {
+        delete fileP2PPendingIceRef.current[pending.callId];
+        if (notifyPeer) {
+          sendEncryptedSignal({ kind: "file.p2p.close", reason }, pending.callId, pending.fromUserId, pending.fromDeviceId);
+        }
+      }
+    },
+    [sendEncryptedSignal],
+  );
+
+  const acceptIncomingFileP2P = useCallback(async () => {
+    const pending = pendingFileP2PConnectRef.current;
+    if (!pending) return;
+    if (pendingFileP2PTimerRef.current) {
+      clearTimeout(pendingFileP2PTimerRef.current);
+      pendingFileP2PTimerRef.current = null;
+    }
+    pendingFileP2PConnectRef.current = null;
+    setPendingFileP2PConnect(null);
+
+    // Re-verify all preconditions right before allocating RTCPeerConnection or gathering ICE.
+    const inVoiceChan = activeVoiceChannelIdRef.current;
+    const roomParticipants = inVoiceChan ? voiceRoomsRef.current[inVoiceChan] || [] : [];
+    const check = validateIncomingFileP2POffer({
+      activeVoiceChannelId: inVoiceChan,
+      offeredVoiceChannelId: pending.voiceChannelId,
+      hasActiveP2PCall: Boolean(pcRef.current && !sfuRoomIdRef.current),
+      hasActiveFileP2P: Boolean(fileP2PPcRef.current),
+      hasPendingFileP2P: false,
+      fromUserId: pending.fromUserId,
+      fromDeviceId: pending.fromDeviceId,
+      voiceRoomParticipants: roomParticipants,
+      sdp: pending.sdp,
+    });
+    if (!check.allowed) {
+      delete fileP2PPendingIceRef.current[pending.callId];
+      sendEncryptedSignal({ kind: "file.p2p.close", reason: check.reason }, pending.callId, pending.fromUserId, pending.fromDeviceId);
+      return;
+    }
+
+    try {
+      const fpc = await createDataOnlyPeerConnection();
+      fileP2PPcRef.current = fpc;
+      fileP2PTargetRef.current = {
+        callId: pending.callId,
+        userId: pending.fromUserId,
+        deviceId: pending.fromDeviceId,
+      };
+      fpc.onicecandidate = (ev) => {
+        if (ev.candidate && fileP2PTargetRef.current?.callId === pending.callId) {
+          sendEncryptedSignal(
+            {
+              kind: "file.p2p.ice",
+              candidate: ev.candidate.candidate,
+              sdpMid: ev.candidate.sdpMid,
+              sdpMLineIndex: ev.candidate.sdpMLineIndex,
+            },
+            pending.callId,
+            pending.fromUserId,
+            pending.fromDeviceId,
+          );
+        }
+      };
+      fpc.onconnectionstatechange = () => {
+        if (fileP2PPcRef.current === fpc && (fpc.connectionState === "failed" || fpc.connectionState === "closed")) {
+          closeGroupP2PFileChannel(false);
+        }
+      };
+      fpc.ondatachannel = (ev) => {
+        if (ev.channel.label === "files") {
+          fileDcRef.current = ev.channel;
+          setupFileDataChannel(ev.channel);
+        }
+      };
+      await fpc.setRemoteDescription({ type: pending.sdpType, sdp: pending.sdp });
+      const queued = fileP2PPendingIceRef.current[pending.callId] || [];
+      delete fileP2PPendingIceRef.current[pending.callId];
+      for (const c of queued) {
+        try {
+          await fpc.addIceCandidate(c);
+        } catch {}
+      }
+      const ans = await fpc.createAnswer();
+      await fpc.setLocalDescription(ans);
+      sendEncryptedSignal(
+        { kind: "file.p2p.answer", sdp: ans.sdp, sdpType: ans.type },
+        pending.callId,
+        pending.fromUserId,
+        pending.fromDeviceId,
+      );
+    } catch {
+      closeGroupP2PFileChannel(true);
+    }
+  }, [closeGroupP2PFileChannel, createDataOnlyPeerConnection, sendEncryptedSignal, setupFileDataChannel]);
+
+  const rejectIncomingFileP2P = useCallback(() => {
+    clearPendingFileP2PConnect(true, "rejected");
+  }, [clearPendingFileP2PConnect]);
+
   const handleIncomingCallSignal = useCallback(
     (p: Record<string, unknown>, sess: SessionData) => {
       const epochs = Object.keys(sess.bundle.room_keys).map(Number).sort((a, b) => b - a);
@@ -2509,8 +2652,7 @@ export function useCallManager({
       const seq = Number(p.seq || 0);
       if (fromDev === sess.deviceId) return;
       const key = `${callId}:${fromDev}`;
-      if (seq <= (lastRemoteSeqRef.current[key] || 0)) return;
-      lastRemoteSeqRef.current[key] = seq;
+      if (!trackBoundedRemoteSeq(lastRemoteSeqRef.current, key, seq)) return;
 
       let msg: Record<string, unknown> | null = null;
       for (const ep of epochs) {
@@ -2526,55 +2668,61 @@ export function useCallManager({
       signalQueueRef.current = signalQueueRef.current.then(async () => {
         try {
           if (decMsg.kind === "file.p2p.offer") {
-            // Direct ephemeral P2P DataChannel for file exchange inside a group voice room (HC-12).
+            // CVE-2.2.0 hardening: strictly fail-closed validation + explicit user consent
+            // BEFORE instantiating RTCPeerConnection, fetching /api/turn, or gathering ICE candidates.
             const roomChan = String(decMsg.voiceChannelId || "");
-            if (roomChan && activeVoiceChannelIdRef.current && roomChan !== activeVoiceChannelIdRef.current) {
-              sendEncryptedSignal({ kind: "file.p2p.close" }, callId, fromUser, fromDev);
+            const activeChan = activeVoiceChannelIdRef.current;
+            const roomParticipants = activeChan ? voiceRoomsRef.current[activeChan] || [] : [];
+            const offerDecision = validateIncomingFileP2POffer({
+              activeVoiceChannelId: activeChan,
+              offeredVoiceChannelId: roomChan,
+              hasActiveP2PCall: Boolean(pcRef.current && !sfuRoomIdRef.current),
+              hasActiveFileP2P: Boolean(fileP2PPcRef.current),
+              hasPendingFileP2P: Boolean(pendingFileP2PConnectRef.current),
+              fromUserId: fromUser,
+              fromDeviceId: fromDev,
+              voiceRoomParticipants: roomParticipants,
+              sdp: String(decMsg.sdp || ""),
+            });
+            if (!offerDecision.allowed) {
+              logger.warn("RTC", "Blocked unsolicited file.p2p.offer", {
+                reason: offerDecision.reason,
+                fromUser,
+              });
               return;
             }
-            if (fileP2PPcRef.current) {
-              try {
-                fileP2PPcRef.current.close();
-              } catch {}
+            if (!fileP2PRateLimiterRef.current.allow(`${fromUser}:${fromDev}`)) {
+              logger.warn("RTC", "Rate-limited incoming file.p2p.offer", { fromUser });
+              return;
             }
-            const fpc = await createDataOnlyPeerConnection();
-            fileP2PPcRef.current = fpc;
-            fileP2PTargetRef.current = { callId, userId: fromUser, deviceId: fromDev };
-            fpc.onicecandidate = (ev) => {
-              if (ev.candidate && fileP2PTargetRef.current?.callId === callId) {
-                sendEncryptedSignal(
-                  {
-                    kind: "file.p2p.ice",
-                    candidate: ev.candidate.candidate,
-                    sdpMid: ev.candidate.sdpMid,
-                    sdpMLineIndex: ev.candidate.sdpMLineIndex,
-                  },
-                  callId,
-                  fromUser,
-                  fromDev,
-                );
-              }
+            const now = Date.now();
+            const consent: IncomingFileP2PConsent = {
+              callId,
+              fromUserId: fromUser,
+              fromDeviceId: fromDev,
+              voiceChannelId: roomChan,
+              sdp: String(decMsg.sdp || ""),
+              sdpType: (decMsg.sdpType as RTCSdpType) || "offer",
+              receivedAt: now,
+              expiresAt: now + 30_000,
             };
-            fpc.ondatachannel = (ev) => {
-              if (ev.channel.label === "files") {
-                fileDcRef.current = ev.channel;
-                setupFileDataChannel(ev.channel);
+            pendingFileP2PConnectRef.current = consent;
+            setPendingFileP2PConnect(consent);
+            if (pendingFileP2PTimerRef.current) clearTimeout(pendingFileP2PTimerRef.current);
+            pendingFileP2PTimerRef.current = setTimeout(() => {
+              if (pendingFileP2PConnectRef.current?.callId === callId) {
+                clearPendingFileP2PConnect(true, "timeout");
               }
-            };
-            await fpc.setRemoteDescription({ type: (decMsg.sdpType as RTCSdpType) || "offer", sdp: String(decMsg.sdp) });
-            const queued = fileP2PPendingIceRef.current[callId] || [];
-            delete fileP2PPendingIceRef.current[callId];
-            for (const c of queued) {
-              try {
-                await fpc.addIceCandidate(c);
-              } catch {}
-            }
-            const ans = await fpc.createAnswer();
-            await fpc.setLocalDescription(ans);
-            sendEncryptedSignal({ kind: "file.p2p.answer", sdp: ans.sdp, sdpType: ans.type }, callId, fromUser, fromDev);
+            }, 30_000);
             return;
           }
-          if (decMsg.kind === "file.p2p.answer" && fileP2PTargetRef.current?.callId === callId && fileP2PPcRef.current) {
+          if (
+            decMsg.kind === "file.p2p.answer" &&
+            fileP2PTargetRef.current?.callId === callId &&
+            fileP2PTargetRef.current.userId === fromUser &&
+            fileP2PTargetRef.current.deviceId === fromDev &&
+            fileP2PPcRef.current
+          ) {
             await fileP2PPcRef.current.setRemoteDescription({
               type: (decMsg.sdpType as RTCSdpType) || "answer",
               sdp: String(decMsg.sdp),
@@ -2589,21 +2737,45 @@ export function useCallManager({
             return;
           }
           if (decMsg.kind === "file.p2p.ice") {
+            const matchesActiveTarget =
+              fileP2PTargetRef.current?.callId === callId &&
+              fileP2PTargetRef.current.userId === fromUser &&
+              fileP2PTargetRef.current.deviceId === fromDev;
+            const matchesPendingConsent =
+              pendingFileP2PConnectRef.current?.callId === callId &&
+              pendingFileP2PConnectRef.current.fromUserId === fromUser &&
+              pendingFileP2PConnectRef.current.fromDeviceId === fromDev;
+            if (!matchesActiveTarget && !matchesPendingConsent) {
+              return;
+            }
             const cand: RTCIceCandidateInit = {
               candidate: String(decMsg.candidate),
               sdpMid: decMsg.sdpMid as string | null,
               sdpMLineIndex: decMsg.sdpMLineIndex as number | null,
             };
-            if (fileP2PTargetRef.current?.callId === callId && fileP2PPcRef.current?.remoteDescription) {
+            if (matchesActiveTarget && fileP2PPcRef.current?.remoteDescription) {
               await fileP2PPcRef.current.addIceCandidate(cand);
             } else {
-              if (!fileP2PPendingIceRef.current[callId]) fileP2PPendingIceRef.current[callId] = [];
-              fileP2PPendingIceRef.current[callId].push(cand);
+              appendBoundedIceCandidate(fileP2PPendingIceRef.current, callId, cand);
             }
             return;
           }
-          if (decMsg.kind === "file.p2p.close" && fileP2PTargetRef.current?.callId === callId) {
-            closeGroupP2PFileChannel(false);
+          if (decMsg.kind === "file.p2p.close") {
+            if (
+              pendingFileP2PConnectRef.current?.callId === callId &&
+              pendingFileP2PConnectRef.current.fromUserId === fromUser &&
+              pendingFileP2PConnectRef.current.fromDeviceId === fromDev
+            ) {
+              clearPendingFileP2PConnect(false);
+              return;
+            }
+            if (
+              fileP2PTargetRef.current?.callId === callId &&
+              fileP2PTargetRef.current.userId === fromUser &&
+              fileP2PTargetRef.current.deviceId === fromDev
+            ) {
+              closeGroupP2PFileChannel(false);
+            }
             return;
           }
 
@@ -2618,7 +2790,11 @@ export function useCallManager({
             );
             const inVoiceChannel = Boolean(activeVoiceChannelIdRef.current || sfuRoomIdRef.current);
             const hasActiveP2P = Boolean(!inVoiceChannel && pcRef.current && callIdRef.current);
-            const isSameCallRenegotiation = hasActiveP2P && callId === callIdRef.current;
+            const isSameCallRenegotiation =
+              hasActiveP2P &&
+              callId === callIdRef.current &&
+              fromUser === peerUserIdRef.current &&
+              (!peerDeviceIdRef.current || fromDev === peerDeviceIdRef.current);
 
             if (mediaDecision.status === "reject") {
               rejectedCallIdsRef.current.add(callId);
@@ -2741,7 +2917,12 @@ export function useCallManager({
                 );
               }
             }
-          } else if (decMsg.kind === "call.answer" && callId === callIdRef.current && pcRef.current) {
+          } else if (
+            decMsg.kind === "call.answer" &&
+            callId === callIdRef.current &&
+            pcRef.current &&
+            (!peerUserIdRef.current || fromUser === peerUserIdRef.current)
+          ) {
             // If another device of the same peer already answered this call, hang up the duplicate device cleanly.
             if (peerDeviceIdRef.current && fromDev && peerDeviceIdRef.current !== fromDev) {
               sendEncryptedSignal(
@@ -2803,11 +2984,18 @@ export function useCallManager({
             const extra = extraPeersRef.current.get(callId);
             if (extra && extra.pc.remoteDescription) {
               await extra.pc.addIceCandidate(cand);
-            } else if (callId === callIdRef.current && pcRef.current && pcRef.current.remoteDescription) {
+            } else if (
+              callId === callIdRef.current &&
+              pcRef.current &&
+              pcRef.current.remoteDescription &&
+              (!peerUserIdRef.current || fromUser === peerUserIdRef.current)
+            ) {
               await pcRef.current.addIceCandidate(cand);
-            } else {
-              if (!pendingIceRef.current[callId]) pendingIceRef.current[callId] = [];
-              pendingIceRef.current[callId].push(cand);
+            } else if (
+              (callId === callIdRef.current && (!peerUserIdRef.current || fromUser === peerUserIdRef.current)) ||
+              (callId === incomingCallRef.current?.callId && fromUser === incomingCallRef.current?.fromUserId)
+            ) {
+              appendBoundedIceCandidate(pendingIceRef.current, callId, cand);
             }
           } else if (decMsg.kind === "media.state" && typeof decMsg.mic === "boolean") {
             if (clientSettingsRef.current.callSounds) {
@@ -2830,8 +3018,8 @@ export function useCallManager({
             );
           } else if (
             (decMsg.kind === "call.hangup" || decMsg.kind === "call.reject") &&
-            (callId === callIdRef.current ||
-              callId === incomingCallRef.current?.callId ||
+            ((callId === callIdRef.current && (!peerUserIdRef.current || fromUser === peerUserIdRef.current)) ||
+              (callId === incomingCallRef.current?.callId && fromUser === incomingCallRef.current?.fromUserId) ||
               extraPeersRef.current.has(callId))
           ) {
             if (decMsg.kind === "call.reject" && decMsg.reason === "media_e2ee_unsupported") {
@@ -2869,16 +3057,14 @@ export function useCallManager({
       applyE2EEPreferencesToVideoTransceivers,
       attachMediaE2EE,
       cleanupCall,
+      clearPendingFileP2PConnect,
       clientSettingsRef,
       closeGroupP2PFileChannel,
-      createDataOnlyPeerConnection,
-      fileDcRef,
       flushPendingIce,
       initPeerConnection,
       pruneInactiveRemoteStreams,
       sendEncryptedSignal,
       setCallError,
-      setupFileDataChannel,
       showVoiceNotice,
       wsRef,
     ],
@@ -3791,5 +3977,8 @@ export function useCallManager({
     handleWsReconnected,
     ensureGroupP2PFileChannel,
     closeGroupP2PFileChannel,
+    pendingFileP2PConnect,
+    acceptIncomingFileP2P,
+    rejectIncomingFileP2P,
   };
 }

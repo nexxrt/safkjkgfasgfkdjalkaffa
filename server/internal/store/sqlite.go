@@ -1043,6 +1043,9 @@ func (s *Store) ConsumeInvite(codeHash, usedBy string, now int64) (string, error
 	return role, tx.Commit()
 }
 
+// SaveRoomKeys persists sealed room-key records in append-only mode.
+// Existing (epoch, user_id) entries are strictly immutable and are never overwritten
+// so neither a compromised call nor a race can poison previously distributed epochs.
 func (s *Store) SaveRoomKeys(keys []RoomKey) error {
 	tx, err := s.DB.Begin()
 	if err != nil {
@@ -1053,9 +1056,7 @@ func (s *Store) SaveRoomKeys(keys []RoomKey) error {
 		_, err := tx.Exec(
 			`INSERT INTO room_keys (epoch, user_id, encrypted_room_key, granted_by, created_at)
 			 VALUES (?, ?, ?, ?, ?)
-			 ON CONFLICT(epoch, user_id) DO UPDATE SET
-			   encrypted_room_key = excluded.encrypted_room_key,
-			   granted_by = excluded.granted_by`,
+			 ON CONFLICT(epoch, user_id) DO NOTHING`,
 			k.Epoch, k.UserID, k.EncryptedRoomKey, k.GrantedBy, k.CreatedAt,
 		)
 		if err != nil {
@@ -1063,6 +1064,19 @@ func (s *Store) SaveRoomKeys(keys []RoomKey) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// MaxRoomKeyEpoch returns the highest epoch recorded in room_keys or mcp_key_room_keys (0 if empty).
+func (s *Store) MaxRoomKeyEpoch() (int, error) {
+	var maxEp int
+	err := s.DB.QueryRow(
+		`SELECT MAX(ep) FROM (
+			SELECT COALESCE(MAX(epoch), 0) AS ep FROM room_keys
+			UNION ALL
+			SELECT COALESCE(MAX(epoch), 0) AS ep FROM mcp_key_room_keys
+		)`,
+	).Scan(&maxEp)
+	return maxEp, err
 }
 
 func (s *Store) GetRoomKeysForUser(userID string) ([]RoomKey, error) {

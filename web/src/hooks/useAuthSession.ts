@@ -15,6 +15,7 @@ import {
   type UserKeyBundle,
 } from "@/lib/crypto";
 import { unsealRoomKeyAny } from "@/lib/pqc-crypto";
+import { shouldAcceptSyncedRoomKey } from "@/lib/p2p-signal-guard";
 import { getAndroidBridge } from "@/lib/sound";
 import { clearDecryptedImageCache } from "@/lib/decrypted-image-cache";
 import { clearSessionClientStorage } from "@/lib/session-cleanup";
@@ -185,22 +186,48 @@ export function useAuthSession({
 
   const syncRoomKeys = useCallback(
     async (sess: SessionData) => {
-      const res = await apiFetch("/api/room/keys", {}, sess.token);
-      const keys = (res.keys || []) as { epoch: number; encrypted_room_key: string }[];
+      const [res, membersRes] = await Promise.all([
+        apiFetch("/api/room/keys", {}, sess.token),
+        apiFetch("/api/room/members", {}, sess.token).catch(() => ({ members: [] })),
+      ]);
+      const keys = (res.keys || []) as { epoch: number; encrypted_room_key: string; granted_by?: string }[];
+      const adminUserIds = new Set<string>();
+      if (sess.role === "admin") adminUserIds.add(sess.userId);
+      const rawMembers = Array.isArray(membersRes?.members) ? membersRes.members : [];
+      for (const m of rawMembers as Array<{ user_id?: string; role?: string }>) {
+        if (m?.role === "admin" && typeof m.user_id === "string" && m.user_id) {
+          adminUserIds.add(m.user_id);
+        }
+      }
       let changed = false;
       const nextBundle: UserKeyBundle = {
         ...sess.bundle,
         room_keys: { ...sess.bundle.room_keys },
       };
-      for (const k of keys) {
-        const ep = String(k.epoch);
-        if (!nextBundle.room_keys[ep]) {
-          try {
-            const rk = await unsealRoomKeyAny(k.encrypted_room_key, nextBundle);
-            nextBundle.room_keys[ep] = b64uEncode(rk);
-            changed = true;
-          } catch {}
+      const sortedKeys = [...keys].sort((a, b) => Number(a.epoch || 0) - Number(b.epoch || 0));
+      for (const k of sortedKeys) {
+        const epNum = Number(k.epoch || 0);
+        const ep = String(epNum);
+        const existingEpochs = Object.keys(nextBundle.room_keys)
+          .map(Number)
+          .filter((n) => Number.isInteger(n) && n >= 1);
+        if (
+          !shouldAcceptSyncedRoomKey({
+            epoch: epNum,
+            grantedBy: String(k.granted_by || ""),
+            selfUserId: sess.userId,
+            adminUserIds,
+            existingEpochs,
+          })
+        ) {
+          continue;
         }
+        try {
+          const rk = await unsealRoomKeyAny(k.encrypted_room_key, nextBundle);
+          if (rk.byteLength !== 32) continue;
+          nextBundle.room_keys[ep] = b64uEncode(rk);
+          changed = true;
+        } catch {}
       }
       if (changed) {
         const updated = { ...sess, bundle: nextBundle };

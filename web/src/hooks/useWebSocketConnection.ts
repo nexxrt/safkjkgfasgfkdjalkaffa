@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { b64uDecode, b64uEncode, decryptMessage, randomBytes, sealRoomKey, type UserKeyBundle } from "@/lib/crypto";
+import { b64uDecode, b64uEncode, decryptMessage, encryptBundle, randomBytes, sealRoomKey, type UserKeyBundle } from "@/lib/crypto";
 import { getAndroidBridge, requestNotifyPermission, showBrowserNotification, soundManager } from "@/lib/sound";
 import { upsertOrderedChatMessage } from "@/lib/chat-message-order";
 import { MAX_CHAT_MESSAGES_PER_CHANNEL } from "@/lib/chat-message-window";
@@ -901,39 +901,58 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
             }
             case "room.member_joined":
               if (sess.role === "admin" && p.user_id && p.identity_pubkey) {
-                const pub = b64uDecode(String(p.identity_pubkey));
-                const existingEpochs = Object.keys(sess.bundle.room_keys).map(Number);
-                const maxEpoch = existingEpochs.length > 0 ? Math.max(...existingEpochs) : 0;
-                const nextEpoch = maxEpoch + 1;
-                const newKey = randomBytes(32);
-                const newKeyB64 = b64uEncode(newKey);
-                const updatedBundle: UserKeyBundle = {
-                  ...sess.bundle,
-                  room_keys: { ...sess.bundle.room_keys, [String(nextEpoch)]: newKeyB64 },
-                };
-                wsHandlersRef.current.persistSession({ ...sess, bundle: updatedBundle });
+                void (async () => {
+                  try {
+                    const pub = b64uDecode(String(p.identity_pubkey));
+                    const existingEpochs = Object.keys(sess.bundle.room_keys).map(Number);
+                    const maxEpoch = existingEpochs.length > 0 ? Math.max(...existingEpochs) : 0;
+                    const nextEpoch = maxEpoch + 1;
+                    const newKey = randomBytes(32);
+                    const newKeyB64 = b64uEncode(newKey);
+                    const updatedBundle: UserKeyBundle = {
+                      ...sess.bundle,
+                      room_keys: { ...sess.bundle.room_keys, [String(nextEpoch)]: newKeyB64 },
+                    };
 
-                const keys: Array<{ epoch: number; user_id: unknown; encrypted_room_key: string }> = Object.entries(
-                  sess.bundle.room_keys,
-                ).map(([ep, rkB64]) => ({
-                  epoch: Number(ep),
-                  user_id: p.user_id,
-                  encrypted_room_key: sealRoomKey(b64uDecode(rkB64), pub),
-                }));
-                keys.push({ epoch: nextEpoch, user_id: p.user_id, encrypted_room_key: sealRoomKey(newKey, pub) });
-                for (const m of membersRef.current) {
-                  if (m.user_id !== p.user_id && m.identity_pubkey) {
-                    keys.push({
-                      epoch: nextEpoch,
-                      user_id: m.user_id,
-                      encrypted_room_key: sealRoomKey(newKey, b64uDecode(m.identity_pubkey)),
-                    });
-                  }
-                }
-                wsHandlersRef.current
-                  .apiFetch("/api/room/keys", { method: "POST", body: JSON.stringify({ keys }) }, sess.token)
-                  .catch(() => {});
+                    const keys: Array<{ epoch: number; user_id: unknown; encrypted_room_key: string }> = Object.entries(
+                      sess.bundle.room_keys,
+                    ).map(([ep, rkB64]) => ({
+                      epoch: Number(ep),
+                      user_id: p.user_id,
+                      encrypted_room_key: sealRoomKey(b64uDecode(rkB64), pub),
+                    }));
+                    keys.push({ epoch: nextEpoch, user_id: p.user_id, encrypted_room_key: sealRoomKey(newKey, pub) });
+                    for (const m of membersRef.current) {
+                      if (m.user_id !== p.user_id && m.identity_pubkey) {
+                        keys.push({
+                          epoch: nextEpoch,
+                          user_id: m.user_id,
+                          encrypted_room_key: sealRoomKey(newKey, b64uDecode(m.identity_pubkey)),
+                        });
+                      }
+                    }
+                    await wsHandlersRef.current.apiFetch(
+                      "/api/room/keys",
+                      { method: "POST", body: JSON.stringify({ keys }) },
+                      sess.token,
+                    );
+                    // Persist updated admin bundle only AFTER server accepts POST /api/room/keys.
+                    wsHandlersRef.current.persistSession({ ...sess, bundle: updatedBundle });
+                    const encB = encryptBundle(updatedBundle, b64uDecode(sess.kekB64));
+                    await wsHandlersRef.current.apiFetch(
+                      "/api/users/me/bundle",
+                      {
+                        method: "PUT",
+                        body: JSON.stringify({ enc_key_bundle: encB, bundle_version: sess.bundleVersion || 1 }),
+                      },
+                      sess.token,
+                    );
+                  } catch {}
+                })();
               }
+              wsHandlersRef.current.refreshMembers(sess.token).catch(() => {});
+              break;
+            case "room.members_changed":
               wsHandlersRef.current.refreshMembers(sess.token).catch(() => {});
               break;
             case "room.key_updated":

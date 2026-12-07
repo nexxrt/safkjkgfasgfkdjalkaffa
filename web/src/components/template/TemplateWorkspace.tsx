@@ -25,6 +25,7 @@ import type {
   StreamStatsState,
 } from "@/hooks/useCallManager";
 import type { P2PTransferState } from "@/hooks/useP2PFileTransfer";
+import type { IncomingFileP2PConsent } from "@/lib/p2p-signal-guard";
 import { useResizableLayout } from "@/hooks/useResizableLayout";
 import {
   type EmitEventAck,
@@ -232,6 +233,9 @@ export interface TemplateWorkspaceProps {
   p2pSendProgress: P2PTransferState | null;
   p2pRecvProgress: P2PTransferState | null;
   p2pPendingOffer?: { id: string; name: string; size: number } | null;
+  pendingFileP2PConnect?: IncomingFileP2PConsent | null;
+  onAcceptFileP2PConnect?: () => void;
+  onRejectFileP2PConnect?: () => void;
   p2pReceivedFiles?: { id: string; name: string; size: number; url: string }[];
   onP2PDecision?: (accept: boolean) => void;
   onRemoveP2PFile?: (fileId: string) => void;
@@ -400,6 +404,9 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     p2pSendProgress,
     p2pRecvProgress,
     p2pPendingOffer,
+    pendingFileP2PConnect,
+    onAcceptFileP2PConnect,
+    onRejectFileP2PConnect,
     p2pReceivedFiles,
     onP2PDecision,
     onRemoveP2PFile,
@@ -2393,6 +2400,9 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             p2pSendProgress={p2pSendProgress}
             p2pRecvProgress={p2pRecvProgress}
             p2pPendingOffer={p2pPendingOffer}
+            pendingFileP2PConnect={pendingFileP2PConnect}
+            onAcceptFileP2PConnect={onAcceptFileP2PConnect}
+            onRejectFileP2PConnect={onRejectFileP2PConnect}
             p2pReceivedFiles={p2pReceivedFiles}
             onP2PDecision={onP2PDecision}
             onRemoveP2PFile={onRemoveP2PFile}

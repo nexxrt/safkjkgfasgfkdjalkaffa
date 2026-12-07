@@ -652,6 +652,9 @@ export default function HyperCordPage() {
         p2pSendProgress={p2p.p2pSendProgress}
         p2pRecvProgress={p2p.p2pRecvProgress}
         p2pPendingOffer={p2p.p2pPendingOffer}
+        pendingFileP2PConnect={call.pendingFileP2PConnect}
+        onAcceptFileP2PConnect={() => void call.acceptIncomingFileP2P()}
+        onRejectFileP2PConnect={call.rejectIncomingFileP2P}
         p2pReceivedFiles={p2p.p2pReceivedFiles}
         onP2PDecision={(accept) => p2p.p2pReceiverDecisionRef.current?.(accept)}
         onRemoveP2PFile={(fileId) =>
