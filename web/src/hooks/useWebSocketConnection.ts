@@ -93,6 +93,7 @@ export interface UseWebSocketConnectionParams {
   handleIncomingCallSignal: (payload: Record<string, unknown>, sess: SessionData) => void;
   handleIncomingSfuEvent?: (eventType: string, payload: Record<string, unknown>) => void;
   handleIncomingVoiceEvent?: (eventType: string, payload: Record<string, unknown>) => void;
+  onWsReconnected?: () => void;
   handleModuleWsEvent?: (eventType: string, payload: Record<string, unknown>) => void;
   setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
   setMembers: React.Dispatch<React.SetStateAction<Member[]>>;
@@ -152,6 +153,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     handleIncomingCallSignal,
     handleIncomingSfuEvent,
     handleIncomingVoiceEvent,
+    onWsReconnected,
     handleModuleWsEvent,
     setMessages,
     setMembers,
@@ -359,6 +361,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     handleIncomingSfuEvent,
     handleIncomingTyping,
     handleIncomingVoiceEvent,
+    onWsReconnected,
     handleModuleWsEvent,
     loadChannelMessages,
     markMessageDelivered,
@@ -381,6 +384,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     handleIncomingSfuEvent,
     handleIncomingTyping,
     handleIncomingVoiceEvent,
+    onWsReconnected,
     handleModuleWsEvent,
     loadChannelMessages,
     markMessageDelivered,
@@ -444,6 +448,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
           reconnectAttempts = 0;
           setWsConnected(true);
           wsHandlersRef.current.flushOutbox(ws);
+          wsHandlersRef.current.onWsReconnected?.();
           wsHandlersRef.current.loadChannelMessages(activeChannelRef.current, 0, session.token).catch(() => {});
         };
 
@@ -907,7 +912,8 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
               break;
             }
             case "sfu.track_meta":
-            case "sfu.evicted": {
+            case "sfu.evicted":
+            case "sfu.rejoin_required": {
               wsHandlersRef.current.handleIncomingSfuEvent?.(env.t, p);
               break;
             }

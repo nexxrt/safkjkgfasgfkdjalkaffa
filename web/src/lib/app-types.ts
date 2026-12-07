@@ -18,6 +18,7 @@ export interface VoiceParticipant {
   speaking: boolean;
   cam_on: boolean;
   screen_on: boolean;
+  media_e2ee?: boolean;
   joined_at: number;
 }
 

@@ -57,6 +57,7 @@ function RemoteAudioElement({
   stream,
   muted,
   volume,
+  audioOutputId,
   registerElement,
   onPlaybackState,
 }: {
@@ -64,6 +65,7 @@ function RemoteAudioElement({
   stream: MediaStream;
   muted: boolean;
   volume: number;
+  audioOutputId?: string;
   registerElement: (id: string, el: HTMLAudioElement | null) => void;
   onPlaybackState: (id: string, state: "playing" | "blocked" | "paused") => void;
 }) {
@@ -73,6 +75,13 @@ function RemoteAudioElement({
     registerElement(streamId, el);
     return () => registerElement(streamId, null);
   }, [registerElement, streamId]);
+
+  useEffect(() => {
+    const el = ref.current as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null;
+    if (!el || typeof el.setSinkId !== "function") return;
+    const sinkId = audioOutputId?.trim() ? audioOutputId : "default";
+    el.setSinkId(sinkId).catch(() => {});
+  }, [audioOutputId]);
 
   useEffect(() => {
     const el = ref.current;
@@ -97,12 +106,31 @@ function RemoteAudioElement({
         });
       }
     };
+
+    const boundTracks = new Set<MediaStreamTrack>();
+    const bindTrack = (track: MediaStreamTrack) => {
+      if (track.kind !== "audio" || boundTracks.has(track)) return;
+      boundTracks.add(track);
+      track.addEventListener("unmute", attemptPlay);
+    };
+    const onAddTrack = (ev: MediaStreamTrackEvent) => {
+      if (ev.track) bindTrack(ev.track);
+      attemptPlay();
+    };
+
+    for (const track of stream.getAudioTracks()) {
+      bindTrack(track);
+    }
     attemptPlay();
-    stream.addEventListener("addtrack", attemptPlay);
+    stream.addEventListener("addtrack", onAddTrack);
     return () => {
       el.removeEventListener("playing", onPlaying);
       el.removeEventListener("pause", onPause);
-      stream.removeEventListener("addtrack", attemptPlay);
+      stream.removeEventListener("addtrack", onAddTrack);
+      for (const track of boundTracks) {
+        track.removeEventListener("unmute", attemptPlay);
+      }
+      boundTracks.clear();
     };
   }, [streamId, stream, muted, volume, onPlaybackState]);
 
@@ -142,6 +170,7 @@ export interface TemplateCallSurfaceProps {
   streamStats: StreamStatsState;
   packetLossPct: number;
   audioDiagnostics?: CallAudioDiagnostics;
+  audioOutputId?: string;
   inlineDock: boolean;
   detached: boolean;
   onToggleDetached: () => void;
@@ -195,6 +224,7 @@ export function TemplateCallSurface({
   streamStats,
   packetLossPct,
   audioDiagnostics,
+  audioOutputId,
   inlineDock,
   detached,
   onToggleDetached,
@@ -1153,6 +1183,7 @@ export function TemplateCallSurface({
               stream={rs.stream}
               muted={deafened || Boolean(pref?.muted)}
               volume={pref?.volume ?? 1}
+              audioOutputId={audioOutputId}
               registerElement={registerAudioElement}
               onPlaybackState={handleAudioPlaybackState}
             />

@@ -247,6 +247,7 @@ export default function HyperCordPage() {
     handleIncomingCallSignal: call.handleIncomingCallSignal,
     handleIncomingSfuEvent: call.handleIncomingSfuEvent,
     handleIncomingVoiceEvent: call.handleIncomingVoiceEvent,
+    onWsReconnected: call.handleWsReconnected,
     handleModuleWsEvent: modulesMgr.handleModuleWsEvent,
     setMessages: chat.setMessages,
     setMembers: chat.setMembers,

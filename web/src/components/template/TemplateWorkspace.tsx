@@ -2226,6 +2226,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             streamStats={streamStats}
             packetLossPct={packetLossPct}
             audioDiagnostics={audioDiagnostics}
+            audioOutputId={clientSettings.audioOutputId}
             inlineDock={Boolean(callMatchesActiveView)}
             detached={callDetached}
             onToggleDetached={() => setCallDetached(true)}
