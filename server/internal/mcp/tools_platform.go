@@ -285,6 +285,7 @@ func (s *Server) registerPlatformTools() {
 	s.registerTool(ToolDef{
 		Name:          "soundpad_list",
 		Description:   "List soundpad audio clip metadata",
+		ModuleID:      "builtin.soundpad",
 		RequiredScope: ScopeSoundpadRead,
 		InputSchema: map[string]any{
 			"type":       "object",
@@ -305,6 +306,7 @@ func (s *Server) registerPlatformTools() {
 	s.registerTool(ToolDef{
 		Name:          "soundpad_delete",
 		Description:   "Delete a soundpad audio clip (uploader or admin only)",
+		ModuleID:      "builtin.soundpad",
 		RequiredScope: ScopeSoundpadWrite,
 		InputSchema: map[string]any{
 			"type":     "object",

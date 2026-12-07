@@ -4,10 +4,11 @@ const (
 	BuiltinWhiteboardID = "builtin.whiteboard"
 	BuiltinKanbanID     = "builtin.kanban"
 	BuiltinMCPID        = "builtin.mcp"
+	BuiltinSoundpadID   = "builtin.soundpad"
 	BuiltinTamagotchiID = "builtin.tamagotchi"
 )
 
-// BuiltinManifests returns the canonical manifests for HyperCord's four built-in hybrid modules.
+// BuiltinManifests returns the canonical manifests for HyperCord's five built-in hybrid modules.
 // All built-ins are preinstalled, enabled by default, toggleable by admins, and protected from deletion.
 func BuiltinManifests() []Manifest {
 	minRefresh := float64(3)
@@ -134,6 +135,46 @@ func BuiltinManifests() []Manifest {
 			},
 			SettingsSchema: []SettingField{
 				{Key: "auto_grant_room_keys", Type: "boolean", Label: "Автоматически выдавать эпохи ключей ботам", Default: true},
+			},
+		},
+		{
+			ID:             BuiltinSoundpadID,
+			Name:           "Soundpad (Звуки)",
+			Version:        CoreProductVersion,
+			Description:    "Общие звуковые эффекты и загружаемые аудио-сэмплы для комнаты и звонков.",
+			Kind:           KindHybrid,
+			Builtin:        true,
+			APIVersion:     CoreAPIVersion,
+			MinCoreVersion: CoreProductVersion,
+			Author:         "HyperCord Core",
+			Icon:           "music",
+			Category:       "collaboration",
+			Permissions: []Permission{
+				PermEventsSubscribe,
+				PermEventsEmit,
+				PermFilesRead,
+				PermFilesWrite,
+				PermUIRail,
+				PermUICommandPalette,
+				PermServerRoutes,
+				PermServerWS,
+				PermStorageModule,
+			},
+			Entrypoints: Entrypoints{
+				Client: &ClientEntrypoint{
+					Slot:        "modal",
+					ViewType:    "builtin",
+					BuiltinView: "soundpad",
+					Title:       "Soundpad",
+				},
+				Server: &ServerEntrypoint{
+					Routes:   []string{"/api/soundpad", "/api/soundpad/{id}"},
+					WSEvents: []string{"soundpad.trigger"},
+					Actions:  []string{"status", "sounds.list"},
+				},
+			},
+			SettingsSchema: []SettingField{
+				{Key: "allow_custom_uploads", Type: "boolean", Label: "Разрешить загрузку пользовательских звуков", Default: true},
 			},
 		},
 		{

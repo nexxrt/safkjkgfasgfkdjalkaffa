@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -75,6 +76,19 @@ type ServerHandler interface {
 	OnEnable(ctx context.Context, settings map[string]any) error
 	OnDisable(ctx context.Context) error
 	HandleAction(ctx context.Context, action string, payload map[string]any, actor Actor) (map[string]any, error)
+}
+
+// ModuleRoute describes one HTTP endpoint contributed dynamically by a server or hybrid module.
+type ModuleRoute struct {
+	Pattern     string
+	RequireAuth bool
+	Handler     http.HandlerFunc
+}
+
+// RouteProvider is an optional interface implemented by server/hybrid module handlers
+// that register HTTP endpoints with Core for automatic enabled-state gating.
+type RouteProvider interface {
+	HTTPRoutes() []ModuleRoute
 }
 
 // WebhookCaller executes SSRF- and HTTPS-validated outbound HTTP webhooks for third-party server/hybrid modules.
@@ -165,6 +179,43 @@ func (r *Registry) RegisterBuiltinHandler(moduleID string, handler ServerHandler
 	r.handlers[moduleID] = handler
 	if e, ok := r.entries[moduleID]; ok {
 		e.handler = handler
+	}
+}
+
+// MountRoutes enumerates HTTP routes contributed by registered server/hybrid module handlers
+// in deterministic module ID order so Core mounts and gates them without hardcoding feature paths.
+func (r *Registry) MountRoutes(mount func(moduleID string, route ModuleRoute)) {
+	if mount == nil {
+		return
+	}
+	r.mu.RLock()
+	ids := make([]string, 0, len(r.handlers))
+	for id := range r.handlers {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	type collected struct {
+		moduleID string
+		routes   []ModuleRoute
+	}
+	items := make([]collected, 0, len(ids))
+	for _, id := range ids {
+		if rp, ok := r.handlers[id].(RouteProvider); ok {
+			routes := rp.HTTPRoutes()
+			if len(routes) > 0 {
+				items = append(items, collected{moduleID: id, routes: routes})
+			}
+		}
+	}
+	r.mu.RUnlock()
+
+	for _, item := range items {
+		for _, route := range item.routes {
+			if route.Pattern == "" || route.Handler == nil {
+				continue
+			}
+			mount(item.moduleID, route)
+		}
 	}
 }
 

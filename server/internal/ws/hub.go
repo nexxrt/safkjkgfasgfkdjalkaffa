@@ -266,6 +266,14 @@ type pendingSignal struct {
 	ExpiresAt      time.Time
 }
 
+// ModuleWSHandler processes a WebSocket event contributed by a server or hybrid module.
+type ModuleWSHandler func(h *Hub, c *Client, eventType string, payload json.RawMessage)
+
+type moduleWSBinding struct {
+	moduleID string
+	fn       ModuleWSHandler
+}
+
 type Hub struct {
 	mu                    sync.RWMutex
 	clients               map[string]*Client // keyed by device_id
@@ -286,6 +294,8 @@ type Hub struct {
 	lastMediaState        map[string]map[string]any
 	sfu                   *sfu.Manager
 	moduleEnabled         func(string) bool
+	modWSMu               sync.RWMutex
+	modWSHandlers         map[string]moduleWSBinding
 	voiceRooms            map[string]map[string]*VoiceParticipant // channel_id -> device_id -> participant
 	voiceDeviceRoom       map[string]string                       // device_id -> channel_id
 }
@@ -300,6 +310,7 @@ func NewHub(st *store.Store, log *slog.Logger) *Hub {
 		lastCallNotification: make(map[string]int64),
 		pendingSignals:       make(map[string][]pendingSignal),
 		lastMediaState:       make(map[string]map[string]any),
+		modWSHandlers:        make(map[string]moduleWSBinding),
 		voiceRooms:           make(map[string]map[string]*VoiceParticipant),
 		voiceDeviceRoom:      make(map[string]string),
 	}
@@ -328,6 +339,45 @@ func (h *Hub) SetPushSender(ps PushSender) {
 	h.mu.Lock()
 	h.push = ps
 	h.mu.Unlock()
+}
+
+// RegisterModuleWSHandler registers a dynamically dispatched WebSocket event owned by moduleID.
+// When an event arrives, Hub automatically verifies h.isModuleEnabled(moduleID) before invoking fn.
+func (h *Hub) RegisterModuleWSHandler(moduleID, eventType string, fn ModuleWSHandler) {
+	if moduleID == "" || eventType == "" || fn == nil {
+		return
+	}
+	h.modWSMu.Lock()
+	if h.modWSHandlers == nil {
+		h.modWSHandlers = make(map[string]moduleWSBinding)
+	}
+	h.modWSHandlers[eventType] = moduleWSBinding{moduleID: moduleID, fn: fn}
+	h.modWSMu.Unlock()
+}
+
+// UnregisterModuleWSHandlers removes all WebSocket event bindings registered by moduleID.
+func (h *Hub) UnregisterModuleWSHandlers(moduleID string) {
+	h.modWSMu.Lock()
+	for ev, b := range h.modWSHandlers {
+		if b.moduleID == moduleID {
+			delete(h.modWSHandlers, ev)
+		}
+	}
+	h.modWSMu.Unlock()
+}
+
+func (h *Hub) dispatchModuleWSEvent(c *Client, eventType string, payload json.RawMessage) bool {
+	h.modWSMu.RLock()
+	binding, ok := h.modWSHandlers[eventType]
+	h.modWSMu.RUnlock()
+	if !ok || binding.fn == nil {
+		return false
+	}
+	if !h.isModuleEnabled(binding.moduleID) {
+		return true
+	}
+	binding.fn(h, c, eventType, payload)
+	return true
 }
 
 func (h *Hub) StartPushWorkers(parent context.Context) {
@@ -1730,171 +1780,23 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			!h.canAccessChannel(c, p.ChannelID) {
 			return
 		}
+		if p.Effect == "soundpad" {
+			// Delegate Soundpad playback through the dynamically registered builtin.soundpad WS module.
+			h.dispatchModuleWSEvent(c, "soundpad.trigger", env.Payload)
+			return
+		}
 		switch p.Effect {
 		case "pee", "doodoo", "megadoodoo", "goyda":
-		case "soundpad":
-			if strings.TrimSpace(p.SoundID) == "" {
-				return
-			}
 		default:
 			return
 		}
-		if p.Effect == "soundpad" {
-			h.BroadcastChannelEvent(p.ChannelID, "fx.trigger", map[string]any{
-				"from_user_id": c.UserID,
-				"effect":       p.Effect,
-				"channel_id":   p.ChannelID,
-				"sound_id":     p.SoundID,
-				"sound_name":   p.SoundName,
-			}, "")
-		} else {
-			h.BroadcastChannelEvent(p.ChannelID, "fx.trigger", map[string]any{
-				"from_user_id": c.UserID,
-				"effect":       p.Effect,
-				"channel_id":   p.ChannelID,
-				"sound_id":     p.SoundID,
-				"sound_name":   p.SoundName,
-			}, "")
-		}
-
-	case "board.draw":
-		if !h.isModuleEnabled("builtin.whiteboard") {
-			return
-		}
-		var p map[string]any
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return
-		}
-		channelID, _ := p["channel_id"].(string)
-		if !h.canAccessChannel(c, channelID) {
-			return
-		}
-		p["from_user_id"] = c.UserID
-		h.BroadcastChannelEvent(channelID, "board.draw", p, c.DeviceID)
-
-	case "board.clear":
-		if !h.isModuleEnabled("builtin.whiteboard") {
-			return
-		}
-		var p map[string]any
-		if err := json.Unmarshal(env.Payload, &p); err != nil || p == nil {
-			return
-		}
-		channelID, _ := p["channel_id"].(string)
-		if !h.canAccessChannel(c, channelID) {
-			return
-		}
-		p["from_user_id"] = c.UserID
-		h.BroadcastChannelEvent(channelID, "board.clear", p, "")
-
-	case "wb.upsert":
-		if !h.isModuleEnabled("builtin.whiteboard") {
-			return
-		}
-		var p struct {
-			ID       string          `json:"id"`
-			BoardID  string          `json:"board_id"`
-			Kind     string          `json:"kind"`
-			DataJSON json.RawMessage `json:"data"`
-			Element  json.RawMessage `json:"element"`
-		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return
-		}
-		if len(p.DataJSON) == 0 && len(p.Element) > 0 {
-			p.DataJSON = p.Element
-			var inner struct {
-				ID   string `json:"id"`
-				Kind string `json:"kind"`
-			}
-			_ = json.Unmarshal(p.Element, &inner)
-			if p.ID == "" {
-				p.ID = inner.ID
-			}
-			if p.Kind == "" {
-				p.Kind = inner.Kind
-			}
-		}
-		if p.BoardID == "" {
-			p.BoardID = "default"
-		}
-		if len(p.BoardID) > 64 || !validWSID(p.ID) || p.Kind == "" || len(p.DataJSON) == 0 || len(p.DataJSON) > 128*1024 {
-			return
-		}
-		now := time.Now().Unix()
-		el := store.WhiteboardElement{
-			ID:        p.ID,
-			BoardID:   p.BoardID,
-			Kind:      p.Kind,
-			DataJSON:  string(p.DataJSON),
-			UpdatedBy: c.UserID,
-			UpdatedAt: now,
-		}
-		if err := h.store.UpsertWhiteboardElement(el); err != nil {
-			return
-		}
-		h.BroadcastEvent("wb.upsert", map[string]any{
-			"id":         el.ID,
-			"board_id":   el.BoardID,
-			"kind":       el.Kind,
-			"data":       json.RawMessage(el.DataJSON),
-			"element":    json.RawMessage(el.DataJSON),
-			"updated_by": el.UpdatedBy,
-			"updated_at": el.UpdatedAt,
-		}, c.DeviceID)
-
-	case "wb.delete":
-		if !h.isModuleEnabled("builtin.whiteboard") {
-			return
-		}
-		var p struct {
-			ID      string `json:"id"`
-			BoardID string `json:"board_id"`
-		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil || !validWSID(p.ID) {
-			return
-		}
-		if p.BoardID == "" {
-			p.BoardID = "default"
-		}
-		_ = h.store.DeleteWhiteboardElement(p.ID)
-		h.BroadcastEvent("wb.delete", map[string]any{"id": p.ID, "board_id": p.BoardID, "from_user_id": c.UserID}, c.DeviceID)
-
-	case "wb.clear":
-		if !h.isModuleEnabled("builtin.whiteboard") {
-			return
-		}
-		var p struct {
-			BoardID string `json:"board_id"`
-		}
-		_ = json.Unmarshal(env.Payload, &p)
-		if p.BoardID == "" {
-			p.BoardID = "default"
-		}
-		_ = h.store.ClearWhiteboard(p.BoardID)
-		h.BroadcastEvent("wb.clear", map[string]any{"board_id": p.BoardID, "from_user_id": c.UserID}, "")
-
-	case "wb.cursor":
-		if !h.isModuleEnabled("builtin.whiteboard") {
-			return
-		}
-		var p struct {
-			BoardID string  `json:"board_id"`
-			X       float64 `json:"x"`
-			Y       float64 `json:"y"`
-		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil || math.IsNaN(p.X) || math.IsNaN(p.Y) {
-			return
-		}
-		if p.BoardID == "" {
-			p.BoardID = "default"
-		}
-		h.BroadcastEvent("wb.cursor", map[string]any{
-			"board_id": p.BoardID,
-			"user_id":  c.UserID,
-			"x":        p.X,
-			"y":        p.Y,
-		}, c.DeviceID)
+		h.BroadcastChannelEvent(p.ChannelID, "fx.trigger", map[string]any{
+			"from_user_id": c.UserID,
+			"effect":       p.Effect,
+			"channel_id":   p.ChannelID,
+			"sound_id":     p.SoundID,
+			"sound_name":   p.SoundName,
+		}, "")
 
 	case "media.sync":
 		var p struct {
@@ -2197,6 +2099,9 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 		} else {
 			h.sfu.RemoveDevice(c.DeviceID)
 		}
+
+	default:
+		h.dispatchModuleWSEvent(c, env.Type, env.Payload)
 	}
 }
 

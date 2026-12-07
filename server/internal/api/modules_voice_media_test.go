@@ -98,7 +98,7 @@ func TestModularArchitectureRESTAndBuiltinGating(t *testing.T) {
 	adminToken := createTestSession(t, srv, "mod-admin", "admin")
 	memberToken := createTestSession(t, srv, "mod-member", "member")
 
-	// 1. GET /api/modules returns 4 enabled built-ins and API v2.0.
+	// 1. GET /api/modules returns all 5 enabled built-ins and API v2.0.
 	rr := doJSON(t, handler, http.MethodGet, "/api/modules", memberToken, nil)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("GET /api/modules status=%d body=%s", rr.Code, rr.Body.String())
@@ -110,7 +110,7 @@ func TestModularArchitectureRESTAndBuiltinGating(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &listResp); err != nil {
 		t.Fatal(err)
 	}
-	if listResp.APIVersion != modules.CoreAPIVersion || len(listResp.Modules) != 4 {
+	if listResp.APIVersion != modules.CoreAPIVersion || len(listResp.Modules) != len(modules.BuiltinManifests()) {
 		t.Fatalf("unexpected modules bootstrap: api=%s count=%d", listResp.APIVersion, len(listResp.Modules))
 	}
 

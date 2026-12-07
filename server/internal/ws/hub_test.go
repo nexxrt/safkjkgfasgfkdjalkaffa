@@ -409,6 +409,7 @@ func TestPrivateChannelWebSocketAccessAndBroadcastIsolation(t *testing.T) {
 	}
 
 	hub := NewHub(st, slog.Default())
+	RegisterWhiteboardWSModule(hub)
 	allowed := &Client{UserID: "allowed-user", DeviceID: "allowed-device", Role: "member", Send: make(chan []byte, 16)}
 	outsider := &Client{UserID: "outsider-user", DeviceID: "outsider-device", Role: "member", Send: make(chan []byte, 16)}
 	admin := &Client{UserID: "admin-user", DeviceID: "admin-device", Role: "admin", Send: make(chan []byte, 16)}
@@ -884,6 +885,7 @@ func newRateLimitWebSocketTestClient(t *testing.T) (*websocket.Conn, func()) {
 		t.Fatal(err)
 	}
 	hub := NewHub(st, slog.Default())
+	RegisterWhiteboardWSModule(hub)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hub.HandleWS(w, r, "rate-test-user", "rate-test-device", "member")
 	}))

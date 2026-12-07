@@ -18,6 +18,7 @@ import (
 
 	"hypercord/server/internal/auth"
 	"hypercord/server/internal/e2ee"
+	"hypercord/server/internal/modules"
 	"hypercord/server/internal/store"
 )
 
@@ -182,6 +183,14 @@ func (s *Server) handleListSoundpad(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUploadSoundpad(w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(ctxUserID).(string)
+	if s.modules != nil {
+		if st, err := s.modules.Get(modules.BuiltinSoundpadID); err == nil {
+			if allow, ok := st.Settings["allow_custom_uploads"].(bool); ok && !allow {
+				writeErr(w, http.StatusForbidden, "soundpad uploads disabled by admin")
+				return
+			}
+		}
+	}
 	var req struct {
 		Name    string `json:"name"`
 		Mime    string `json:"mime"`

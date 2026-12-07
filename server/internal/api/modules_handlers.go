@@ -20,6 +20,7 @@ import (
 	"hypercord/server/internal/kanban"
 	"hypercord/server/internal/modules"
 	"hypercord/server/internal/store"
+	"hypercord/server/internal/ws"
 )
 
 func (s *Server) initModules() {
@@ -51,8 +52,11 @@ func (s *Server) initModules() {
 	}
 	reg.SetWebhookCaller(s.callModuleWebhook)
 
-	// Register built-in server handlers whose actions match every action declared in builtins.go.
+	// Register built-in server handlers whose actions & HTTP routes match every entrypoint declared in builtins.go.
 	reg.RegisterBuiltinHandler(modules.BuiltinWhiteboardID, builtinServerHandler{
+		routes: []modules.ModuleRoute{
+			{Pattern: "GET /api/whiteboard", RequireAuth: true, Handler: s.handleGetWhiteboard},
+		},
 		onAction: func(ctx context.Context, action string, payload map[string]any, actor modules.Actor) (map[string]any, error) {
 			switch action {
 			case "status":
@@ -79,6 +83,16 @@ func (s *Server) initModules() {
 		},
 	})
 	reg.RegisterBuiltinHandler(modules.BuiltinKanbanID, builtinServerHandler{
+		routes: []modules.ModuleRoute{
+			{Pattern: "GET /api/kanban", RequireAuth: true, Handler: s.handleListKanban},
+			{Pattern: "GET /api/kanban/{id}", RequireAuth: true, Handler: s.handleGetKanban},
+			{Pattern: "POST /api/kanban", RequireAuth: true, Handler: s.handleCreateKanban},
+			{Pattern: "PATCH /api/kanban/{id}", RequireAuth: true, Handler: s.handleUpdateKanban},
+			{Pattern: "DELETE /api/kanban/{id}", RequireAuth: true, Handler: s.handleDeleteKanban},
+			{Pattern: "GET /api/kanban/{id}/comments", RequireAuth: true, Handler: s.handleListKanbanComments},
+			{Pattern: "POST /api/kanban/{id}/comments", RequireAuth: true, Handler: s.handleCreateKanbanComment},
+			{Pattern: "DELETE /api/kanban/{id}/comments/{comment_id}", RequireAuth: true, Handler: s.handleDeleteKanbanComment},
+		},
 		onAction: func(ctx context.Context, action string, payload map[string]any, actor modules.Actor) (map[string]any, error) {
 			switch action {
 			case "status":
@@ -95,6 +109,22 @@ func (s *Server) initModules() {
 		},
 	})
 	reg.RegisterBuiltinHandler(modules.BuiltinMCPID, builtinServerHandler{
+		routes: []modules.ModuleRoute{
+			{Pattern: "GET /api/admin/mcp-keys", RequireAuth: true, Handler: s.handleListMCPKeys},
+			{Pattern: "POST /api/admin/mcp-keys", RequireAuth: true, Handler: s.handleCreateMCPKey},
+			{Pattern: "POST /api/admin/mcp-keys/{id}/room-keys", RequireAuth: true, Handler: s.handleGrantMCPKeyRoomKeys},
+			{Pattern: "DELETE /api/admin/mcp-keys/{id}", RequireAuth: true, Handler: s.handleRevokeMCPKey},
+			{Pattern: "POST /api/mcp/ws-ticket", RequireAuth: false, Handler: s.handleCreateMCPWebSocketTicket},
+			{Pattern: "GET /api/bots", RequireAuth: true, Handler: s.handleListBots},
+			{Pattern: "POST /api/bots", RequireAuth: true, Handler: s.handleCreateBot},
+			{Pattern: "GET /api/bots/{id}", RequireAuth: true, Handler: s.handleGetBot},
+			{Pattern: "PATCH /api/bots/{id}", RequireAuth: true, Handler: s.handleUpdateBot},
+			{Pattern: "POST /api/bots/{id}/rotate-key", RequireAuth: true, Handler: s.handleRotateBotKey},
+			{Pattern: "DELETE /api/bots/{id}", RequireAuth: true, Handler: s.handleDeleteBot},
+			{Pattern: "POST /mcp", RequireAuth: false, Handler: s.mcp.ServeHTTP},
+			{Pattern: "GET /mcp", RequireAuth: false, Handler: s.mcp.ServeHTTP},
+			{Pattern: "DELETE /mcp", RequireAuth: false, Handler: s.mcp.ServeHTTP},
+		},
 		onDisable: func(ctx context.Context) error {
 			if s.auth != nil {
 				s.auth.RevokeAllMCPWebSocketTickets()
@@ -115,6 +145,31 @@ func (s *Server) initModules() {
 				}, nil
 			default:
 				return nil, fmt.Errorf("%w: unsupported mcp action %q", modules.ErrPermissionDenied, action)
+			}
+		},
+	})
+	reg.RegisterBuiltinHandler(modules.BuiltinSoundpadID, builtinServerHandler{
+		routes: []modules.ModuleRoute{
+			{Pattern: "GET /api/soundpad", RequireAuth: true, Handler: s.handleListSoundpad},
+			{Pattern: "POST /api/soundpad", RequireAuth: true, Handler: s.handleUploadSoundpad},
+			{Pattern: "GET /api/soundpad/{id}", RequireAuth: true, Handler: s.handleDownloadSoundpad},
+			{Pattern: "DELETE /api/soundpad/{id}", RequireAuth: true, Handler: s.handleDeleteSoundpad},
+		},
+		onAction: func(ctx context.Context, action string, payload map[string]any, actor modules.Actor) (map[string]any, error) {
+			switch action {
+			case "status":
+				return map[string]any{"module_id": modules.BuiltinSoundpadID, "enabled": true}, nil
+			case "sounds.list":
+				items, err := s.store.ListSoundpad()
+				if err != nil {
+					return nil, err
+				}
+				if items == nil {
+					items = []store.SoundpadItem{}
+				}
+				return map[string]any{"items": items}, nil
+			default:
+				return nil, fmt.Errorf("%w: unsupported soundpad action %q", modules.ErrPermissionDenied, action)
 			}
 		},
 	})
@@ -153,16 +208,36 @@ func (s *Server) initModules() {
 	}
 	if s.hub != nil {
 		s.hub.SetModuleEnabledChecker(reg.IsEnabled)
+		ws.RegisterWhiteboardWSModule(s.hub)
+		ws.RegisterSoundpadWSModule(s.hub)
 	}
 	if s.mcp != nil {
 		s.mcp.SetModuleEnabledChecker(reg.IsEnabled)
 	}
 }
 
+func (s *Server) mountModuleRoutes(mux *http.ServeMux) {
+	if s.modules == nil || mux == nil {
+		return
+	}
+	s.modules.MountRoutes(func(moduleID string, route modules.ModuleRoute) {
+		h := s.requireModuleEnabled(moduleID, route.Handler)
+		if route.RequireAuth {
+			h = s.requireAuth(h)
+		}
+		mux.HandleFunc(route.Pattern, h)
+	})
+}
+
 type builtinServerHandler struct {
+	routes    []modules.ModuleRoute
 	onEnable  func(ctx context.Context, settings map[string]any) error
 	onDisable func(ctx context.Context) error
 	onAction  func(ctx context.Context, action string, payload map[string]any, actor modules.Actor) (map[string]any, error)
+}
+
+func (b builtinServerHandler) HTTPRoutes() []modules.ModuleRoute {
+	return b.routes
 }
 
 func (b builtinServerHandler) OnEnable(ctx context.Context, settings map[string]any) error {

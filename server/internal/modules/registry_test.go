@@ -197,8 +197,8 @@ func TestRegistryBuiltinsAndLifecycle(t *testing.T) {
 		t.Fatalf("Bootstrap failed: %v", err)
 	}
 
-	// Verify all 4 built-ins are installed, enabled, and hybrid.
-	for _, id := range []string{BuiltinWhiteboardID, BuiltinKanbanID, BuiltinMCPID, BuiltinTamagotchiID} {
+	// Verify all 5 built-ins are installed, enabled, and hybrid.
+	for _, id := range []string{BuiltinWhiteboardID, BuiltinKanbanID, BuiltinMCPID, BuiltinSoundpadID, BuiltinTamagotchiID} {
 		if !reg.IsEnabled(id) {
 			t.Fatalf("expected builtin %s to be enabled by default", id)
 		}
