@@ -12,12 +12,16 @@ type memStore struct {
 	mu      sync.Mutex
 	modules map[string]PersistedModule
 	kv      map[string]map[string]map[string]KVEntry // module -> scope -> key
+	secrets map[string]map[string]string             // module -> key -> value
+	failOps map[string]error
 }
 
 func newMemStore() *memStore {
 	return &memStore{
 		modules: make(map[string]PersistedModule),
 		kv:      make(map[string]map[string]map[string]KVEntry),
+		secrets: make(map[string]map[string]string),
+		failOps: make(map[string]error),
 	}
 }
 
@@ -44,6 +48,9 @@ func (m *memStore) GetModule(id string) (PersistedModule, error) {
 func (m *memStore) UpsertModule(rec PersistedModule) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.failOps["UpsertModule"]; err != nil {
+		return err
+	}
 	m.modules[rec.ModuleID] = rec
 	return nil
 }
@@ -57,6 +64,7 @@ func (m *memStore) DeleteModule(id string) error {
 	}
 	delete(m.modules, id)
 	delete(m.kv, id)
+	delete(m.secrets, id)
 	return nil
 }
 
@@ -85,19 +93,32 @@ func (m *memStore) ListModuleKV(moduleID, scope string) ([]KVEntry, error) {
 	return out, nil
 }
 
-func (m *memStore) CountModuleKV(moduleID string) (int, error) {
+func (m *memStore) SetModuleKVWithQuota(entry KVEntry, maxKeys int, maxTotalBytes int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	total := 0
-	for _, sc := range m.kv[moduleID] {
-		total += len(sc)
+	if err := m.failOps["SetModuleKVWithQuota"]; err != nil {
+		return err
 	}
-	return total, nil
-}
-
-func (m *memStore) SetModuleKV(entry KVEntry) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	totalKeys := 0
+	var totalBytes int64
+	exists := false
+	var existingBytes int64
+	for sc, items := range m.kv[entry.ModuleID] {
+		totalKeys += len(items)
+		for k, e := range items {
+			totalBytes += int64(len(e.Value))
+			if sc == entry.Scope && k == entry.Key {
+				exists = true
+				existingBytes = int64(len(e.Value))
+			}
+		}
+	}
+	if !exists && maxKeys > 0 && totalKeys >= maxKeys {
+		return ErrKVQuotaExceeded
+	}
+	if maxTotalBytes > 0 && totalBytes-existingBytes+int64(len(entry.Value)) > maxTotalBytes {
+		return ErrKVQuotaExceeded
+	}
 	if m.kv[entry.ModuleID] == nil {
 		m.kv[entry.ModuleID] = make(map[string]map[string]KVEntry)
 	}
@@ -115,6 +136,48 @@ func (m *memStore) DeleteModuleKV(moduleID, scope, key string) error {
 		delete(s[scope], key)
 	}
 	return nil
+}
+
+func (m *memStore) SetModuleSecret(moduleID, key, value, updatedBy string, updatedAt int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.failOps["SetModuleSecret"]; err != nil {
+		return err
+	}
+	if m.secrets[moduleID] == nil {
+		m.secrets[moduleID] = make(map[string]string)
+	}
+	m.secrets[moduleID][key] = value
+	return nil
+}
+
+func (m *memStore) DeleteModuleSecret(moduleID, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := m.secrets[moduleID]; s != nil {
+		delete(s, key)
+	}
+	return nil
+}
+
+func (m *memStore) ListModuleSecretKeys(moduleID string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0)
+	for k := range m.secrets[moduleID] {
+		out = append(out, k)
+	}
+	return out, nil
+}
+
+func (m *memStore) GetModuleSecrets(moduleID string) (map[string]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]string)
+	for k, v := range m.secrets[moduleID] {
+		out[k] = v
+	}
+	return out, nil
 }
 
 func TestRegistryBuiltinsAndLifecycle(t *testing.T) {
@@ -245,7 +308,7 @@ func TestRegistryBuiltinsAndLifecycle(t *testing.T) {
 	if _, err := reg.SetKV("community.kv-engine", "global", "secret", json.RawMessage(`"alpha"`), admin); err != nil {
 		t.Fatalf("SetKV kv-engine: %v", err)
 	}
-	if _, err := reg.GetKV("community.poll-board", "global", "secret"); err == nil {
+	if _, err := reg.GetKV("community.poll-board", "global", "secret", admin); err == nil {
 		t.Fatalf("expected isolated KV lookup from poll-board to fail")
 	}
 
@@ -272,7 +335,7 @@ func TestRegistryBuiltinsAndLifecycle(t *testing.T) {
 	if updated.Version != "2.1.0" || updated.Settings["max_options"] != float64(8) {
 		t.Fatalf("expected version 2.1.0 & preserved settings, got %+v", updated)
 	}
-	if kv, err := reg.GetKV("community.poll-board", "global", "poll-1"); err != nil || string(kv.Value) != `{"q":"test"}` {
+	if kv, err := reg.GetKV("community.poll-board", "global", "poll-1", admin); err != nil || string(kv.Value) != `{"q":"test"}` {
 		t.Fatalf("expected preserved KV after update, got %+v err=%v", kv, err)
 	}
 

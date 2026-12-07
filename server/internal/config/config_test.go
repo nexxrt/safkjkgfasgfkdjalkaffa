@@ -69,7 +69,13 @@ func TestLoadParsesMCPAndBotSettings(t *testing.T) {
 	t.Setenv("MCP_ENABLED", "true")
 	t.Setenv("MCP_BOOTSTRAP_KEY", strings.Repeat("a", 32))
 	cfg = Load()
+	if cfg.MCPBootstrapKeyValid() {
+		t.Fatal("low-entropy repeated bootstrap key must be rejected")
+	}
+
+	t.Setenv("MCP_BOOTSTRAP_KEY", "hc_boot_9f8e7d6c5b4a3210_ZyXwVuTsRqPo")
+	cfg = Load()
 	if !cfg.MCPEnabled || !cfg.MCPBootstrapKeyValid() {
-		t.Fatalf("expected valid MCP config, got %#v", cfg)
+		t.Fatalf("expected valid high-entropy MCP config, got %#v", cfg)
 	}
 }
