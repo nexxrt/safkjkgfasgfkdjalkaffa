@@ -735,122 +735,133 @@ export function PluginsDialog({
         </button>
 
         <div className="catalog-actions">
-          {canPin && (
-            <button
-              type="button"
-              className="catalog-icon-btn"
-              aria-pressed={isPinned}
-              aria-label={isPinned ? `Открепить ${m.manifest.name}` : `Закрепить ${m.manifest.name}`}
-              title={isPinned ? "Открепить с панели" : "Закрепить на панели"}
-              onClick={() => {
-                onTogglePin(m.module_id);
-                setFeedback(isPinned ? `«${m.manifest.name}» откреплён` : `«${m.manifest.name}» закреплён на панели`);
-              }}
-            >
-              <TIcon id="pin" />
-            </button>
-          )}
-          {canLocalToggle && (
-            <button
-              type="button"
-              className="secondary"
-              style={{ padding: "4px 7px", fontSize: "10.5px" }}
-              data-testid={`module-local-toggle-${m.module_id}`}
-              aria-pressed={!locallyDisabled}
-              aria-label={
-                locallyDisabled
-                  ? `Включить ${m.manifest.name} на этом устройстве`
-                  : `Скрыть ${m.manifest.name} на этом устройстве`
-              }
-              title="Включить или скрыть модуль только у вас (не влияет на других участников)"
-              onClick={() => {
-                onSetModuleLocallyDisabled?.(m.module_id, !locallyDisabled);
-                setFeedback(
+          <div className="catalog-toggles">
+            {canLocalToggle && (
+              <button
+                type="button"
+                className={`catalog-toggle-chip${!locallyDisabled ? " is-on" : ""}`}
+                data-testid={`module-local-toggle-${m.module_id}`}
+                aria-pressed={!locallyDisabled}
+                aria-label={
                   locallyDisabled
-                    ? `«${m.manifest.name}» снова показан на этом устройстве`
-                    : `«${m.manifest.name}» скрыт на этом устройстве`,
-                );
-              }}
-            >
-              {locallyDisabled ? "У меня: Выкл" : "У меня: Вкл"}
-            </button>
-          )}
-          {isAdmin && (m.manifest.settings_schema?.length || 0) > 0 && (
-            <button
-              type="button"
-              className="catalog-icon-btn"
-              aria-label={`Настройки ${m.manifest.name}`}
-              title="Настройки модуля"
-              onClick={() => setSelectedSettingsMod((prev) => (prev?.module_id === m.module_id ? null : m))}
-            >
-              <TIcon id="tune" />
-            </button>
-          )}
-          {isAdmin && !m.builtin && onUpdateModule && (
-            <button
-              type="button"
-              className="secondary"
-              style={{ padding: "4px 7px", fontSize: "10.5px" }}
-              disabled={busyId === m.module_id}
-              aria-label={`Обновить ${m.manifest.name}`}
-              title="Обновить пакет модуля (PUT /api/modules/{id})"
-              onClick={() => {
-                setShowInstallForm(false);
-                setUpdatingMod(m);
-                setUpdateRawJson(JSON.stringify(m.manifest, null, 2));
-                setFeedback("");
-              }}
-            >
-              Обновить
-            </button>
-          )}
-          {isAdmin && (
-            <button
-              type="button"
-              className="secondary"
-              style={{ padding: "4px 7px", fontSize: "10.5px" }}
-              data-testid={`module-server-toggle-${m.module_id}`}
-              disabled={busyId === m.module_id}
-              aria-label={m.enabled ? `Отключить ${m.manifest.name} на сервере` : `Включить ${m.manifest.name} на сервере`}
-              title="Глобальный переключатель на сервере для всех участников"
-              onClick={async () => {
-                setBusyId(m.module_id);
-                try {
-                  await onSetModuleEnabled(m.module_id, !m.enabled);
-                  setFeedback(`${m.manifest.name} (сервер): ${!m.enabled ? "включён" : "отключён"}`);
-                } catch (err) {
-                  setFeedback(err instanceof Error ? err.message : "Ошибка");
-                } finally {
-                  setBusyId(null);
+                    ? `Включить ${m.manifest.name} на этом устройстве`
+                    : `Скрыть ${m.manifest.name} на этом устройстве`
                 }
-              }}
-            >
-              {m.enabled ? "Сервер: Вкл" : "Сервер: Выкл"}
-            </button>
-          )}
-          {isAdmin && !m.builtin && (
-            <button
-              type="button"
-              className="catalog-icon-btn"
-              disabled={busyId === m.module_id}
-              aria-label={`Удалить ${m.manifest.name}`}
-              title="Удалить модуль"
-              style={{ color: "#f18a8e" }}
-              onClick={async () => {
-                setBusyId(m.module_id);
-                try {
-                  await onUninstallModule(m.module_id);
-                  setFeedback(`Модуль «${m.manifest.name}» удалён`);
-                } catch (err) {
-                  setFeedback(err instanceof Error ? err.message : "Ошибка удаления");
-                } finally {
-                  setBusyId(null);
+                title={
+                  locallyDisabled
+                    ? "Скрыто у вас — нажмите, чтобы включить на этом устройстве"
+                    : "Включено у вас — нажмите, чтобы скрыть на этом устройстве"
                 }
-              }}
-            >
-              <TIcon id="studio-x" />
-            </button>
-          )}
+                onClick={() => {
+                  onSetModuleLocallyDisabled?.(m.module_id, !locallyDisabled);
+                  setFeedback(
+                    locallyDisabled
+                      ? `«${m.manifest.name}» снова показан на этом устройстве`
+                      : `«${m.manifest.name}» скрыт на этом устройстве`,
+                  );
+                }}
+              >
+                <span className="catalog-toggle-dot" aria-hidden="true" />
+                <span>Я</span>
+              </button>
+            )}
+            {isAdmin && (
+              <button
+                type="button"
+                className={`catalog-toggle-chip is-server${m.enabled ? " is-on" : ""}`}
+                data-testid={`module-server-toggle-${m.module_id}`}
+                disabled={busyId === m.module_id}
+                aria-pressed={m.enabled}
+                aria-label={m.enabled ? `Отключить ${m.manifest.name} на сервере` : `Включить ${m.manifest.name} на сервере`}
+                title={
+                  m.enabled
+                    ? "Включён на сервере для всех — нажмите, чтобы отключить"
+                    : "Отключён на сервере для всех — нажмите, чтобы включить"
+                }
+                onClick={async () => {
+                  setBusyId(m.module_id);
+                  try {
+                    await onSetModuleEnabled(m.module_id, !m.enabled);
+                    setFeedback(`${m.manifest.name} (сервер): ${!m.enabled ? "включён" : "отключён"}`);
+                  } catch (err) {
+                    setFeedback(err instanceof Error ? err.message : "Ошибка");
+                  } finally {
+                    setBusyId(null);
+                  }
+                }}
+              >
+                <span className="catalog-toggle-dot" aria-hidden="true" />
+                <span>Сервер</span>
+              </button>
+            )}
+          </div>
+          <div className="catalog-icons">
+            {canPin && (
+              <button
+                type="button"
+                className="catalog-icon-btn"
+                aria-pressed={isPinned}
+                aria-label={isPinned ? `Открепить ${m.manifest.name}` : `Закрепить ${m.manifest.name}`}
+                title={isPinned ? "Открепить с панели" : "Закрепить на панели"}
+                onClick={() => {
+                  onTogglePin(m.module_id);
+                  setFeedback(isPinned ? `«${m.manifest.name}» откреплён` : `«${m.manifest.name}» закреплён на панели`);
+                }}
+              >
+                <TIcon id="pin" />
+              </button>
+            )}
+            {isAdmin && (m.manifest.settings_schema?.length || 0) > 0 && (
+              <button
+                type="button"
+                className="catalog-icon-btn"
+                aria-label={`Настройки ${m.manifest.name}`}
+                title="Настройки модуля"
+                onClick={() => setSelectedSettingsMod((prev) => (prev?.module_id === m.module_id ? null : m))}
+              >
+                <TIcon id="tune" />
+              </button>
+            )}
+            {isAdmin && !m.builtin && onUpdateModule && (
+              <button
+                type="button"
+                className="catalog-icon-btn"
+                disabled={busyId === m.module_id}
+                aria-label={`Обновить ${m.manifest.name}`}
+                title="Обновить пакет модуля"
+                onClick={() => {
+                  setShowInstallForm(false);
+                  setUpdatingMod(m);
+                  setUpdateRawJson(JSON.stringify(m.manifest, null, 2));
+                  setFeedback("");
+                }}
+              >
+                <TIcon id="up" />
+              </button>
+            )}
+            {isAdmin && !m.builtin && (
+              <button
+                type="button"
+                className="catalog-icon-btn is-danger"
+                disabled={busyId === m.module_id}
+                aria-label={`Удалить ${m.manifest.name}`}
+                title="Удалить модуль"
+                onClick={async () => {
+                  setBusyId(m.module_id);
+                  try {
+                    await onUninstallModule(m.module_id);
+                    setFeedback(`Модуль «${m.manifest.name}» удалён`);
+                  } catch (err) {
+                    setFeedback(err instanceof Error ? err.message : "Ошибка удаления");
+                  } finally {
+                    setBusyId(null);
+                  }
+                }}
+              >
+                <TIcon id="studio-x" />
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );

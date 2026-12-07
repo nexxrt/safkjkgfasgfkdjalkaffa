@@ -741,7 +741,7 @@ export function TemplateCallSurface({
             remoteVideoStreams.map((rs, idx) => (
               <div
                 key={`p2p-vid-${rs.id}`}
-                className={`call-tile${remoteSpeaking ? " is-speaking" : ""}`}
+                className={`call-tile${idx === 0 ? " call-screen-tile" : ""}${remoteSpeaking ? " is-speaking" : ""}`}
                 id={idx === 0 ? "call-person-tile" : undefined}
               >
                 <div className="call-video-frame">
@@ -899,6 +899,23 @@ export function TemplateCallSurface({
                   {streamStats.outCodec && streamStats.inCodec && streamStats.outCodec !== streamStats.inCodec
                     ? `${streamStats.outCodec}/${streamStats.inCodec}`
                     : streamStats.outCodec || streamStats.inCodec}
+                </strong>
+              </span>
+            )}
+            {isVoiceRoom && audioDiagnostics?.sfuSelectedPair && (
+              <span className="call-telemetry-item" data-testid="telemetry-sfu-pair">
+                SFU:{" "}
+                <strong>
+                  {audioDiagnostics.sfuSelectedPair}
+                  {audioDiagnostics.sfuDirectMux ? " · Mux" : ""}
+                </strong>
+              </span>
+            )}
+            {mediaE2eeActive && audioDiagnostics && (
+              <span className="call-telemetry-item" data-testid="telemetry-e2ee-counts">
+                E2EE:{" "}
+                <strong>
+                  ↑{audioDiagnostics.e2eeEncodeOK ?? 0} / ↓{audioDiagnostics.e2eeDecodeOK ?? 0}
                 </strong>
               </span>
             )}

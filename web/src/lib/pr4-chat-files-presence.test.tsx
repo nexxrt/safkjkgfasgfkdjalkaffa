@@ -275,11 +275,13 @@ describe("PR 4 Chat UX, sidebar order, read receipts, progress bars, cross-chann
     expect(idxVoice).toBeGreaterThan(idxText);
     expect(idxDm).toBeGreaterThan(idxVoice);
 
-    // 2. Viewport read receipt attributes + grouped continuation own checkmark
+    // 2. Viewport read receipt attributes + single grouped receipt on consecutive own burst (Kanban #1)
     expect(html).toContain('data-message-seq="10"');
     expect(html).toContain('data-message-seq="11"');
     expect(html).toContain('data-message-id="m-11"');
-    expect(html).toContain('class="receipt cont-receipt"');
+    expect(html).toContain('class="entry own continuation"');
+    expect((html.match(/class="receipt"/g) || []).length).toBe(1);
+    expect(html).toContain('data-read="true"');
     expect(html).toContain("✓✓");
 
     // 3. Upload & download progress bars in chat

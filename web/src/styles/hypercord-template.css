@@ -106,6 +106,13 @@ html[data-layout="tabs"] .messages{padding-top:17px}
 .entry.continuation{padding-block:0 6px}
 .entry-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:7px;margin:0 0 3px;color:#ddd;font-size:13px}
 .entry-head strong{font-weight:620}.entry-head time{font-size:11px;color:#a6a6a6;font-variant-numeric:tabular-nums}
+.entry-head .receipt,.entry-cont-meta .receipt{
+ font-size:10px;line-height:1;letter-spacing:-.22em;padding-right:.2em;
+ font-weight:650;color:#8c8c96;vertical-align:middle;user-select:none;
+}
+.entry-head .receipt[data-read=true]{color:#7eb8e7}
+.rail-footer .tamagotchi-rail-btn{width:36px;height:36px;padding:0;display:grid;place-items:center;border-radius:10px}
+.rail-footer .tamagotchi-rail-btn.is-update{box-shadow:inset 0 0 0 1.5px rgba(250,204,21,.75);background:rgba(250,204,21,.1)}
 .entry-head .mine-indicator{font-size:10px;color:#a3b8d2}.entry-body{min-width:0;font-size:14px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
 .entry-body .react{margin-top:5px}
 .entry-avatar,.avatar-letter{width:32px;height:32px;display:grid;place-items:center;object-fit:cover;border-radius:50%;font-size:13px;font-weight:650;color:#fff}
@@ -1174,8 +1181,13 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 }
 :scope .call-screen-demo i{display:block;border-radius:2px;background:#24242a}
 :scope .call-screen-demo i+i{background:linear-gradient(0deg,#23232a 8%,#373742 8% 17%,#25252c 17% 44%,#35353f 44% 49%,#292930 49%)}
-:scope .call-media[data-screen=true]{grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
-:scope .call-media[data-screen=true] .call-screen-tile{grid-column:1 / -1;min-height:190px}
+:scope .call-media[data-screen=true]{
+ display:flex;flex-direction:column;align-items:stretch;gap:8px;
+}
+:scope .call-media[data-screen=true] .call-screen-tile{
+ order:-1;width:100%;flex:1 1 auto;min-height:185px;
+}
+:scope .call-media[data-screen=true]>.call-group-tiles{width:100%;flex:none}
 :scope .call-tile.is-speaking{box-shadow:inset 0 0 0 1.5px #4cc38a}
 :scope .call-video-frame{
  width:100%;height:100%;min-height:145px;max-height:360px;background:#121216;
@@ -1216,50 +1228,34 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
  display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--sub);
 }
 :scope .call-volume-row input[type=range]{flex:1;accent-color:#9df0c6}
-:scope .call-hidden-bar{
- display:flex;align-items:center;justify-content:space-between;gap:8px;
- padding:6px 12px;background:#242429;border-bottom:1px solid rgba(255,255,255,.08);
- color:var(--ink);font-size:12px;flex:none;min-height:36px;
-}
-:scope .call-hidden-bar-main{
- display:flex;align-items:center;gap:8px;min-width:0;flex:1;padding:2px 4px;
- background:transparent;border:0;color:inherit;text-align:left;cursor:pointer;border-radius:6px;
-}
-:scope .call-hidden-bar-main:hover{background:rgba(255,255,255,.06)}
-:scope .call-hidden-dot{
- width:8px;height:8px;border-radius:50%;background:#4cc38a;flex:none;
-}
-:scope .call-hidden-dot.is-speaking{box-shadow:0 0 0 3px rgba(76,195,138,.32)}
-:scope .call-hidden-title{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-:scope .call-hidden-meta{color:var(--sub);font-size:11px;white-space:nowrap;font-variant-numeric:tabular-nums}
-:scope .call-hidden-actions{display:flex;align-items:center;gap:5px;flex:none}
-:scope .call-hidden-btn{
- display:inline-flex;align-items:center;justify-content:center;gap:4px;
- height:26px;padding:0 8px;border:0;border-radius:6px;
- background:rgba(255,255,255,.08);color:var(--ink);font-size:11px;cursor:pointer;
-}
-:scope .call-hidden-btn:hover{background:rgba(255,255,255,.14)}
-:scope .call-hidden-btn.is-muted{background:#46292d;color:#f69da1}
-:scope .call-hidden-btn.is-danger{background:#a43b45;color:#fff}
-:scope .call-hidden-btn.is-danger:hover{background:#bd4650}
-:scope .call-group-member.has-video{grid-column:span 2;align-content:stretch;justify-items:stretch}
+:scope .call-group-member.has-video{grid-column:1 / -1;order:-1;width:100%;align-content:stretch;justify-items:stretch}
 :scope .call-group-video{
- width:100%;aspect-ratio:16/9;min-height:135px;max-height:240px;
+ width:100%;max-width:100%;aspect-ratio:16/9;min-height:145px;max-height:340px;
+ display:flex;align-items:center;justify-content:center;
  background:#121216;border-radius:6px;overflow:hidden;
 }
-:scope#demo-call-dialog .call-group-video{min-height:92px;max-height:140px}
+:scope#demo-call-dialog .call-group-video{min-height:92px;max-height:160px}
 :scope .call-action[data-sharing=true] .call-key{background:#eeeef0;color:#242429}
 :scope#demo-call-dialog .call-layout{padding-bottom:10px}
-:scope#demo-call-dialog .call-media .call-tile{min-height:100px;padding:7px}
+:scope#demo-call-dialog .call-media .call-tile{min-height:96px;padding:7px}
 :scope#demo-call-dialog .call-portrait :is(.dm-avatar,img){width:44px;height:44px}
-:scope#demo-call-dialog .modal-head{padding-bottom:8px}
-:scope#demo-call-dialog .modal-head h3{font-size:15px}
-:scope#demo-call-dialog .modal-head p{font-size:11.5px}
-:scope#demo-call-dialog .call-topline .call-stage-label{font-size:10px}
+:scope#demo-call-dialog .modal-head{padding:8px 10px;gap:6px;overflow:hidden}
+:scope#demo-call-dialog .modal-heading{min-width:0;flex:1 1 0;gap:7px;overflow:hidden}
+:scope#demo-call-dialog .modal-heading>.item-icon{width:24px;height:24px;flex:none}
+:scope#demo-call-dialog .modal-heading>div{min-width:0;flex:1;overflow:hidden}
+:scope#demo-call-dialog .modal-head h3{font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+:scope#demo-call-dialog .modal-head p{font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+:scope#demo-call-dialog .call-full-description{display:none}
+:scope#demo-call-dialog .call-compact-description{display:inline}
+:scope#demo-call-dialog .call-topline{gap:4px;flex:none}
+:scope#demo-call-dialog .call-topline .call-stage-label{display:none}
+:scope#demo-call-dialog .modal-head .x,
+:scope#demo-call-dialog .call-dock-toggle{width:28px;height:28px;flex:none}
+:scope#demo-call-dialog .modal-head .x svg{width:15px;height:15px}
 :scope#demo-call-dialog .call-controls{gap:8px;margin-top:8px}
 :scope#demo-call-dialog .call-action{min-width:54px}
 :scope#demo-call-dialog .call-key{width:37px;height:37px}
-:scope#demo-call-dialog .call-topline .call-clock{font-size:10px}
+:scope#demo-call-dialog .call-topline .call-clock{font-size:10.5px;min-width:auto}
 :scope#call-inline .modal{
  display:flex;flex-direction:column;height:100%;border-radius:11px;
  background-color:#202021d9;
@@ -1268,8 +1264,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 :scope#call-inline .modal-head .item-icon{width:27px;height:27px}
 :scope#call-inline .modal-head h3{font-size:14px}
 :scope#call-inline .modal-head p{font-size:11px;margin:2px 0 0}
-:scope#call-inline .call-layout{display:flex;flex-direction:column;min-height:0;flex:1;padding:0 10px 8px;gap:7px}
-:scope#call-inline .call-media{flex:1;min-height:0;padding:0;background:transparent}
+:scope#call-inline .call-layout{display:flex;flex-direction:column;min-height:0;flex:1;padding:0 10px 8px;gap:7px;overflow:hidden}
+:scope#call-inline .call-media{flex:1;min-height:0;overflow:auto;padding:0;background:transparent}
 :scope#call-inline .call-media .call-tile{min-height:0;padding:5px}
 :scope#call-inline .call-portrait :is(.dm-avatar,img){width:53px;height:53px}
 :scope#call-inline .call-controls{flex:none}
@@ -1341,11 +1337,11 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
  :scope#call-inline .call-action{min-width:48px}
 }
 
-/* HC-19: Compact GIF dialog with internal scrollable grid and always-visible footer */
+/* HC-19: Compact GIF dialog with responsive auto-fill grid and always-visible footer */
 :scope#gif-dialog{--compact-width:480px}
 :scope#gif-dialog .modal-body{display:flex;flex-direction:column;gap:8px;min-height:0}
 :scope#gif-dialog #gif-grid{
- display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;
+ display:grid;grid-template-columns:repeat(auto-fill,minmax(min(175px,100%),1fr));gap:8px;
  max-height:268px;overflow:auto;overscroll-behavior:contain;padding-right:2px;
 }
 :scope#gif-dialog .gif-choice{
@@ -1377,30 +1373,57 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
  background:var(--field-lit);color:var(--ink);border:0;border-radius:6px;padding:6px 8px;font-size:12px;max-width:230px;
 }
 
-/* HC-16: Exact v14 two-column Plugins catalog cards inside Graphite Studio */
+/* HC-16: Responsive two-row Plugins catalog cards with clean grouped toggle pills + icon bar */
 :scope#plugins-dialog .catalog-grid{
- display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;
+ display:grid;grid-template-columns:repeat(auto-fill,minmax(min(275px,100%),1fr));gap:8px;
 }
 :scope#plugins-dialog #plugin-catalog{
- max-height:min(52dvh,420px);overflow:auto;overscroll-behavior:contain;padding-right:2px;
+ max-height:min(54dvh,440px);overflow:auto;overscroll-behavior:contain;padding-right:2px;
 }
 :scope#plugins-dialog .catalog-pair{
- display:flex;align-items:center;gap:4px;min-width:0;border-radius:8px;padding:2px;
+ display:flex;flex-direction:column;gap:6px;min-width:0;
+ border-radius:10px;padding:8px 10px;
+ background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.06);
 }
-:scope#plugins-dialog .catalog-pair .item{flex:1;min-width:0;padding:7px 6px}
-:scope#plugins-dialog .catalog-actions{display:flex;align-items:center;gap:3px;flex:none}
+:scope#plugins-dialog .catalog-pair .item{width:100%;min-width:0;padding:2px}
+:scope#plugins-dialog .catalog-actions{
+ display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;
+ padding-top:6px;border-top:1px solid rgba(255,255,255,.06);
+}
+:scope#plugins-dialog .catalog-toggles{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+:scope#plugins-dialog .catalog-icons{display:flex;align-items:center;gap:2px;flex:none;margin-left:auto}
+:scope#plugins-dialog .catalog-toggle-chip{
+ display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 8px;
+ border:1px solid rgba(255,255,255,.1);border-radius:999px;
+ background:rgba(255,255,255,.04);color:var(--sub);
+ font-size:11px;font-weight:550;line-height:1;white-space:nowrap;cursor:pointer;
+ transition:background-color 140ms ease,border-color 140ms ease,color 140ms ease;
+}
+:scope#plugins-dialog .catalog-toggle-chip:hover:not(:disabled){
+ background:rgba(255,255,255,.1);color:var(--ink);
+}
+:scope#plugins-dialog .catalog-toggle-chip.is-on{
+ background:rgba(76,195,138,.14);border-color:rgba(76,195,138,.36);color:#b7f0d4;
+}
+:scope#plugins-dialog .catalog-toggle-chip.is-server.is-on{
+ background:rgba(126,184,231,.15);border-color:rgba(126,184,231,.38);color:#cfe6fb;
+}
+:scope#plugins-dialog .catalog-toggle-dot{
+ width:6px;height:6px;border-radius:50%;background:#6e6e78;flex:none;
+}
+:scope#plugins-dialog .catalog-toggle-chip.is-on .catalog-toggle-dot{background:#4cc38a}
+:scope#plugins-dialog .catalog-toggle-chip.is-server.is-on .catalog-toggle-dot{background:#7eb8e7}
 :scope#plugins-dialog .catalog-icon-btn{
- display:grid;place-items:center;width:28px;height:28px;border-radius:7px;
+ display:grid;place-items:center;width:26px;height:26px;border-radius:7px;
  color:var(--sub);background:transparent;border:0;padding:0;
 }
 :scope#plugins-dialog .catalog-icon-btn:hover,:scope#plugins-dialog .catalog-icon-btn:focus-visible{
  background:var(--selected);color:var(--ink);
 }
 :scope#plugins-dialog .catalog-icon-btn[aria-pressed=true]{color:#a7bad1;background:rgba(137,172,215,.16)}
-:scope#plugins-dialog .catalog-icon-btn svg{width:15px;height:15px}
-@media(max-width:560px){
- :scope#plugins-dialog .catalog-grid{grid-template-columns:1fr}
-}
+:scope#plugins-dialog .catalog-icon-btn.is-danger{color:#f18a8e}
+:scope#plugins-dialog .catalog-icon-btn.is-danger:hover{background:rgba(225,67,77,.2);color:#ffd5d8}
+:scope#plugins-dialog .catalog-icon-btn svg{width:14px;height:14px}
 
 /* HC-06: Unified Graphite Files Manager preview detail */
 :scope#files-dialog .file-preview-box{
@@ -1415,6 +1438,39 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
  font:11.5px/1.5 "Geist Mono Local",monospace;max-height:210px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;
 }
 :scope#files-dialog .file-preview-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+}
+
+/* Minimized call bar sits strictly BELOW the channel header and ABOVE the top gradient (outside @scope .studio-window!) */
+.call-hidden-bar{
+ position:absolute;top:54px;left:14px;right:14px;z-index:18;
+ max-width:580px;margin-inline:auto;pointer-events:auto;
+ display:flex;align-items:center;justify-content:space-between;gap:8px;
+ padding:6px 10px;border-radius:11px;min-height:38px;
+ background:rgba(28,28,34,.96);backdrop-filter:blur(14px);
+ border:1px solid rgba(255,255,255,.12);box-shadow:0 10px 28px rgba(0,0,0,.5);
+ color:#f3f3f7;font-size:12px;
+}
+.call-hidden-bar-main{
+ display:flex;align-items:center;gap:8px;min-width:0;flex:1;padding:3px 6px;
+ background:transparent;border:0;color:inherit;text-align:left;cursor:pointer;border-radius:7px;
+}
+.call-hidden-bar-main:hover{background:rgba(255,255,255,.07)}
+.call-hidden-dot{width:8px;height:8px;border-radius:50%;background:#4cc38a;flex:none}
+.call-hidden-dot.is-speaking{box-shadow:0 0 0 3px rgba(76,195,138,.34)}
+.call-hidden-title{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.call-hidden-meta{color:#a8a8b2;font-size:11px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.call-hidden-actions{display:flex;align-items:center;gap:5px;flex:none}
+.call-hidden-btn{
+ display:inline-flex;align-items:center;justify-content:center;gap:4px;
+ height:26px;padding:0 9px;border:0;border-radius:7px;
+ background:rgba(255,255,255,.1);color:#f3f3f7;font-size:11px;font-weight:550;cursor:pointer;
+}
+.call-hidden-btn:hover{background:rgba(255,255,255,.18)}
+.call-hidden-btn.is-muted{background:#46292d;color:#f69da1}
+.call-hidden-btn.is-danger{background:#a43b45;color:#fff}
+.call-hidden-btn.is-danger:hover{background:#bd4650}
+@media(max-width:760px){
+ .call-hidden-bar{top:76px;left:8px;right:8px;padding:6px 8px}
 }
 
 /* HC-08: Exact v14 Resizable layout: hit areas sit on separators, never on a scroll track. */
@@ -1491,15 +1547,33 @@ html[data-layout=team] .shell[data-call-inline=true] .stage{
 }
 dialog.studio-window[data-layout-window]{overflow:hidden}
 dialog.studio-window[data-layout-window]>.modal{
+ width:100%;container-type:inline-size;
  max-height:inherit;overflow:auto;scrollbar-width:thin;scrollbar-color:var(--active-thumb,transparent) transparent
 }
-dialog.studio-window[data-layout-height]>.modal{height:100%}
+dialog.studio-window[data-layout-height]>.modal{
+ height:100%;display:flex;flex-direction:column;overflow:hidden
+}
+dialog.studio-window[data-layout-height]>.modal>.modal-head,
+dialog.studio-window[data-layout-height]>.modal>.modal-foot{flex:none}
+dialog.studio-window[data-layout-height]>.modal>.modal-body,
+dialog.studio-window[data-layout-height]>.modal>form,
+dialog.studio-window[data-layout-height]>.modal>#settings-form{
+ display:flex;flex-direction:column;flex:1 1 auto;min-height:0;overflow:auto
+}
+dialog.studio-window[data-layout-height]>.modal>form>.modal-body,
+dialog.studio-window[data-layout-height]>.modal>#settings-form>.modal-body{
+ display:flex;flex-direction:column;flex:1 1 auto;min-height:0;overflow:auto
+}
+dialog.studio-window[data-layout-height]>.modal>form>.modal-foot,
+dialog.studio-window[data-layout-height]>.modal>#settings-form>.modal-foot{flex:none}
 dialog.studio-window[data-layout-width]{width:clamp(min(var(--window-min,320px),calc(100% - 24px)),var(--layout-width),calc(100% - 24px))!important}
 dialog.studio-window[data-layout-height]{height:clamp(min(190px,42dvh),var(--layout-height),var(--window-cap,calc(100dvh - 26px)))}
 dialog.studio-window#demo-call-dialog[data-layout-height]{--window-cap:calc(100dvh - 24px);max-height:var(--window-cap)}
 dialog.studio-window#palette-dialog[data-layout-height]{--window-cap:76dvh}
 dialog.studio-window#demo-call-dialog{--window-min:268px}
-.grip-window-east,.grip-window-west{inset-block:52px 16px}
+.grip-window-east,.grip-window-west{inset-block:56px 16px}
+dialog.studio-window#demo-call-dialog>.grip-window-east,
+dialog.studio-window#demo-call-dialog>.grip-window-west{width:8px}
 .grip-window-east{right:0}.grip-window-west{left:0}
 .grip-window-bottom,.grip-window-top{width:76px;left:calc(50% - 38px)}
 .grip-window-bottom{bottom:0}.grip-window-top{top:0}
@@ -1512,12 +1586,32 @@ dialog.studio-window[data-layout-window]>.modal.is-scrolling{--active-thumb:#606
 html[data-smooth-scroll=true] dialog.studio-window[data-layout-window]>.modal{scroll-behavior:smooth}
 @media(prefers-reduced-motion:reduce){html[data-smooth-scroll=true] dialog.studio-window[data-layout-window]>.modal{scroll-behavior:auto}}
 @scope (.studio-window) {
- :scope#demo-call-dialog[data-layout-height]>.modal{display:flex;flex-direction:column}
- :scope#demo-call-dialog[data-layout-height] .call-layout{display:flex;flex:1 0 auto;flex-direction:column}
- :scope#demo-call-dialog[data-layout-height] .call-media{flex:1;align-content:stretch;min-height:100px}
+ :scope#demo-call-dialog[data-layout-height] .call-layout{display:flex;flex:1 1 auto;min-height:0;flex-direction:column}
+ :scope#demo-call-dialog[data-layout-height] .call-media{flex:1;align-content:stretch;min-height:96px;overflow:auto}
  :scope#demo-call-dialog[data-layout-height] .call-group-tiles{max-height:none;min-height:0}
- :scope[data-layout-height] :is(#file-list,#message-search-results,#voice-dialog-list,#members-drawer .roster-list,.palette-rows){
-  max-height:clamp(92px,calc(var(--layout-height) - 155px),75dvh)
+ :scope#settings-dialog[data-layout-height] .settings-layout{flex:1;min-height:0;height:100%}
+ :scope#settings-dialog[data-layout-height] :is(.settings-nav,.settings-content){max-height:none;height:100%;min-height:0}
+ :scope#plugins-dialog[data-layout-height] #plugin-catalog{max-height:none;flex:1 1 auto;min-height:0}
+ :scope#gif-dialog[data-layout-height] #gif-grid{max-height:none;flex:1 1 auto;min-height:0}
+ :scope#files-dialog[data-layout-height] .files-split{flex:1 1 auto;min-height:0}
+ :scope#files-dialog[data-layout-height] #file-list{max-height:none;height:100%;min-height:0}
+ :scope#files-dialog[data-layout-height] .file-preview-box{flex:1 1 auto;min-height:0}
+ :scope#files-dialog[data-layout-height] .file-preview-img{max-height:none;flex:1 1 auto;min-height:120px}
+ :scope#files-dialog[data-layout-height] .file-preview-text{max-height:none;flex:1 1 auto;min-height:100px}
+ :scope#transfer-dialog[data-layout-height] #transfer-list{max-height:none;flex:1 1 auto;min-height:0}
+ :scope#media-viewer[data-layout-height] .studio-media{flex:1 1 auto;min-height:0;display:flex;align-items:center;justify-content:center}
+ :scope#media-viewer[data-layout-height] .studio-media img{max-height:100%;max-width:100%;object-fit:contain}
+ :scope[data-layout-height] :is(#message-search-results,#voice-dialog-list,#members-drawer .roster-list,.palette-rows){
+  max-height:none;flex:1 1 auto;min-height:0
+ }
+ @container (max-width: 540px) {
+  :scope#settings-dialog .settings-layout{grid-template-columns:minmax(0,1fr)}
+  :scope#settings-dialog .settings-nav{display:flex;flex-wrap:wrap;height:auto;max-height:none}
+  :scope#settings-dialog .settings-tab{width:auto}
+ }
+ @container (max-width: 520px) {
+  :scope#files-dialog .files-split,
+  :scope#profile-dialog .profile-grid{grid-template-columns:minmax(0,1fr)}
  }
 }
 
@@ -1616,9 +1710,12 @@ dialog.studio-window .new-plugin{
  from{opacity:0;transform:translateY(4px)}
  to{opacity:1;transform:translateY(0)}
 }
-html[data-layout-resizing] dialog.studio-window,
-html[data-layout-resizing] dialog.studio-window .modal,
-html[data-layout-resizing] dialog.studio-window .settings-content{
+html[data-resizing] dialog.studio-window,
+html[data-resizing] dialog.studio-window .modal,
+html[data-resizing] dialog.studio-window .settings-content,
+dialog.studio-window[data-layout-resizing],
+dialog.studio-window[data-layout-resizing] .modal,
+dialog.studio-window[data-layout-resizing] .settings-content{
  transition:none!important;
  animation:none!important;
 }
