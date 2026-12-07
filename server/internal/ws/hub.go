@@ -1650,6 +1650,22 @@ func (h *Hub) handleMessage(c *Client, env Envelope) {
 			"active":     p.Active,
 		}, c.DeviceID)
 
+	case "call.claimed":
+		if c.isMCPClient() {
+			return
+		}
+		var p struct {
+			CallID string `json:"call_id"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil || p.CallID == "" || len(p.CallID) > 128 {
+			return
+		}
+		h.cancelPendingSignal(c.UserID, p.CallID, c.DeviceID)
+		h.SendToUser(c.UserID, "call.claimed", map[string]any{
+			"call_id":      p.CallID,
+			"by_device_id": c.DeviceID,
+		}, c.DeviceID)
+
 	case "signal":
 		var p struct {
 			ToDeviceID string `json:"to_device_id,omitempty"`

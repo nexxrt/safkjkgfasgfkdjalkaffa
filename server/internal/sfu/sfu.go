@@ -237,8 +237,11 @@ func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPe
 		maxPeers = MaxParticipantsPerRoom
 	}
 
-	// Clean up any prior room session for this device first.
+	// Clean up any prior room session for this device, and evict any other device of the same user in this room.
 	m.RemoveDevice(deviceID)
+	if userID != "" {
+		m.RemoveUserInRoomExcept(roomID, userID, deviceID)
+	}
 
 	// Pre-check room & participant capacity BEFORE allocating WebRTC resources.
 	m.mu.Lock()
@@ -973,6 +976,35 @@ func (m *Manager) EvictUserFromRoom(roomID, userID string) {
 			})
 		}
 	}
+}
+
+// RemoveUserInRoomExcept disconnects any OTHER device of the same user inside roomID
+// so one user can never hold duplicate concurrent SFU peer sessions in the same room.
+func (m *Manager) RemoveUserInRoomExcept(roomID, userID, keepDeviceID string) []string {
+	if roomID == "" || userID == "" {
+		return nil
+	}
+	m.mu.Lock()
+	var devIDs []string
+	if rm, ok := m.rooms[roomID]; ok {
+		for devID, p := range rm.peers {
+			if p.userID == userID && devID != keepDeviceID {
+				devIDs = append(devIDs, devID)
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	for _, devID := range devIDs {
+		m.Leave(roomID, devID)
+		if m.signal != nil {
+			m.signal(devID, "sfu.evicted", map[string]any{
+				"room_id": roomID,
+				"reason":  "connected_elsewhere",
+			})
+		}
+	}
+	return devIDs
 }
 
 // CloseAll cleanly terminates every active SFU PeerConnection (called on graceful server shutdown).

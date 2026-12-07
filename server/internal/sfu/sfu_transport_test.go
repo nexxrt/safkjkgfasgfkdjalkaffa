@@ -127,3 +127,56 @@ func TestSFUTransportEvictionSignalsRejoinRequiredAndInvokesCallback(t *testing.
 		t.Fatalf("expected idempotent eviction, got signals=%d removed=%d", len(rejoinSignals), len(removedEvents))
 	}
 }
+
+func TestSFUJoinEvictsPriorDeviceOfSameUser(t *testing.T) {
+	var mu sync.Mutex
+	var evicted []string
+	mgr := NewManager(func(deviceID, eventType string, payload map[string]any) {
+		if eventType == "sfu.evicted" {
+			mu.Lock()
+			evicted = append(evicted, deviceID+":"+payload["reason"].(string))
+			mu.Unlock()
+		}
+	}, nil, []webrtc.ICEServer{})
+
+	makeOffer := func() (*webrtc.PeerConnection, string) {
+		pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{
+			Direction: webrtc.RTPTransceiverDirectionSendrecv,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		offer, err := pc.CreateOffer(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := pc.SetLocalDescription(offer); err != nil {
+			t.Fatal(err)
+		}
+		return pc, offer.SDP
+	}
+
+	pc1, offer1 := makeOffer()
+	defer pc1.Close()
+	if _, _, err := mgr.Join("voice-dup", "u1", "dev-1", offer1); err != nil {
+		t.Fatalf("dev-1 join failed: %v", err)
+	}
+
+	pc2, offer2 := makeOffer()
+	defer pc2.Close()
+	if _, count, err := mgr.Join("voice-dup", "u1", "dev-2", offer2); err != nil {
+		t.Fatalf("dev-2 join failed: %v", err)
+	} else if count != 1 {
+		t.Fatalf("expected 1 peer after evicting same user's prior device, got %d", count)
+	}
+	defer mgr.RemoveDevice("dev-2")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(evicted) != 1 || evicted[0] != "dev-1:connected_elsewhere" {
+		t.Fatalf("expected dev-1 connected_elsewhere eviction signal, got %+v", evicted)
+	}
+}

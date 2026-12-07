@@ -183,6 +183,12 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 		maxP = sfu.MaxParticipantsPerRoom
 	}
 
+	type evictedVoiceDevice struct {
+		deviceID  string
+		channelID string
+	}
+	var evicted []evictedVoiceDevice
+
 	var prevChannelID string
 	h.mu.Lock()
 	if h.voiceRooms == nil {
@@ -190,6 +196,19 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 	}
 	if h.voiceDeviceRoom == nil {
 		h.voiceDeviceRoom = make(map[string]string)
+	}
+	// Enforce single active voice session per user: evict any OTHER device of the same user.
+	for cid, members := range h.voiceRooms {
+		for devID, part := range members {
+			if part != nil && part.UserID == c.UserID && devID != c.DeviceID {
+				delete(members, devID)
+				delete(h.voiceDeviceRoom, devID)
+				evicted = append(evicted, evictedVoiceDevice{deviceID: devID, channelID: cid})
+			}
+		}
+		if len(members) == 0 {
+			delete(h.voiceRooms, cid)
+		}
 	}
 	if prev, ok := h.voiceDeviceRoom[c.DeviceID]; ok && prev != "" && prev != channelID {
 		prevChannelID = prev
@@ -208,11 +227,27 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 	}
 	if _, already := roomMembers[c.DeviceID]; !already && len(roomMembers) >= maxP {
 		h.mu.Unlock()
+		notifiedOnFull := map[string]bool{}
+		for _, ev := range evicted {
+			if h.sfu != nil {
+				h.sfu.RemoveDevice(ev.deviceID)
+			}
+			h.SendToDevice(ev.deviceID, "voice.evicted", map[string]any{
+				"channel_id": ev.channelID,
+				"reason":     "connected_elsewhere",
+			})
+			if !notifiedOnFull[ev.channelID] {
+				notifiedOnFull[ev.channelID] = true
+				h.broadcastVoiceRoomUpdate(ev.channelID)
+			}
+		}
 		if prevChannelID != "" {
 			if h.sfu != nil {
 				h.sfu.Leave("room_"+prevChannelID, c.DeviceID)
 			}
-			h.broadcastVoiceRoomUpdate(prevChannelID)
+			if !notifiedOnFull[prevChannelID] {
+				h.broadcastVoiceRoomUpdate(prevChannelID)
+			}
 		}
 		h.SendToDevice(c.DeviceID, "voice.error", map[string]any{
 			"channel_id": channelID,
@@ -242,11 +277,28 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 	h.voiceDeviceRoom[c.DeviceID] = channelID
 	h.mu.Unlock()
 
+	notifiedRooms := map[string]bool{channelID: true}
+	for _, ev := range evicted {
+		if h.sfu != nil {
+			h.sfu.RemoveDevice(ev.deviceID)
+		}
+		h.SendToDevice(ev.deviceID, "voice.evicted", map[string]any{
+			"channel_id": ev.channelID,
+			"reason":     "connected_elsewhere",
+		})
+		if !notifiedRooms[ev.channelID] {
+			notifiedRooms[ev.channelID] = true
+			h.broadcastVoiceRoomUpdate(ev.channelID)
+		}
+	}
 	if prevChannelID != "" {
 		if h.sfu != nil {
 			h.sfu.Leave("room_"+prevChannelID, c.DeviceID)
 		}
-		h.broadcastVoiceRoomUpdate(prevChannelID)
+		if !notifiedRooms[prevChannelID] {
+			notifiedRooms[prevChannelID] = true
+			h.broadcastVoiceRoomUpdate(prevChannelID)
+		}
 	}
 	h.broadcastVoiceRoomUpdate(channelID)
 }

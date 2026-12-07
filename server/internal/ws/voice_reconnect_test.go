@@ -145,3 +145,82 @@ func TestSFUOfferMissingPeerEmitsRejoinRequired(t *testing.T) {
 		t.Fatalf("expected sfu.rejoin_required event for missing SFU peer, got %+v", events)
 	}
 }
+
+func TestVoiceJoinEvictsPriorDeviceOfSameUser(t *testing.T) {
+	hub, _ := openVoiceTestHub(t)
+	dev1 := &Client{UserID: "u1", DeviceID: "dev-1", Role: "member", Send: make(chan []byte, 32)}
+	dev2 := &Client{UserID: "u1", DeviceID: "dev-2", Role: "member", Send: make(chan []byte, 32)}
+
+	hub.mu.Lock()
+	hub.clients["dev-1"] = dev1
+	hub.clients["dev-2"] = dev2
+	hub.mu.Unlock()
+	defer hub.unregister(dev1)
+	defer hub.unregister(dev2)
+
+	hub.handleVoiceJoin(dev1, "voice-1", false, false, false, false, false)
+	_ = drainClientEvents(dev1)
+
+	// Joining on dev-2 with the same userID MUST evict dev-1 cleanly!
+	hub.handleVoiceJoin(dev2, "voice-1", false, false, false, false, true)
+
+	rooms := hub.VoiceRoomsSnapshotForUser("u1", "member")
+	if len(rooms) != 1 || len(rooms[0].Participants) != 1 || rooms[0].Participants[0].DeviceID != "dev-2" {
+		t.Fatalf("expected only dev-2 in voice-1 after same-user eviction, got %+v", rooms)
+	}
+
+	ev1 := drainClientEvents(dev1)
+	foundEvicted := false
+	for _, ev := range ev1 {
+		if ev.Type == "voice.evicted" {
+			var p map[string]any
+			_ = json.Unmarshal(ev.Payload, &p)
+			if p["reason"] == "connected_elsewhere" && p["channel_id"] == "voice-1" {
+				foundEvicted = true
+			}
+		}
+	}
+	if !foundEvicted {
+		t.Fatalf("expected voice.evicted (connected_elsewhere) on dev-1, got %+v", ev1)
+	}
+}
+
+func TestCallClaimedRelaysOnlyToOtherDevicesOfSameUser(t *testing.T) {
+	hub, _ := openVoiceTestHub(t)
+	u1Dev1 := &Client{UserID: "u1", DeviceID: "dev-1", Role: "member", Send: make(chan []byte, 16)}
+	u1Dev2 := &Client{UserID: "u1", DeviceID: "dev-2", Role: "member", Send: make(chan []byte, 16)}
+	u2Dev3 := &Client{UserID: "u2", DeviceID: "dev-3", Role: "member", Send: make(chan []byte, 16)}
+
+	hub.mu.Lock()
+	hub.clients["dev-1"] = u1Dev1
+	hub.clients["dev-2"] = u1Dev2
+	hub.clients["dev-3"] = u2Dev3
+	hub.mu.Unlock()
+	defer hub.unregister(u1Dev1)
+	defer hub.unregister(u1Dev2)
+	defer hub.unregister(u2Dev3)
+
+	payload, _ := json.Marshal(map[string]any{"call_id": "call-abc-123"})
+	hub.handleMessage(u1Dev1, Envelope{Type: "call.claimed", Payload: payload})
+
+	evDev2 := drainClientEvents(u1Dev2)
+	foundClaimed := false
+	for _, ev := range evDev2 {
+		if ev.Type == "call.claimed" {
+			var p map[string]any
+			_ = json.Unmarshal(ev.Payload, &p)
+			if p["call_id"] == "call-abc-123" && p["by_device_id"] == "dev-1" {
+				foundClaimed = true
+			}
+		}
+	}
+	if !foundClaimed {
+		t.Fatalf("expected call.claimed on u1Dev2, got %+v", evDev2)
+	}
+	if evDev1 := drainClientEvents(u1Dev1); len(evDev1) != 0 {
+		t.Fatalf("sender device should not receive own call.claimed: %+v", evDev1)
+	}
+	if evDev3 := drainClientEvents(u2Dev3); len(evDev3) != 0 {
+		t.Fatalf("other user must not receive call.claimed: %+v", evDev3)
+	}
+}
