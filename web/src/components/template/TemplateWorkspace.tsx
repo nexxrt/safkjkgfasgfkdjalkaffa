@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChatMessage, Member } from "@/lib/chat-types";
 import {
   dayKeyFromUnix,
@@ -13,9 +13,13 @@ import {
   type VoiceRoomsMap,
 } from "@/lib/app-types";
 import type { ClientSettings } from "@/components/SettingsModal";
+import type { TelemetryPoint } from "@/components/ServerMonitorModal";
+import type { ServerMetricsState } from "@/hooks/useWebSocketConnection";
+import type { FileTransferProgress } from "@/lib/file-transfer-v3";
 import { ChatMessageBody } from "@/components/ChatMessageBody";
 import type { CallAudioDiagnostics, IncomingCallState, StreamStatsState } from "@/hooks/useCallManager";
 import type { P2PTransferState } from "@/hooks/useP2PFileTransfer";
+import { useResizableLayout } from "@/hooks/useResizableLayout";
 import { BUILTIN_MODULE_IDS, type ModuleManifest, type ModuleState } from "@/modules/contracts";
 import { isExternalFileDrag } from "@/lib/drag-drop-guard";
 import { formatMessagePreview, getChatMessageContent, resolveCallPeerDisplayName } from "@/lib/chat-message-content";
@@ -32,17 +36,21 @@ import { copyToClipboard } from "@/lib/sound";
 import { TemplateAvatar, memberDisplayName } from "./TemplateAvatar";
 import { TIcon, TemplateSvgDefs, WINTER_CAP_PATH, WINTER_FLAKES } from "./TemplateIcons";
 import { TemplateCallSurface } from "./TemplateCallSurface";
+import { TemplateFilesDialog } from "./TemplateFilesDialog";
+import { TemplateSettingsDialog, type UnifiedSettingsTab } from "./TemplateSettingsDialog";
 import {
   CreateChannelDialog,
   CustomModuleDialog,
   GifDialog,
+  InviteDialog,
   MediaViewerDialog,
   MessageSearchDialog,
   PaletteDialog,
   PluginsDialog,
   ProfileDialog,
-  SettingsDialog,
+  ShortcutsDialog,
   StudioDialog,
+  ThreadDialog,
   VoiceRoomDialog,
   type PaletteCommand,
   type TemplateUIPrefs,
@@ -50,6 +58,8 @@ import {
 
 const UI_PREFS_STORAGE_KEY = "hc_template_ui_prefs_v2";
 const PINNED_MODULES_STORAGE_KEY = "hc_pinned_modules_v2";
+const ROSTER_COLLAPSED_PREF = "hc_roster_collapsed";
+const MUTED_CHANNELS_PREF = "hc_muted_channels";
 const DEFAULT_UI_PREFS: TemplateUIPrefs = {
   layout: "team",
   compact: false,
@@ -217,9 +227,26 @@ export interface TemplateWorkspaceProps {
   onOpenWhiteboard: () => void;
   onOpenKanban: () => void;
   onOpenKanbanTask?: (taskId: string) => void;
-  onOpenTamagotchi: () => void;
-  onOpenMediaPlayer: () => void;
+  onCreateKanbanFromMessage?: (draft: { title: string; description: string }) => void;
+  onSendThreadReply?: (rootMessageId: string, text: string) => Promise<void>;
+  onOpenTamagotchi?: () => void;
+  onOpenMediaPlayer?: () => void;
   onOpenSoundpad: () => void;
+  // Unified Graphite Files & Settings props (HC-06, HC-07, HC-14)
+  fileTransfers?: Record<string, FileTransferProgress>;
+  allFilesDeleted?: boolean;
+  deletedBlobIds?: Set<string>;
+  onFetchDecryptedFile?: (msg: ChatMessage, maxBytes?: number, trackProgress?: boolean) => Promise<Uint8Array | null>;
+  safetyCodeStr?: string;
+  currentEpoch?: number;
+  onGrantMcpKeyRoomKeys?: (keyId: string, e2eePubkeyB64: string) => Promise<number>;
+  onGrantBotRoomKeys?: (botUserId: string, identityPubkeyB64: string) => Promise<number>;
+  onMembersChanged?: () => Promise<void> | void;
+  onReissueRoomKey?: () => Promise<void>;
+  onSavePqcSeed?: (seed64: Uint8Array) => Promise<void>;
+  serverMetrics?: ServerMetricsState | null;
+  clientVersion?: string;
+  telemetryHistory?: TelemetryPoint[];
 }
 
 export function TemplateWorkspace(props: TemplateWorkspaceProps) {
@@ -326,16 +353,59 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     onOpenWhiteboard,
     onOpenKanban,
     onOpenKanbanTask,
-    onOpenTamagotchi,
-    onOpenMediaPlayer,
+    onCreateKanbanFromMessage,
+    onSendThreadReply,
     onOpenSoundpad,
+    fileTransfers,
+    allFilesDeleted = false,
+    deletedBlobIds,
+    onFetchDecryptedFile,
+    safetyCodeStr,
+    currentEpoch,
+    onGrantMcpKeyRoomKeys,
+    onGrantBotRoomKeys,
+    onMembersChanged,
+    onReissueRoomKey,
+    onSavePqcSeed,
+    serverMetrics,
+    clientVersion,
+    telemetryHistory,
+    pingMs,
   } = props;
+
+  type CtxMenuTarget =
+    | { kind: "message"; msg: ChatMessage; x: number; y: number; trigger?: HTMLElement | null }
+    | { kind: "channel"; channel: Channel; x: number; y: number; trigger?: HTMLElement | null }
+    | { kind: "dm"; peer: Member; channel?: Channel; x: number; y: number; trigger?: HTMLElement | null }
+    | { kind: "voice"; room: Channel; x: number; y: number; trigger?: HTMLElement | null };
 
   const [uiPrefs, setUiPrefs] = useState<TemplateUIPrefs>(loadUiPrefs);
   const [pinnedModules, setPinnedModules] = useState<string[]>(loadPinnedModules);
   const [navClosed, setNavClosed] = useState(false);
   const [navOpenMobile, setNavOpenMobile] = useState(false);
-  const [rosterClosed, setRosterClosed] = useState(false);
+  // HC-11: Independent persisted rosterCollapsed vs DM card collapsed + auto-hide during DM calls
+  const [rosterCollapsed, setRosterCollapsed] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return localStorage.getItem(ROSTER_COLLAPSED_PREF) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [dmCardCollapsed, setDmCardCollapsed] = useState(false);
+  const [callDmInfoExpanded, setCallDmInfoExpanded] = useState(false);
+  const [isWideDesktop, setIsWideDesktop] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.matchMedia("(min-width:1120px)").matches : true,
+  );
+  const [mutedChannels, setMutedChannels] = useState<Set<string>>(() => {
+    if (typeof window === "undefined") return new Set();
+    try {
+      const raw = JSON.parse(localStorage.getItem(MUTED_CHANNELS_PREF) || "[]");
+      return new Set(Array.isArray(raw) ? raw.filter((s): s is string => typeof s === "string") : []);
+    } catch {
+      return new Set();
+    }
+  });
   const [showSidebarFilter, setShowSidebarFilter] = useState(false);
   const [sidebarQuery, setSidebarQuery] = useState("");
   const [rosterQuery, setRosterQuery] = useState("");
@@ -348,18 +418,26 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
   const [composerState, setComposerState] = useState<ChannelComposerState>(EMPTY_CHANNEL_COMPOSER_STATE);
   const [dragOverExternal, setDragOverExternal] = useState(false);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
-  const [ctxMenuState, setCtxMenuState] = useState<{ msg: ChatMessage; x: number; y: number } | null>(null);
+  const [ctxMenuState, setCtxMenuState] = useState<CtxMenuTarget | null>(null);
+  const [ctxMenuCoords, setCtxMenuCoords] = useState<{ left: number; top: number } | null>(null);
   const [pendingDeleteMsg, setPendingDeleteMsg] = useState<ChatMessage | null>(null);
   const [copyFallbackText, setCopyFallbackText] = useState<string | null>(null);
 
-  // Studio Dialog open states
+  // Studio Dialog open states (ALL unified Graphite)
   const [profileOpen, setProfileOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<UnifiedSettingsTab>("appearance");
+  const [filesOpen, setFilesOpen] = useState(false);
+  const [filesChannelFilter, setFilesChannelFilter] = useState<string | null>(null);
+  const [filesSelectedMsgId, setFilesSelectedMsgId] = useState<string | null>(null);
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [gifOpen, setGifOpen] = useState(false);
   const [pinsOpen, setPinsOpen] = useState(false);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [activeThreadRootId, setActiveThreadRootId] = useState<string | null>(null);
   const [membersDrawerOpen, setMembersDrawerOpen] = useState(false);
   const [dmDrawerOpen, setDmDrawerOpen] = useState(false);
   const [mediaViewer, setMediaViewer] = useState<{ url: string; name: string } | null>(null);
@@ -367,6 +445,10 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
   const [createChannelMode, setCreateChannelMode] = useState<"text" | "voice" | null>(null);
   const [activeCustomModule, setActiveCustomModule] = useState<ModuleState | null>(null);
 
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const ctxLongPressRef = useRef<{ id: number; x: number; y: number; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const ctxIgnoreClickUntilRef = useRef<number>(0);
   const draftRef = useRef<HTMLTextAreaElement | null>(null);
   const copyFallbackRef = useRef<HTMLTextAreaElement | null>(null);
   const preEditDraftRef = useRef<{ channelId: string; text: string } | null>(null);
@@ -375,6 +457,81 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const internalDragRef = useRef(false);
   const msgDomMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  const openUnifiedSettings = useCallback((initial: UnifiedSettingsTab = "appearance") => {
+    setSettingsTab(initial);
+    setSettingsOpen(true);
+  }, []);
+
+  const openUnifiedFiles = useCallback((channelId: string | null = null, selectedMsgId: string | null = null) => {
+    setFilesChannelFilter(channelId);
+    setFilesSelectedMsgId(selectedMsgId);
+    setFilesOpen(true);
+  }, []);
+
+  const toggleMuteChannel = useCallback((channelKey: string) => {
+    setMutedChannels((prev) => {
+      const next = new Set(prev);
+      const willMute = !next.has(channelKey);
+      if (willMute) next.add(channelKey);
+      else next.delete(channelKey);
+      try {
+        localStorage.setItem(MUTED_CHANNELS_PREF, JSON.stringify(Array.from(next)));
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  // HC-08: Exact v14 resizable layout controller
+  const { resetAllLayoutSizes, resetNotice } = useResizableLayout(shellRef, `${uiPrefs.layout}`);
+
+  // Persist rosterCollapsed independently from DM card (HC-11)
+  useEffect(() => {
+    try {
+      localStorage.setItem(ROSTER_COLLAPSED_PREF, String(rosterCollapsed));
+    } catch {}
+  }, [rosterCollapsed]);
+
+  // Track wide desktop breakpoint (1120px) for accurate aria-expanded / aria-controls (HC-17)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(min-width:1120px)");
+    const update = () => {
+      setIsWideDesktop(mq.matches);
+      if (mq.matches) {
+        setMembersDrawerOpen(false);
+        setDmDrawerOpen(false);
+      }
+    };
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
+
+  const closeCtxMenu = useCallback((restoreFocus = false) => {
+    setCtxMenuState((prev) => {
+      if (restoreFocus && prev?.trigger && prev.trigger.isConnected) {
+        requestAnimationFrame(() => prev.trigger?.focus({ preventScroll: true }));
+      }
+      return null;
+    });
+    setCtxMenuCoords(null);
+  }, []);
+
+  // HC-09: Measure actual context menu bounding box and clamp to visualViewport
+  useLayoutEffect(() => {
+    if (!ctxMenuState || !ctxMenuRef.current) return;
+    const rect = ctxMenuRef.current.getBoundingClientRect();
+    const vv = window.visualViewport;
+    const vx = vv?.offsetLeft ?? 0;
+    const vy = vv?.offsetTop ?? 0;
+    const vw = vv?.width ?? window.innerWidth;
+    const vh = vv?.height ?? window.innerHeight;
+    const left = Math.max(vx + 8, Math.min(ctxMenuState.x, vx + vw - rect.width - 8));
+    const top = Math.max(vy + 8, Math.min(ctxMenuState.y, vy + vh - rect.height - 8));
+    setCtxMenuCoords({ left, top });
+    ctxMenuRef.current.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
+  }, [ctxMenuState]);
 
   const draft = getChannelDraft(composerState, activeChannelId);
   const resolvedQuiet = resolveChannelQuiet(composerState, activeChannelId, uiPrefs.quietByDefault);
@@ -518,20 +675,27 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         setStatusPopupOpen(false);
         setFunctionsPopupOpen(false);
         setEmojiPopupOpen(false);
-        setCtxMenuState(null);
+        closeCtxMenu(true);
         setNavOpenMobile(false);
       }
     };
     const onDocClick = (e: MouseEvent) => {
+      if (performance.now() < ctxIgnoreClickUntilRef.current) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (!target?.closest(".account-status")) setStatusPopupOpen(false);
       if (!target?.closest(".rail-functions")) setFunctionsPopupOpen(false);
       if (!target?.closest(".emoji-anchor")) setEmojiPopupOpen(false);
-      if (!target?.closest("#ctx-menu") && !target?.closest(".ctx-row-control")) setCtxMenuState(null);
+      if (!target?.closest("#ctx-menu") && !target?.closest(".ctx-row-control")) closeCtxMenu(false);
     };
+    const onResize = () => closeCtxMenu(false);
     document.addEventListener("scroll", onScroll, true);
     document.addEventListener("keydown", onKeyDown);
-    document.addEventListener("click", onDocClick);
+    document.addEventListener("click", onDocClick, true);
+    window.addEventListener("resize", onResize);
     const onNativeShare = (ev: Event) => {
       const detail = (ev as CustomEvent<string>).detail;
       if (typeof detail === "string" && detail.trim()) {
@@ -543,10 +707,11 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     return () => {
       document.removeEventListener("scroll", onScroll, true);
       document.removeEventListener("keydown", onKeyDown);
-      document.removeEventListener("click", onDocClick);
+      document.removeEventListener("click", onDocClick, true);
+      window.removeEventListener("resize", onResize);
       window.removeEventListener("hc-native-share-text", onNativeShare);
     };
-  }, []);
+  }, [closeCtxMenu, setDraft]);
 
   // Derived collections
   const selfMember = useMemo(
@@ -607,11 +772,29 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
   );
 
   const isCallActive = callStatus === "calling" || callStatus === "connected";
+  const isDmCallOnActivePeer =
+    isCallActive && !activeVoiceChannelId && isDMChannel && Boolean(dmPeerMember && dmPeerMember.user_id === peerUserId);
   const callMatchesActiveView =
     isCallActive &&
-    ((activeVoiceChannelId && activeChannelId === activeVoiceChannelId) ||
-      (!activeVoiceChannelId && isDMChannel && dmPeerMember?.user_id === peerUserId));
+    ((activeVoiceChannelId && activeChannelId === activeVoiceChannelId) || isDmCallOnActivePeer);
   const callInlineActive = isCallActive && callMatchesActiveView && !callDetached;
+
+  // HC-11: Auto-collapse DM card whenever a DM call starts; restore previous dmCardCollapsed when call ends
+  const prevDmCallActiveRef = useRef(false);
+  useEffect(() => {
+    if (isDmCallOnActivePeer && !prevDmCallActiveRef.current) {
+      setCallDmInfoExpanded(false);
+    }
+    prevDmCallActiveRef.current = isDmCallOnActivePeer;
+  }, [isDmCallOnActivePeer]);
+
+  const effectiveDmCollapsed = isDmCallOnActivePeer ? !callDmInfoExpanded : dmCardCollapsed;
+  const rightPaneVisibleDesktop = isWideDesktop && uiPrefs.layout === "team" && (isDMChannel ? !effectiveDmCollapsed : !rosterCollapsed);
+  const membersToggleExpanded = isWideDesktop && uiPrefs.layout === "team"
+    ? rightPaneVisibleDesktop
+    : isDMChannel
+      ? dmDrawerOpen
+      : membersDrawerOpen;
 
   const openModuleByState = useCallback(
     (mod: ModuleState) => {
@@ -624,15 +807,14 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         onOpenWhiteboard();
       } else if (mod.module_id === BUILTIN_MODULE_IDS.KANBAN) {
         onOpenKanban();
-      } else if (mod.module_id === BUILTIN_MODULE_IDS.TAMAGOTCHI) {
-        onOpenTamagotchi();
       } else if (mod.module_id === BUILTIN_MODULE_IDS.MCP) {
-        onOpenFullSettings();
+        if (session.role === "admin") openUnifiedSettings("mcp");
+        else showNotice("Управление MCP доступно только администраторам");
       } else {
         setActiveCustomModule(mod);
       }
     },
-    [onOpenFullSettings, onOpenKanban, onOpenTamagotchi, onOpenWhiteboard, showNotice],
+    [onOpenKanban, onOpenWhiteboard, openUnifiedSettings, session.role, showNotice],
   );
 
   const togglePinModule = useCallback((moduleId: string) => {
@@ -645,7 +827,6 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     if (id === BUILTIN_MODULE_IDS.WHITEBOARD) return "board";
     if (id === BUILTIN_MODULE_IDS.KANBAN) return "check";
     if (id === BUILTIN_MODULE_IDS.MCP) return "tiles";
-    if (id === BUILTIN_MODULE_IDS.TAMAGOTCHI) return "tune";
     return fallback;
   };
 
@@ -657,7 +838,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     (m) => !qLower || memberDisplayName(m).toLocaleLowerCase("ru").includes(qLower),
   );
 
-  // Command Palette entries (100% real actions, channels, voice rooms, DMs, enabled modules)
+  // Command Palette entries (HC-14 / A3: excludes Tamagotchi, Shared Media Player, and standalone Soundpad)
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
     const list: PaletteCommand[] = [
       {
@@ -673,16 +854,16 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         id: "act-settings",
         group: "Быстрые действия",
         title: "Открыть настройки",
-        detail: "Интерфейс, сообщения, звонки и Media E2EE",
+        detail: "Интерфейс, сообщения, уведомления и E2EE",
         icon: "tune",
         keys: "settings настройки",
-        run: () => setSettingsOpen(true),
+        run: () => openUnifiedSettings("appearance"),
       },
       {
         id: "act-profile",
         group: "Быстрые действия",
         title: "Мой профиль",
-        detail: "Имя, статус и безопасность",
+        detail: "Аватар, имя, статус и безопасность",
         icon: "people",
         keys: "profile account профиль",
         run: () => setProfileOpen(true),
@@ -690,38 +871,20 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
       {
         id: "act-files",
         group: "Быстрые действия",
-        title: "Менеджер E2EE файлов",
-        detail: "Просмотреть и скачать вложения",
+        title: "Менеджер файлов",
+        detail: "Просмотреть и скачать вложения E2EE",
         icon: "folder",
-        keys: "files файлы вложения",
-        run: onOpenFilesDrawer,
+        keys: "files файлы вложения загрузки",
+        run: () => openUnifiedFiles(null, null),
       },
       {
         id: "act-plugins",
         group: "Быстрые действия",
-        title: "Модули и плагины",
-        detail: "Управление встроенными и сторонними модулями",
+        title: "Каталог плагинов",
+        detail: "Встроенные и сторонние модули",
         icon: "puzzle",
-        keys: "plugins modules плагины модули",
+        keys: "plugins modules плагины модули каталог",
         run: () => setPluginsOpen(true),
-      },
-      {
-        id: "act-media",
-        group: "Быстрые действия",
-        title: "Общий медиаплеер",
-        detail: "Синхронизированный просмотр и прослушивание",
-        icon: "music",
-        keys: "music media плеер музыка",
-        run: onOpenMediaPlayer,
-      },
-      {
-        id: "act-soundpad",
-        group: "Быстрые действия",
-        title: "Soundpad",
-        detail: "Звуковые эффекты канала",
-        icon: "music",
-        keys: "soundpad саундпад звуки",
-        run: onOpenSoundpad,
       },
       {
         id: "act-gif",
@@ -732,11 +895,42 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         keys: "gif гиф",
         run: () => setGifOpen(true),
       },
+      {
+        id: "act-quiet",
+        group: "Быстрые действия",
+        title: resolvedQuiet ? "Выключить тихую отправку" : "Включить тихую отправку",
+        detail: "Отправка без уведомления в открытом чате",
+        icon: "bell",
+        keys: "silent mute тихо бесшумно",
+        run: () => {
+          const nextQ = !resolvedQuiet;
+          setComposerState((prev) => setChannelQuiet(prev, activeChannelId, nextQ));
+          setSilentSend(nextQ);
+        },
+      },
+      {
+        id: "act-invite",
+        group: "Быстрые действия",
+        title: "Пригласить участника",
+        detail: "Создать одноразовый код приглашения",
+        icon: "people",
+        keys: "invite пригласить код",
+        run: () => setInviteOpen(true),
+      },
+      {
+        id: "act-shortcuts",
+        group: "Быстрые действия",
+        title: "Горячие клавиши",
+        detail: "Список клавиатурных сочетаний",
+        icon: "tune",
+        keys: "shortcuts keys горячие клавиши",
+        run: () => setShortcutsOpen(true),
+      },
     ];
-    for (const mod of modules.filter((m) => m.enabled)) {
+    for (const mod of modules.filter((m) => m.enabled && m.module_id !== BUILTIN_MODULE_IDS.TAMAGOTCHI)) {
       list.push({
         id: `mod-${mod.module_id}`,
-        group: "Модули",
+        group: "Плагины",
         title: mod.manifest.name,
         detail: mod.manifest.description || mod.module_id,
         icon: iconForModuleId(mod.module_id, mod.manifest.icon),
@@ -784,19 +978,66 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     }
     return list;
   }, [
+    activeChannelId,
     humanPeers,
     modules,
     onJoinVoiceChannel,
-    onOpenFilesDrawer,
-    onOpenMediaPlayer,
     onOpenOrCreateDM,
-    onOpenSoundpad,
     onSelectChannel,
     openModuleByState,
+    openUnifiedFiles,
+    openUnifiedSettings,
+    resolvedQuiet,
+    setSilentSend,
     textChannels,
     voiceChannels,
     voiceRooms,
   ]);
+
+  // HC-18: Short-message send-flight animation (respecting prefers-reduced-motion)
+  const triggerSendFlight = useCallback(
+    (text: string) => {
+      if (typeof window === "undefined") return;
+      if (!uiPrefs.smoothScroll || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+      if (text.length > 140 || text.includes("\n") && text.split("\n").length > 2) return;
+      const inputEl = draftRef.current;
+      const feedEl = feedRef.current;
+      if (!inputEl || !feedEl) return;
+      const from = inputEl.getBoundingClientRect();
+      const feedRect = feedEl.getBoundingClientRect();
+      if (from.width < 10 || feedRect.height < 40) return;
+
+      const ghost = document.createElement("div");
+      ghost.className = "send-flight-text";
+      ghost.textContent = text;
+      const cs = getComputedStyle(inputEl);
+      ghost.style.font = cs.font;
+      ghost.style.color = "#f0f0f0";
+      ghost.style.left = `${from.left}px`;
+      ghost.style.top = `${from.top + 6}px`;
+      ghost.style.maxWidth = `${Math.min(from.width, 520)}px`;
+      document.body.appendChild(ghost);
+
+      const targetX = Math.max(feedRect.left + 54, feedRect.left + 20);
+      const targetY = Math.max(feedRect.top + 48, feedRect.bottom - 38);
+      const dx = targetX - from.left;
+      const dy = targetY - (from.top + 6);
+      if (typeof ghost.animate === "function") {
+        const anim = ghost.animate(
+          [
+            { transform: "translate(0px, 0px) scale(1)", opacity: 0.96 },
+            { transform: `translate(${dx}px, ${dy}px) scale(0.98)`, opacity: 0 },
+          ],
+          { duration: 195, easing: "cubic-bezier(.22,.74,.28,1)" },
+        );
+        anim.onfinish = () => ghost.remove();
+        anim.oncancel = () => ghost.remove();
+      } else {
+        ghost.remove();
+      }
+    },
+    [feedRef, uiPrefs.smoothScroll],
+  );
 
   const handleSubmitComposer = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -811,6 +1052,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
       setDraft(restore && restore.channelId === activeChannelId ? restore.text : "");
       await onSaveEditMessage(target, text);
     } else {
+      triggerSendFlight(text);
       setDraft("");
       await onSendMessage(text);
     }
@@ -834,13 +1076,16 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
   };
 
   const handleMembersToggle = () => {
-    const isWide = typeof window !== "undefined" && window.matchMedia("(min-width:1120px)").matches;
     if (isDMChannel) {
-      if (uiPrefs.layout === "team" && isWide) setRosterClosed((v) => !v);
-      else setDmDrawerOpen(true);
+      if (uiPrefs.layout === "team" && isWideDesktop) {
+        if (isDmCallOnActivePeer) setCallDmInfoExpanded((v) => !v);
+        else setDmCardCollapsed((v) => !v);
+      } else {
+        setDmDrawerOpen((v) => !v);
+      }
     } else {
-      if (uiPrefs.layout === "team" && isWide) setRosterClosed((v) => !v);
-      else setMembersDrawerOpen(true);
+      if (uiPrefs.layout === "team" && isWideDesktop) setRosterCollapsed((v) => !v);
+      else setMembersDrawerOpen((v) => !v);
     }
   };
 
@@ -862,8 +1107,58 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
   }, [members, rosterQuery]);
 
   const dmSharedFiles = useMemo(
-    () => messages.filter((m) => Boolean(m.file_blob_id && m.file_name)).slice(-8).reverse(),
+    () => messages.filter((m) => Boolean(m.file_blob_id && m.file_name)).slice(-12).reverse(),
     [messages],
+  );
+
+  const openCtxForTarget = useCallback((target: CtxMenuTarget) => {
+    setCtxMenuCoords(null);
+    setCtxMenuState(target);
+  }, []);
+
+  // Touch long-press helper for messages, channels, DMs, and voice rooms (HC-09)
+  const makeTouchLongPressHandlers = useCallback(
+    (buildTarget: (x: number, y: number, el: HTMLElement) => CtxMenuTarget) => ({
+      onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
+        if (e.pointerType !== "touch") return;
+        const t = e.target as HTMLElement;
+        if (t.closest(".ctx-row-control")) return;
+        const host = e.currentTarget;
+        const x = e.clientX;
+        const y = e.clientY;
+        if (ctxLongPressRef.current) clearTimeout(ctxLongPressRef.current.timer);
+        ctxLongPressRef.current = {
+          id: e.pointerId,
+          x,
+          y,
+          timer: setTimeout(() => {
+            ctxIgnoreClickUntilRef.current = performance.now() + 850;
+            ctxLongPressRef.current = null;
+            openCtxForTarget(buildTarget(x, y, host));
+          }, 520),
+        };
+      },
+      onPointerMove: (e: React.PointerEvent<HTMLElement>) => {
+        const cur = ctxLongPressRef.current;
+        if (cur && cur.id === e.pointerId && Math.hypot(e.clientX - cur.x, e.clientY - cur.y) > 10) {
+          clearTimeout(cur.timer);
+          ctxLongPressRef.current = null;
+        }
+      },
+      onPointerUp: () => {
+        if (ctxLongPressRef.current) {
+          clearTimeout(ctxLongPressRef.current.timer);
+          ctxLongPressRef.current = null;
+        }
+      },
+      onPointerCancel: () => {
+        if (ctxLongPressRef.current) {
+          clearTimeout(ctxLongPressRef.current.timer);
+          ctxLongPressRef.current = null;
+        }
+      },
+    }),
+    [openCtxForTarget],
   );
 
   const renderRosterContent = () => (
@@ -876,7 +1171,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             className="icon roster-hide"
             title="Скрыть панель участников"
             aria-label="Скрыть панель участников"
-            onClick={() => setRosterClosed(true)}
+            onClick={() => setRosterCollapsed(true)}
           >
             <TIcon id="pane" />
           </button>
@@ -942,37 +1237,28 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     </section>
   );
 
+  // HC-05: Exact v14 DM card structure (.dm-card-head, .dm-call-actions, sections, files, pins, mute)
   const renderDmCardContent = () => {
     if (!dmPeerMember) return null;
+    const dmKey = activeChannel?.channel_id || `dm:${dmPeerMember.user_id}`;
+    const dmIsMuted = mutedChannels.has(dmKey);
+    const peerName = memberDisplayName(dmPeerMember);
     return (
       <section className="dm-card" aria-label="О собеседнике">
-        <div className="dm-profile">
+        <div className="dm-card-head">
           <TemplateAvatar member={dmPeerMember} className="dm-avatar" />
-          <div className="dm-profile-copy">
-            <strong>{memberDisplayName(dmPeerMember)}</strong>
-            <span className="dm-status">
-              <i className={`status-dot ${dmPeerMember.online ? (dmPeerMember.presence_status || "online") : "invisible"}`} />
+          <div>
+            <strong title={peerName}>{peerName}</strong>
+            <small>
+              <i className={`dm-dot${dmPeerMember.online ? "" : " offline"}`} aria-hidden="true" />
               {dmPeerMember.online ? "В сети" : "Не в сети"}
-            </span>
+            </small>
           </div>
-          <button
-            type="button"
-            className="icon dm-panel-hide"
-            title="Скрыть панель"
-            aria-label="Скрыть панель"
-            onClick={() => {
-              setRosterClosed(true);
-              setDmDrawerOpen(false);
-            }}
-          >
-            <TIcon id="pane" />
-          </button>
         </div>
 
-        <div className="dm-actions">
+        <div className="dm-call-actions">
           <button
             type="button"
-            className="dm-action"
             onClick={() => {
               setDmDrawerOpen(false);
               setCallDetached(false);
@@ -980,11 +1266,10 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             }}
           >
             <TIcon id="phone" />
-            <span>Позвонить P2P</span>
+            <span>Позвонить</span>
           </button>
           <button
             type="button"
-            className="dm-action"
             onClick={() => {
               setDmDrawerOpen(false);
               setCallDetached(false);
@@ -992,36 +1277,94 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             }}
           >
             <TIcon id="video" />
-            <span>Видео P2P</span>
+            <span>Видео</span>
           </button>
         </div>
 
-        <div className="dm-section">
-          <h3>О собеседнике</h3>
-          <p className="dm-about">{dmPeerMember.bio || `@${dmPeerMember.username} · участник HyperCord`}</p>
-        </div>
+        <section className="dm-section">
+          <h3>О пользователе</h3>
+          <span className="dm-about">@{dmPeerMember.username}</span>
+          {dmPeerMember.status_text && <span className="dm-about">{dmPeerMember.status_text}</span>}
+          <span className="dm-about">
+            {dmPeerMember.bio || "Участник приватного рабочего пространства HyperCord."}
+          </span>
+        </section>
 
-        <div className="dm-section">
-          <h3>Общие файлы</h3>
+        <section className="dm-section">
+          <h3>Общие файлы · {dmSharedFiles.length}</h3>
           {dmSharedFiles.length === 0 ? (
-            <p className="dm-about">В этой переписке пока нет файлов.</p>
+            <span className="dm-empty">Пока нет вложений</span>
           ) : (
-            <div className="dm-files">
-              {dmSharedFiles.map((f) => (
+            <>
+              {dmSharedFiles.slice(0, 3).map((f) => (
                 <button
                   key={f.message_id}
                   type="button"
-                  className="dm-file"
-                  onClick={() => void onDownloadFile(f)}
+                  className="dm-item"
+                  onClick={() => {
+                    setDmDrawerOpen(false);
+                    openUnifiedFiles(activeChannelId, f.message_id);
+                  }}
                 >
                   <TIcon id={isImageName(f.file_name) ? "studio-photo" : "file"} />
                   <span>{f.file_name}</span>
                   <small>{formatBytes(f.file_size)}</small>
                 </button>
               ))}
-            </div>
+              <button
+                type="button"
+                className="dm-item"
+                onClick={() => {
+                  setDmDrawerOpen(false);
+                  openUnifiedFiles(activeChannelId, null);
+                }}
+              >
+                <TIcon id="folder" />
+                <span>Все файлы</span>
+              </button>
+            </>
           )}
+        </section>
+
+        {pinnedMessages.length > 0 && (
+          <section className="dm-section">
+            <h3>Закреплённое</h3>
+            {pinnedMessages.slice(0, 2).map((pm) => {
+              const preview = formatMessagePreview(pm, members);
+              return (
+                <button
+                  key={pm.message_id}
+                  type="button"
+                  className="dm-item"
+                  title={preview}
+                  onClick={() => {
+                    setDmDrawerOpen(false);
+                    jumpToMessage(pm);
+                  }}
+                >
+                  <TIcon id="pin" />
+                  <span>{preview}</span>
+                </button>
+              );
+            })}
+          </section>
+        )}
+
+        <div className="dm-utilities">
+          <button
+            type="button"
+            className="dm-utility"
+            onClick={() => {
+              toggleMuteChannel(dmKey);
+              showNotice(dmIsMuted ? "Уведомления чата включены" : "Уведомления чата отключены");
+            }}
+          >
+            <TIcon id="bell" />
+            <span>{dmIsMuted ? "Включить уведомления" : "Выключить уведомления"}</span>
+          </button>
         </div>
+
+        <p className="dm-foot">Личный зашифрованный чат E2EE</p>
       </section>
     );
   };
@@ -1040,7 +1383,8 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     "shell",
     navClosed ? "nav-closed" : "",
     navOpenMobile ? "nav-open" : "",
-    rosterClosed ? "roster-closed" : "",
+    !isDMChannel && rosterCollapsed ? "roster-collapsed" : "",
+    isDMChannel && effectiveDmCollapsed ? "dm-panel-collapsed" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -1049,6 +1393,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     <>
       <TemplateSvgDefs />
       <div
+        ref={shellRef}
         className={shellClass}
         data-call-inline={String(callInlineActive)}
         data-direct={String(Boolean(isDMChannel))}
@@ -1088,8 +1433,8 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             type="button"
             className="icon"
             aria-label="Файлы"
-            title="Файлы (E2EE)"
-            onClick={onOpenFilesDrawer}
+            title="Менеджер файлов (E2EE)"
+            onClick={() => openUnifiedFiles(null, null)}
           >
             <TIcon id="folder" />
           </button>
@@ -1106,10 +1451,12 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             >
               <TIcon id="dots" />
             </button>
+            {/* HC-14 / A3: Exact 4 v14 Functions entries */}
             <div id="functions-popup" className="mock-popup" aria-label="Функции" hidden={!functionsPopupOpen}>
               <button
                 type="button"
                 className="nav-item"
+                data-open-palette=""
                 onClick={() => {
                   setFunctionsPopupOpen(false);
                   setPaletteOpen(true);
@@ -1124,49 +1471,34 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                 className="nav-item"
                 onClick={() => {
                   setFunctionsPopupOpen(false);
-                  onOpenMediaPlayer();
+                  setPaletteOpen(true);
                 }}
               >
-                <TIcon id="music" />
-                <span>Общий плеер</span>
+                <TIcon id="hash" />
+                <span>Быстрый переход</span>
               </button>
               <button
                 type="button"
                 className="nav-item"
                 onClick={() => {
                   setFunctionsPopupOpen(false);
-                  onOpenSoundpad();
+                  setInviteOpen(true);
                 }}
               >
-                <TIcon id="bell" />
-                <span>Soundpad</span>
+                <TIcon id="people" />
+                <span>Пригласить участника</span>
               </button>
-              {session.role === "admin" && (
-                <button
-                  type="button"
-                  className="nav-item"
-                  onClick={() => {
-                    setFunctionsPopupOpen(false);
-                    setCreateChannelMode("text");
-                  }}
-                >
-                  <TIcon id="plus" />
-                  <span>Создать канал</span>
-                </button>
-              )}
-              {isModuleEnabled(BUILTIN_MODULE_IDS.TAMAGOTCHI) && (
-                <button
-                  type="button"
-                  className="nav-item"
-                  onClick={() => {
-                    setFunctionsPopupOpen(false);
-                    onOpenTamagotchi();
-                  }}
-                >
-                  <TIcon id="tune" />
-                  <span>Монитор / Тамагочи</span>
-                </button>
-              )}
+              <button
+                type="button"
+                className="nav-item"
+                onClick={() => {
+                  setFunctionsPopupOpen(false);
+                  setShortcutsOpen(true);
+                }}
+              >
+                <TIcon id="tune" />
+                <span>Горячие клавиши</span>
+              </button>
             </div>
           </div>
 
@@ -1176,7 +1508,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             type="button"
             className="icon"
             aria-label="Плагины и модули"
-            title="Модули и плагины"
+            title="Каталог плагинов"
             onClick={() => setPluginsOpen(true)}
           >
             <TIcon id="puzzle" />
@@ -1184,6 +1516,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
 
           <div id="pinned-plugins" aria-label="Закреплённые модули" hidden={pinnedModules.length === 0}>
             {pinnedModules.map((modId) => {
+              if (modId === BUILTIN_MODULE_IDS.TAMAGOTCHI) return null;
               const mod = modules.find((m) => m.module_id === modId);
               if (!mod || !mod.enabled) return null;
               return (
@@ -1215,9 +1548,10 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             <button
               type="button"
               className="icon"
+              data-open-settings=""
               aria-label="Настройки"
               title="Настройки"
-              onClick={() => setSettingsOpen(true)}
+              onClick={() => openUnifiedSettings("appearance")}
             >
               <TIcon id="tune" />
             </button>
@@ -1288,7 +1622,10 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
               className="icon mobile-plugins"
               type="button"
               aria-label="Файлы"
-              onClick={onOpenFilesDrawer}
+              onClick={() => {
+                setNavOpenMobile(false);
+                openUnifiedFiles(null, null);
+              }}
             >
               <TIcon id="folder" />
             </button>
@@ -1296,7 +1633,10 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
               className="icon mobile-plugins"
               type="button"
               aria-label="Плагины"
-              onClick={() => setPluginsOpen(true)}
+              onClick={() => {
+                setNavOpenMobile(false);
+                setPluginsOpen(true);
+              }}
             >
               <TIcon id="puzzle" />
             </button>
@@ -1353,16 +1693,36 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
               </h2>
               {filteredTextChannels.map((ch) => {
                 const unread = unreadByChannel[ch.channel_id] || 0;
+                const touchHandlers = makeTouchLongPressHandlers((x, y, el) => ({
+                  kind: "channel",
+                  channel: ch,
+                  x,
+                  y,
+                  trigger: el,
+                }));
                 return (
                   <button
                     key={ch.channel_id}
                     type="button"
+                    data-view={ch.channel_id}
                     className={`nav-item${unread > 0 ? " marked" : ""}`}
                     aria-current={activeChannelId === ch.channel_id ? "true" : undefined}
                     onClick={() => {
                       onSelectChannel(ch.channel_id);
                       setNavOpenMobile(false);
                     }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      openCtxForTarget({ kind: "channel", channel: ch, x: e.clientX, y: e.clientY, trigger: e.currentTarget });
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
+                        e.preventDefault();
+                        const r = e.currentTarget.getBoundingClientRect();
+                        openCtxForTarget({ kind: "channel", channel: ch, x: r.left + 16, y: r.top + 18, trigger: e.currentTarget });
+                      }
+                    }}
+                    {...touchHandlers}
                   >
                     <TIcon id="hash" />
                     <span>{ch.name}</span>
@@ -1383,16 +1743,37 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                   );
                   const isCurrent = Boolean(existingDm && activeChannelId === existingDm.channel_id);
                   const unread = existingDm ? unreadByChannel[existingDm.channel_id] || 0 : 0;
+                  const touchHandlers = makeTouchLongPressHandlers((x, y, el) => ({
+                    kind: "dm",
+                    peer,
+                    channel: existingDm,
+                    x,
+                    y,
+                    trigger: el,
+                  }));
                   return (
                     <button
                       key={peer.user_id}
                       type="button"
+                      data-view={`dm:${peer.user_id}`}
                       className={`nav-item${unread > 0 ? " marked" : ""}`}
                       aria-current={isCurrent ? "true" : undefined}
                       onClick={() => {
                         setNavOpenMobile(false);
                         void onOpenOrCreateDM(peer.user_id);
                       }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        openCtxForTarget({ kind: "dm", peer, channel: existingDm, x: e.clientX, y: e.clientY, trigger: e.currentTarget });
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
+                          e.preventDefault();
+                          const r = e.currentTarget.getBoundingClientRect();
+                          openCtxForTarget({ kind: "dm", peer, channel: existingDm, x: r.left + 16, y: r.top + 18, trigger: e.currentTarget });
+                        }
+                      }}
+                      {...touchHandlers}
                     >
                       <TemplateAvatar member={peer} className="member-avatar" />
                       <span>{memberDisplayName(peer)}</span>
@@ -1423,15 +1804,21 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                 {filteredVoiceChannels.map((room) => {
                   const participants = voiceRooms[room.channel_id] || [];
                   const isJoined = activeVoiceChannelId === room.channel_id;
-                  // HC-13: chevron expand/collapse is decoupled from isJoined so users can collapse
-                  // the participant roster even while connected to the voice room.
                   const isExpanded = Boolean(expandedVoiceIds[room.channel_id]);
+                  const touchHandlers = makeTouchLongPressHandlers((x, y, el) => ({
+                    kind: "voice",
+                    room,
+                    x,
+                    y,
+                    trigger: el,
+                  }));
                   return (
                     <div key={room.channel_id} className="voice-room" data-voice-room={room.name}>
                       <div className="voice-room-head">
                         <button
                           type="button"
                           className="nav-item"
+                          data-voice-join={room.channel_id}
                           data-joined={String(isJoined)}
                           aria-current={isJoined ? "true" : undefined}
                           title={isJoined ? "Открыть голосовую комнату" : `Войти в ${room.name}`}
@@ -1444,6 +1831,18 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                               onJoinVoiceChannel(room.channel_id);
                             }
                           }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            openCtxForTarget({ kind: "voice", room, x: e.clientX, y: e.clientY, trigger: e.currentTarget });
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
+                              e.preventDefault();
+                              const r = e.currentTarget.getBoundingClientRect();
+                              openCtxForTarget({ kind: "voice", room, x: r.left + 16, y: r.top + 18, trigger: e.currentTarget });
+                            }
+                          }}
+                          {...touchHandlers}
                         >
                           <TIcon id="phone" />
                           <span>{room.name}</span>
@@ -1527,15 +1926,35 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
           </nav>
 
           <div className="mobile-account">
-            <button type="button" onClick={() => setPaletteOpen(true)}>
+            <button
+              type="button"
+              data-open-palette=""
+              onClick={() => {
+                setNavOpenMobile(false);
+                setPaletteOpen(true);
+              }}
+            >
               <TIcon id="search" />
               <span>Команды</span>
             </button>
-            <button type="button" onClick={() => setSettingsOpen(true)}>
+            <button
+              type="button"
+              data-open-settings=""
+              onClick={() => {
+                setNavOpenMobile(false);
+                openUnifiedSettings("appearance");
+              }}
+            >
               <TIcon id="tune" />
               <span>Настройки</span>
             </button>
-            <button type="button" onClick={() => setProfileOpen(true)}>
+            <button
+              type="button"
+              onClick={() => {
+                setNavOpenMobile(false);
+                setProfileOpen(true);
+              }}
+            >
               <span className="account-avatar">
                 <TemplateAvatar member={selfMember} name={session.username} className="member-avatar" />
               </span>
@@ -1567,27 +1986,38 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                 {peerTitle}
               </span>
             </div>
+            {/* A2 / HC-05 / HC-17: Canonical order люди -> закрепы -> поиск, zero duplicate DM phone button, dynamic aria-expanded */}
             <div className="tools">
-              {isDMChannel && dmPeerMember && (
-                <button
-                  type="button"
-                  className="icon tool-labeled voice"
-                  aria-label="Прямой P2P звонок"
-                  title="Прямой P2P звонок"
-                  onClick={() => {
-                    setCallDetached(false);
-                    onStartP2PCall(dmPeerMember.user_id, false);
-                  }}
-                >
-                  <TIcon id="phone" />
-                </button>
-              )}
               <button
                 id="members-toggle"
                 type="button"
                 className="icon"
-                aria-label={isDMChannel ? "О собеседнике" : "Участники"}
-                title={isDMChannel ? "О собеседнике" : "Участники"}
+                aria-expanded={membersToggleExpanded}
+                aria-controls={
+                  isWideDesktop && uiPrefs.layout === "team"
+                    ? "team-pane"
+                    : isDMChannel
+                      ? "dm-panel-dialog"
+                      : "members-dialog"
+                }
+                aria-label={
+                  isDMChannel
+                    ? membersToggleExpanded
+                      ? "Скрыть сведения о собеседнике"
+                      : "Показать сведения о собеседнике"
+                    : membersToggleExpanded
+                      ? "Скрыть участников"
+                      : "Показать участников"
+                }
+                title={
+                  isDMChannel
+                    ? membersToggleExpanded
+                      ? "Скрыть сведения о собеседнике"
+                      : "Показать сведения о собеседнике"
+                    : membersToggleExpanded
+                      ? "Скрыть участников"
+                      : "Показать участников"
+                }
                 onClick={handleMembersToggle}
               >
                 <TIcon id="people" />
@@ -1710,7 +2140,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             onToggleCam={onToggleCam}
             onToggleScreen={onToggleScreen}
             onOpenSoundpad={onOpenSoundpad}
-            onOpenStreamSettings={onOpenStreamSettings}
+            onOpenStreamSettings={() => openUnifiedSettings("media")}
             onFinish={activeVoiceChannelId ? onLeaveVoiceChannel : onHangupCall}
             onFullscreenStream={onFullscreenStream}
             p2pStatus={p2pStatus}
@@ -1783,6 +2213,14 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                   Boolean(m.text.trim()) &&
                   m.text.trim() !== `Файл: ${m.file_name}`;
 
+                const msgTouchHandlers = makeTouchLongPressHandlers((x, y, el) => ({
+                  kind: "message",
+                  msg: m,
+                  x,
+                  y,
+                  trigger: el.querySelector<HTMLElement>(".ctx-row-control") || el,
+                }));
+
                 return (
                   <React.Fragment key={m.message_id}>
                     {showDate && <div className="date">{formatDayLabel(m.created_at)}</div>}
@@ -1794,8 +2232,28 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                       className={`entry${isOwn ? " own" : ""}${sameAuthor ? " cont" : ""}${highlightedMsgId === m.message_id ? " match" : ""}`}
                       onContextMenu={(e) => {
                         e.preventDefault();
-                        setCtxMenuState({ msg: m, x: e.clientX, y: e.clientY });
+                        openCtxForTarget({
+                          kind: "message",
+                          msg: m,
+                          x: e.clientX,
+                          y: e.clientY,
+                          trigger: e.currentTarget.querySelector<HTMLElement>(".ctx-row-control"),
+                        });
                       }}
+                      onKeyDown={(e) => {
+                        if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
+                          e.preventDefault();
+                          const r = e.currentTarget.getBoundingClientRect();
+                          openCtxForTarget({
+                            kind: "message",
+                            msg: m,
+                            x: r.left + 16,
+                            y: r.top + 18,
+                            trigger: e.target instanceof HTMLElement ? e.target : null,
+                          });
+                        }
+                      }}
+                      {...msgTouchHandlers}
                     >
                       {!sameAuthor ? (
                         <TemplateAvatar member={sender} className="entry-avatar" />
@@ -1944,10 +2402,18 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
                         type="button"
                         className="ctx-row-control"
                         aria-label="Действия с сообщением"
+                        aria-haspopup="menu"
+                        aria-expanded={ctxMenuState?.kind === "message" && ctxMenuState.msg.message_id === m.message_id}
                         onClick={(e) => {
                           e.stopPropagation();
                           const r = e.currentTarget.getBoundingClientRect();
-                          setCtxMenuState({ msg: m, x: Math.max(12, r.left - 160), y: r.bottom + 4 });
+                          openCtxForTarget({
+                            kind: "message",
+                            msg: m,
+                            x: Math.max(12, r.left - 160),
+                            y: r.bottom + 4,
+                            trigger: e.currentTarget,
+                          });
                         }}
                       >
                         <TIcon id="dots" />
@@ -2187,105 +2653,363 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         </main>
 
         {/* RIGHT TEAM / DM PANE */}
-        <aside id="team-pane" aria-label="Правая панель" hidden={uiPrefs.layout !== "team"}>
+        <aside id="team-pane" aria-label="Правая панель" hidden={!rightPaneVisibleDesktop}>
           {isDMChannel ? renderDmCardContent() : renderRosterContent()}
         </aside>
       </div>
 
-      {/* MESSAGE CONTEXT MENU */}
+      {/* UNIFIED CONTEXT MENU (HC-09: messages, text channels, DMs, voice rooms) */}
       {ctxMenuState && (
         <div
+          ref={ctxMenuRef}
           id="ctx-menu"
           className="ctx-menu"
           role="menu"
+          aria-label="Действия"
           style={{
             position: "fixed",
-            left: `${Math.min(window.innerWidth - 220, Math.max(8, ctxMenuState.x))}px`,
-            top: `${Math.min(window.innerHeight - 280, Math.max(8, ctxMenuState.y))}px`,
+            left: `${ctxMenuCoords?.left ?? Math.max(8, ctxMenuState.x)}px`,
+            top: `${ctxMenuCoords?.top ?? Math.max(8, ctxMenuState.y)}px`,
             zIndex: 80,
           }}
+          onKeyDown={(e) => {
+            const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>("button"));
+            const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              closeCtxMenu(true);
+              return;
+            }
+            if (e.key === "Tab") {
+              closeCtxMenu(false);
+              return;
+            }
+            const next =
+              e.key === "Home"
+                ? 0
+                : e.key === "End"
+                  ? buttons.length - 1
+                  : e.key === "ArrowDown" || e.key === "ArrowRight"
+                    ? (idx + 1) % buttons.length
+                    : e.key === "ArrowUp" || e.key === "ArrowLeft"
+                      ? (idx + buttons.length - 1) % buttons.length
+                      : -1;
+            if (next >= 0 && buttons[next]) {
+              e.preventDefault();
+              buttons[next].focus();
+            }
+          }}
         >
-          <div style={{ display: "flex", gap: "4px", padding: "4px 6px", borderBottom: "1px solid #ffffff14" }}>
-            {QUICK_REACTIONS.map((em) => (
+          {ctxMenuState.kind === "message" && (
+            <>
+              <div className="ctx-emoji-row" role="group" aria-label="Реакции">
+                {QUICK_REACTIONS.map((em) => (
+                  <button
+                    key={em}
+                    type="button"
+                    role="menuitem"
+                    aria-label={`Реакция ${em}`}
+                    onClick={() => {
+                      onToggleReaction(ctxMenuState.msg.message_id, em);
+                      closeCtxMenu(false);
+                    }}
+                  >
+                    {em}
+                  </button>
+                ))}
+              </div>
               <button
-                key={em}
                 type="button"
-                className="icon"
-                style={{ width: "28px", height: "28px", fontSize: "15px" }}
+                role="menuitem"
                 onClick={() => {
-                  onToggleReaction(ctxMenuState.msg.message_id, em);
-                  setCtxMenuState(null);
+                  setReplyingTo(ctxMenuState.msg);
+                  closeCtxMenu(false);
+                  draftRef.current?.focus();
                 }}
               >
-                {em}
+                <TIcon id="up" />
+                Ответить
               </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            className="ctx-item"
-            onClick={() => {
-              setReplyingTo(ctxMenuState.msg);
-              setCtxMenuState(null);
-              draftRef.current?.focus();
-            }}
-          >
-            Ответить
-          </button>
-          <button
-            type="button"
-            className="ctx-item"
-            onClick={() => {
-              const copyTarget = ctxMenuState.msg;
-              const copyStr =
-                getChatMessageContent(copyTarget).kind === "markdown"
-                  ? copyTarget.text
-                  : formatMessagePreview(copyTarget, members);
-              setCtxMenuState(null);
-              void handleCopyText(copyStr);
-            }}
-          >
-            Копировать текст
-          </button>
-          <button
-            type="button"
-            className="ctx-item"
-            onClick={() => {
-              onPinMessage(ctxMenuState.msg.message_id, !ctxMenuState.msg.pinned);
-              setCtxMenuState(null);
-            }}
-          >
-            {ctxMenuState.msg.pinned ? "Открепить" : "Закрепить"}
-          </button>
-          {ctxMenuState.msg.sender_user_id === session.userId && (
-            <button
-              type="button"
-              className="ctx-item"
-              onClick={() => {
-                setEditingMsg(ctxMenuState.msg);
-                setCtxMenuState(null);
-              }}
-            >
-              Редактировать
-            </button>
+              {onSendThreadReply && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const targetId = ctxMenuState.msg.thread_root_id || ctxMenuState.msg.message_id;
+                    closeCtxMenu(false);
+                    setActiveThreadRootId(targetId);
+                  }}
+                >
+                  <TIcon id="hash" />
+                  Ответить в тред
+                </button>
+              )}
+              {isModuleEnabled(BUILTIN_MODULE_IDS.KANBAN) && onCreateKanbanFromMessage && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const preview = formatMessagePreview(ctxMenuState.msg, members);
+                    const author = memberDisplayName(
+                      members.find((u) => u.user_id === ctxMenuState.msg.sender_user_id),
+                      "Участник",
+                    );
+                    closeCtxMenu(false);
+                    onCreateKanbanFromMessage({
+                      title: preview.slice(0, 140),
+                      description: `Из сообщения ${author} (#${peerTitle}):\n\n${preview}`,
+                    });
+                  }}
+                >
+                  <TIcon id="check" />
+                  Создать задачу в Kanban
+                </button>
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const copyTarget = ctxMenuState.msg;
+                  const copyStr =
+                    getChatMessageContent(copyTarget).kind === "markdown"
+                      ? copyTarget.text
+                      : formatMessagePreview(copyTarget, members);
+                  closeCtxMenu(false);
+                  void handleCopyText(copyStr);
+                }}
+              >
+                <TIcon id="file" />
+                Копировать текст
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onPinMessage(ctxMenuState.msg.message_id, !ctxMenuState.msg.pinned);
+                  closeCtxMenu(false);
+                }}
+              >
+                <TIcon id="pin" />
+                {ctxMenuState.msg.pinned ? "Открепить" : "Закрепить"}
+              </button>
+              {ctxMenuState.msg.sender_user_id === session.userId && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setEditingMsg(ctxMenuState.msg);
+                    closeCtxMenu(false);
+                  }}
+                >
+                  <TIcon id="tune" />
+                  Редактировать
+                </button>
+              )}
+              {(ctxMenuState.msg.sender_user_id === session.userId || session.role === "admin") && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="ctx-danger"
+                  onClick={() => {
+                    setPendingDeleteMsg(ctxMenuState.msg);
+                    closeCtxMenu(false);
+                  }}
+                >
+                  <TIcon id="studio-x" />
+                  Удалить
+                </button>
+              )}
+            </>
           )}
-          {(ctxMenuState.msg.sender_user_id === session.userId || session.role === "admin") && (
-            <button
-              type="button"
-              className="ctx-item"
-              style={{ color: "#f29b9b" }}
-              onClick={() => {
-                setPendingDeleteMsg(ctxMenuState.msg);
-                setCtxMenuState(null);
-              }}
-            >
-              Удалить
-            </button>
+
+          {ctxMenuState.kind === "channel" && (
+            <>
+              <div className="ctx-menu-heading"># {ctxMenuState.channel.name}</div>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onSelectChannel(ctxMenuState.channel.channel_id);
+                  closeCtxMenu(false);
+                }}
+              >
+                <TIcon id="up" />
+                Открыть
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onSelectChannel(ctxMenuState.channel.channel_id);
+                  closeCtxMenu(false);
+                  setSearchOpen(true);
+                }}
+              >
+                <TIcon id="search" />
+                Поиск в переписке
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onSelectChannel(ctxMenuState.channel.channel_id);
+                  closeCtxMenu(false);
+                  setPinsOpen(true);
+                }}
+              >
+                <TIcon id="pin" />
+                Закреплённые сообщения
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const wasMuted = mutedChannels.has(ctxMenuState.channel.channel_id);
+                  toggleMuteChannel(ctxMenuState.channel.channel_id);
+                  showNotice(wasMuted ? "Уведомления канала включены" : "Уведомления канала отключены");
+                  closeCtxMenu(false);
+                }}
+              >
+                <TIcon id="bell" />
+                {mutedChannels.has(ctxMenuState.channel.channel_id) ? "Включить уведомления" : "Отключить уведомления"}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const name = `# ${ctxMenuState.channel.name}`;
+                  closeCtxMenu(false);
+                  void handleCopyText(name);
+                }}
+              >
+                <TIcon id="file" />
+                Копировать название
+              </button>
+            </>
+          )}
+
+          {ctxMenuState.kind === "dm" && (
+            <>
+              <div className="ctx-menu-heading">{memberDisplayName(ctxMenuState.peer)}</div>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  closeCtxMenu(false);
+                  void onOpenOrCreateDM(ctxMenuState.peer.user_id);
+                }}
+              >
+                <TIcon id="up" />
+                Открыть
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  closeCtxMenu(false);
+                  void onOpenOrCreateDM(ctxMenuState.peer.user_id).then(() => setSearchOpen(true));
+                }}
+              >
+                <TIcon id="search" />
+                Поиск в переписке
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  closeCtxMenu(false);
+                  void onOpenOrCreateDM(ctxMenuState.peer.user_id).then(() => setPinsOpen(true));
+                }}
+              >
+                <TIcon id="pin" />
+                Закреплённые сообщения
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const key = ctxMenuState.channel?.channel_id || `dm:${ctxMenuState.peer.user_id}`;
+                  const wasMuted = mutedChannels.has(key);
+                  toggleMuteChannel(key);
+                  showNotice(wasMuted ? "Уведомления чата включены" : "Уведомления чата отключены");
+                  closeCtxMenu(false);
+                }}
+              >
+                <TIcon id="bell" />
+                {mutedChannels.has(ctxMenuState.channel?.channel_id || `dm:${ctxMenuState.peer.user_id}`)
+                  ? "Включить уведомления"
+                  : "Отключить уведомления"}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const name = memberDisplayName(ctxMenuState.peer);
+                  closeCtxMenu(false);
+                  void handleCopyText(name);
+                }}
+              >
+                <TIcon id="file" />
+                Копировать имя
+              </button>
+            </>
+          )}
+
+          {ctxMenuState.kind === "voice" && (
+            <>
+              <div className="ctx-menu-heading">{ctxMenuState.room.name}</div>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const joined = activeVoiceChannelId === ctxMenuState.room.channel_id;
+                  closeCtxMenu(false);
+                  if (joined) {
+                    onLeaveVoiceChannel();
+                  } else {
+                    setCallDetached(false);
+                    onSelectChannel(ctxMenuState.room.channel_id);
+                    setExpandedVoiceIds((prev) => ({ ...prev, [ctxMenuState.room.channel_id]: true }));
+                    onJoinVoiceChannel(ctxMenuState.room.channel_id);
+                  }
+                }}
+              >
+                <TIcon id="phone" />
+                {activeVoiceChannelId === ctxMenuState.room.channel_id
+                  ? "Покинуть голосовой канал"
+                  : "Присоединиться к звонку"}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const room = ctxMenuState.room;
+                  closeCtxMenu(false);
+                  setVoiceDialogRoom(room);
+                }}
+              >
+                <TIcon id="people" />
+                Список участников
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const name = ctxMenuState.room.name;
+                  closeCtxMenu(false);
+                  void handleCopyText(name);
+                }}
+              >
+                <TIcon id="file" />
+                Копировать название
+              </button>
+            </>
           )}
         </div>
       )}
 
-      {/* ALL STUDIO DIALOGS */}
+      {/* ALL UNIFIED GRAPHITE STUDIO DIALOGS */}
       <ProfileDialog
         open={profileOpen}
         onClose={() => setProfileOpen(false)}
@@ -2294,11 +3018,12 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         presenceStatus={myPresenceStatus}
         onSaveProfile={onSaveProfile}
         onLogout={onLogout}
-        onOpenSecurity={onOpenFullSettings}
+        onOpenSecurity={() => openUnifiedSettings("security")}
       />
 
-      <SettingsDialog
+      <TemplateSettingsDialog
         open={settingsOpen}
+        initialTab={settingsTab}
         onClose={() => setSettingsOpen(false)}
         uiPrefs={uiPrefs}
         onSaveUiPrefs={(next) => {
@@ -2307,8 +3032,75 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         }}
         clientSettings={clientSettings}
         onUpdateClientSettings={onUpdateClientSettings}
-        onOpenFullSettings={onOpenFullSettings}
+        onResetLayoutSizes={resetAllLayoutSizes}
+        layoutResetStatus={resetNotice}
+        token={session.token}
+        userId={session.userId}
+        username={session.username}
+        role={session.role}
+        safetyCodeStr={safetyCodeStr}
+        currentEpoch={currentEpoch}
+        members={members}
+        channels={channels}
+        blobNamesMap={Object.fromEntries(
+          messages.filter((m) => m.file_blob_id && m.file_name).map((m) => [m.file_blob_id!, m.file_name!]),
+        )}
+        onGrantMcpKeyRoomKeys={onGrantMcpKeyRoomKeys}
+        onGrantBotRoomKeys={onGrantBotRoomKeys}
+        onMembersChanged={onMembersChanged}
+        onReissueRoomKey={onReissueRoomKey}
+        onSavePqcSeed={onSavePqcSeed}
+        onLogout={onLogout}
+        wsConnected={wsConnected}
+        pingMs={pingMs}
+        packetLossPct={packetLossPct}
+        serverMetrics={serverMetrics}
+        clientVersion={clientVersion}
+        telemetryHistory={telemetryHistory}
       />
+
+      <TemplateFilesDialog
+        open={filesOpen}
+        onClose={() => setFilesOpen(false)}
+        messages={messages}
+        channels={channels}
+        members={members}
+        activeChannelId={activeChannelId}
+        initialChannelFilter={filesChannelFilter}
+        initialSelectedMessageId={filesSelectedMsgId}
+        fileTransfers={fileTransfers}
+        allFilesDeleted={allFilesDeleted}
+        deletedBlobIds={deletedBlobIds}
+        onFetchDecryptedFile={onFetchDecryptedFile}
+        onSaveFileAs={onDownloadFile}
+        onJumpToMessage={jumpToMessage}
+        onUploadFile={onUploadFile}
+        onOpenMediaViewer={(media) => setMediaViewer(media)}
+      />
+
+      <ThreadDialog
+        rootMessage={activeThreadRootId ? messages.find((m) => m.message_id === activeThreadRootId) || null : null}
+        replies={
+          activeThreadRootId
+            ? messages.filter((m) => m.thread_root_id === activeThreadRootId && m.message_id !== activeThreadRootId)
+            : []
+        }
+        members={members}
+        onSendReply={async (rootId, text) => {
+          if (onSendThreadReply) await onSendThreadReply(rootId, text);
+        }}
+        onClose={() => setActiveThreadRootId(null)}
+      />
+
+      <InviteDialog
+        open={inviteOpen}
+        isAdmin={session.role === "admin"}
+        apiFetch={apiFetch}
+        onCopyText={handleCopyText}
+        onClose={() => setInviteOpen(false)}
+      />
+
+      <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
       <PluginsDialog
         open={pluginsOpen}

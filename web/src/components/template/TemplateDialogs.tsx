@@ -40,17 +40,27 @@ export function StudioDialog({
   children: React.ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement | null>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
     const dlg = ref.current;
     if (!dlg) return;
     if (open) {
+      if (document.activeElement instanceof HTMLElement && !dlg.contains(document.activeElement)) {
+        triggerRef.current = document.activeElement;
+      }
       if (!dlg.open) {
         try {
           dlg.showModal();
         } catch {}
       }
-    } else if (dlg.open) {
-      dlg.close();
+    } else {
+      if (dlg.open) dlg.close();
+      const prev = triggerRef.current;
+      triggerRef.current = null;
+      if (prev && prev.isConnected && typeof prev.focus === "function") {
+        requestAnimationFrame(() => prev.focus({ preventScroll: true }));
+      }
     }
   }, [open]);
 
@@ -510,7 +520,7 @@ export function SettingsDialog({
   );
 }
 
-/* ---------------- 3. MODULES / PLUGINS DIALOG (REAL MODULAR ARCHITECTURE) ---------------- */
+/* ---------------- 3. MODULES / PLUGINS DIALOG (v14 TWO-COLUMN CATALOG + REAL MODULAR ARCH) ---------------- */
 export function PluginsDialog({
   open,
   onClose,
@@ -536,7 +546,9 @@ export function PluginsDialog({
   onUninstallModule: (moduleId: string) => Promise<unknown>;
   onUpdateModuleSettings: (moduleId: string, settings: Record<string, unknown>) => Promise<unknown>;
 }) {
-  const [tab, setTab] = useState<"installed" | "install">("installed");
+  // HC-16: Exact v14 Public / Personal tabs + inline Add form toggled from footer
+  const [tab, setTab] = useState<"public" | "personal">("public");
+  const [showInstallForm, setShowInstallForm] = useState(false);
   const [search, setSearch] = useState("");
   const [onlyPinned, setOnlyPinned] = useState(false);
   const [feedback, setFeedback] = useState("");
@@ -551,11 +563,26 @@ export function PluginsDialog({
   const [newVersion, setNewVersion] = useState("1.0.0");
   const [rawJsonMode, setRawJsonMode] = useState(false);
   const [rawJson, setRawJson] = useState("");
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setFeedback("");
+    setShowInstallForm(false);
+    setTimeout(() => searchInputRef.current?.focus({ preventScroll: true }), 25);
+  }, [open]);
+
+  // A3: Hide Tamagotchi from Plugin Catalog UI while preserving DB data/tables
+  const visibleModules = useMemo(
+    () => modules.filter((m) => m.module_id !== BUILTIN_MODULE_IDS.TAMAGOTCHI),
+    [modules],
+  );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLocaleLowerCase("ru");
-    return modules.filter((m) => {
-      if (onlyPinned && !pinnedIds.includes(m.module_id)) return false;
+    return visibleModules.filter((m) => {
+      if (tab === "personal" && onlyPinned && !pinnedIds.includes(m.module_id)) return false;
+      if (tab === "personal" && !m.enabled && !isAdmin) return false;
       if (!q) return true;
       return (
         m.manifest.name.toLocaleLowerCase("ru").includes(q) ||
@@ -563,16 +590,17 @@ export function PluginsDialog({
         m.module_id.toLocaleLowerCase("ru").includes(q)
       );
     });
-  }, [modules, onlyPinned, pinnedIds, search]);
+  }, [visibleModules, tab, onlyPinned, pinnedIds, isAdmin, search]);
 
-  const builtins = filtered.filter((m) => m.builtin);
-  const thirdParty = filtered.filter((m) => !m.builtin);
+  const popularBuiltins = filtered.filter((m) => m.builtin);
+  const newThirdParty = filtered.filter((m) => !m.builtin);
+  const personalPinned = filtered.filter((m) => pinnedIds.includes(m.module_id));
+  const personalOther = filtered.filter((m) => !pinnedIds.includes(m.module_id));
 
   const iconForModule = (m: ModuleState): string => {
     if (m.module_id === BUILTIN_MODULE_IDS.WHITEBOARD) return "board";
     if (m.module_id === BUILTIN_MODULE_IDS.KANBAN) return "check";
     if (m.module_id === BUILTIN_MODULE_IDS.MCP) return "tiles";
-    if (m.module_id === BUILTIN_MODULE_IDS.TAMAGOTCHI) return "tune";
     return m.manifest.icon || "puzzle";
   };
 
@@ -628,7 +656,8 @@ export function PluginsDialog({
       setNewName("");
       setNewDesc("");
       setRawJson("");
-      setTab("installed");
+      setShowInstallForm(false);
+      setTab("personal");
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : "Ошибка установки модуля");
     } finally {
@@ -636,15 +665,112 @@ export function PluginsDialog({
     }
   };
 
+  const renderCard = (m: ModuleState) => {
+    const isPinned = pinnedIds.includes(m.module_id);
+    const canPin = m.kind !== "server" && m.enabled;
+    return (
+      <div key={m.module_id} className="catalog-pair" data-catalog-plugin={m.module_id}>
+        <button
+          type="button"
+          className="item"
+          aria-pressed={isPinned}
+          onClick={() => {
+            if (m.enabled) onOpenModule(m);
+            else setFeedback(`Модуль «${m.manifest.name}» отключён`);
+          }}
+          title={m.enabled ? `Открыть ${m.manifest.name}` : "Модуль отключён"}
+        >
+          <span className="item-icon">
+            <TIcon id={iconForModule(m)} />
+          </span>
+          <span className="item-text">
+            <strong>
+              {m.manifest.name}{" "}
+              <span style={{ opacity: 0.58, fontWeight: 400, fontSize: "10.5px" }}>
+                v{m.version} · {m.kind}
+              </span>
+            </strong>
+            <small>{m.last_error || m.manifest.description || m.module_id}</small>
+          </span>
+        </button>
+
+        <div className="catalog-actions">
+          {canPin && (
+            <button
+              type="button"
+              className="catalog-icon-btn"
+              aria-pressed={isPinned}
+              aria-label={isPinned ? `Открепить ${m.manifest.name}` : `Закрепить ${m.manifest.name}`}
+              title={isPinned ? "Открепить с панели" : "Закрепить на панели"}
+              onClick={() => {
+                onTogglePin(m.module_id);
+                setFeedback(isPinned ? `«${m.manifest.name}» откреплён` : `«${m.manifest.name}» закреплён на панели`);
+              }}
+            >
+              <TIcon id="pin" />
+            </button>
+          )}
+          {isAdmin && (
+            <button
+              type="button"
+              className="secondary"
+              style={{ padding: "4px 7px", fontSize: "10.5px" }}
+              disabled={busyId === m.module_id}
+              aria-label={m.enabled ? `Отключить ${m.manifest.name}` : `Включить ${m.manifest.name}`}
+              onClick={async () => {
+                setBusyId(m.module_id);
+                try {
+                  await onSetModuleEnabled(m.module_id, !m.enabled);
+                  setFeedback(`${m.manifest.name}: ${!m.enabled ? "включён" : "отключён"}`);
+                } catch (err) {
+                  setFeedback(err instanceof Error ? err.message : "Ошибка");
+                } finally {
+                  setBusyId(null);
+                }
+              }}
+            >
+              {m.enabled ? "Вкл" : "Выкл"}
+            </button>
+          )}
+          {isAdmin && !m.builtin && (
+            <button
+              type="button"
+              className="catalog-icon-btn"
+              disabled={busyId === m.module_id}
+              aria-label={`Удалить ${m.manifest.name}`}
+              title="Удалить модуль"
+              style={{ color: "#f18a8e" }}
+              onClick={async () => {
+                setBusyId(m.module_id);
+                try {
+                  await onUninstallModule(m.module_id);
+                  setFeedback(`Модуль «${m.manifest.name}» удалён`);
+                } catch (err) {
+                  setFeedback(err instanceof Error ? err.message : "Ошибка удаления");
+                } finally {
+                  setBusyId(null);
+                }
+              }}
+            >
+              <TIcon id="studio-x" />
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <StudioDialog id="plugins-dialog" open={open} onClose={onClose} labelledBy="plugins-title">
       <section className="modal">
         <header className="modal-head">
           <div className="modal-heading">
-            <span className="item-icon"><TIcon id="tiles" /></span>
+            <span className="item-icon">
+              <TIcon id="tiles" />
+            </span>
             <div>
-              <h3 id="plugins-title">Модули и плагины</h3>
-              <p>Встроенные и сторонние client / server / hybrid модули (API v{CORE_API_VERSION}).</p>
+              <h3 id="plugins-title">Плагины</h3>
+              <p>Добавляйте и закрепляйте инструменты для HyperCord (API v{CORE_API_VERSION}).</p>
             </div>
           </div>
           <button type="button" className="x" aria-label="Закрыть плагины" onClick={onClose}>
@@ -656,10 +782,11 @@ export function PluginsDialog({
           <label className="pattern">
             <TIcon id="search" />
             <input
+              ref={searchInputRef}
               id="plugin-search"
               type="search"
-              aria-label="Поиск модулей"
-              placeholder="Найти модуль…"
+              aria-label="Поиск плагинов"
+              placeholder="Найти плагин…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -668,206 +795,91 @@ export function PluginsDialog({
             <button
               type="button"
               className="filter-pill"
-              aria-pressed={tab === "installed"}
-              onClick={() => setTab("installed")}
+              data-plugin-tab="public"
+              aria-pressed={tab === "public"}
+              onClick={() => setTab("public")}
             >
-              Установленные ({modules.length})
+              Публичные
             </button>
-            {isAdmin && (
-              <button
-                type="button"
-                className="filter-pill"
-                aria-pressed={tab === "install"}
-                onClick={() => setTab("install")}
-              >
-                Установить модуль
-              </button>
-            )}
+            <button
+              type="button"
+              className="filter-pill"
+              data-plugin-tab="personal"
+              aria-pressed={tab === "personal"}
+              onClick={() => setTab("personal")}
+            >
+              Личные
+            </button>
           </div>
 
-          {tab === "installed" && (
-            <>
-              <details className="studio-options" id="plugin-settings">
-                <summary>Фильтры отображения</summary>
-                <label className="choice">
-                  <input
-                    id="plugins-only-pinned"
-                    type="checkbox"
-                    checked={onlyPinned}
-                    onChange={(e) => setOnlyPinned(e.target.checked)}
-                  />
-                  Только закреплённые на панели
-                </label>
-              </details>
+          <details className="studio-options" id="plugin-settings">
+            <summary>Настройки каталога</summary>
+            <label className="choice">
+              <input
+                id="plugins-only-pinned"
+                type="checkbox"
+                checked={onlyPinned}
+                onChange={(e) => setOnlyPinned(e.target.checked)}
+              />
+              В «Личных» только закреплённые
+            </label>
+          </details>
 
-              <div id="plugin-catalog">
-                {builtins.length > 0 && (
+          <div id="plugin-catalog">
+            {tab === "public" ? (
+              <>
+                {popularBuiltins.length > 0 && (
                   <section className="plugin-group">
-                    <span className="group-caption">ВСТРОЕННЫЕ МОДУЛИ (НЕУДАЛЯЕМЫЕ)</span>
-                    <div className="items">
-                      {builtins.map((m) => {
-                        const isPinned = pinnedIds.includes(m.module_id);
-                        return (
-                          <div key={m.module_id} className="catalog-pair" style={{ alignItems: "center", gap: "6px" }}>
-                            <button
-                              type="button"
-                              className="item"
-                              aria-pressed={isPinned}
-                              onClick={() => {
-                                if (m.enabled) onOpenModule(m);
-                              }}
-                              title={m.enabled ? `Открыть ${m.manifest.name}` : "Модуль отключён"}
-                            >
-                              <span className="item-icon"><TIcon id={iconForModule(m)} /></span>
-                              <span className="item-text">
-                                <strong>
-                                  {m.manifest.name}{" "}
-                                  <span style={{ opacity: 0.6, fontWeight: 400 }}>
-                                    v{m.version} · {m.kind}
-                                  </span>
-                                </strong>
-                                <small>{m.manifest.description || m.module_id}</small>
-                              </span>
-                            </button>
-                            <button
-                              type="button"
-                              className="secondary"
-                              title={isPinned ? "Открепить с панели" : "Закрепить на панели"}
-                              onClick={() => onTogglePin(m.module_id)}
-                              disabled={!m.enabled}
-                            >
-                              {isPinned ? "Открепить" : "На панель"}
-                            </button>
-                            {isAdmin && (
-                              <button
-                                type="button"
-                                className={m.enabled ? "secondary" : "primary"}
-                                disabled={busyId === m.module_id}
-                                onClick={async () => {
-                                  setBusyId(m.module_id);
-                                  try {
-                                    await onSetModuleEnabled(m.module_id, !m.enabled);
-                                    setFeedback(`${m.manifest.name}: ${!m.enabled ? "включён" : "отключён"}`);
-                                  } catch (err) {
-                                    setFeedback(err instanceof Error ? err.message : "Ошибка");
-                                  } finally {
-                                    setBusyId(null);
-                                  }
-                                }}
-                              >
-                                {m.enabled ? "Выкл" : "Вкл"}
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
+                    <span className="group-caption">ПОПУЛЯРНЫЕ</span>
+                    <div className="catalog-grid">{popularBuiltins.map(renderCard)}</div>
                   </section>
                 )}
-
-                {thirdParty.length > 0 && (
+                {newThirdParty.length > 0 && (
                   <section className="plugin-group">
-                    <span className="group-caption">СТОРОННИЕ МОДУЛИ</span>
-                    <div className="items">
-                      {thirdParty.map((m) => {
-                        const isPinned = pinnedIds.includes(m.module_id);
-                        return (
-                          <div key={m.module_id} className="catalog-pair" style={{ alignItems: "center", gap: "6px" }}>
-                            <button
-                              type="button"
-                              className="item"
-                              aria-pressed={isPinned}
-                              onClick={() => {
-                                if (m.enabled) onOpenModule(m);
-                              }}
-                            >
-                              <span className="item-icon"><TIcon id={iconForModule(m)} /></span>
-                              <span className="item-text">
-                                <strong>
-                                  {m.manifest.name}{" "}
-                                  <span style={{ opacity: 0.6, fontWeight: 400 }}>
-                                    v{m.version} · {m.kind}
-                                  </span>
-                                </strong>
-                                <small>{m.last_error || m.manifest.description || m.module_id}</small>
-                              </span>
-                            </button>
-                            {m.kind !== "server" && m.enabled && (
-                              <button type="button" className="secondary" onClick={() => onTogglePin(m.module_id)}>
-                                {isPinned ? "Открепить" : "На панель"}
-                              </button>
-                            )}
-                            {isAdmin && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="secondary"
-                                  disabled={busyId === m.module_id}
-                                  onClick={async () => {
-                                    setBusyId(m.module_id);
-                                    try {
-                                      await onSetModuleEnabled(m.module_id, !m.enabled);
-                                      setFeedback(`${m.manifest.name}: ${!m.enabled ? "включён" : "отключён"}`);
-                                    } catch (err) {
-                                      setFeedback(err instanceof Error ? err.message : "Ошибка");
-                                    } finally {
-                                      setBusyId(null);
-                                    }
-                                  }}
-                                >
-                                  {m.enabled ? "Выкл" : "Вкл"}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="secondary"
-                                  disabled={busyId === m.module_id}
-                                  onClick={async () => {
-                                    setBusyId(m.module_id);
-                                    try {
-                                      await onUninstallModule(m.module_id);
-                                      setFeedback(`Модуль ${m.manifest.name} удалён`);
-                                    } catch (err) {
-                                      setFeedback(err instanceof Error ? err.message : "Ошибка удаления");
-                                    } finally {
-                                      setBusyId(null);
-                                    }
-                                  }}
-                                >
-                                  Удалить
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
+                    <span className="group-caption">НОВОЕ</span>
+                    <div className="catalog-grid">{newThirdParty.map(renderCard)}</div>
                   </section>
                 )}
-
-                {selectedSettingsMod && isAdmin && (
-                  <div style={{ marginTop: "10px" }}>
-                    <p className="group-caption">НАСТРОЙКИ: {selectedSettingsMod.manifest.name}</p>
-                    {(selectedSettingsMod.manifest.settings_schema || []).map((field) => (
-                      <label key={field.key} className="field">
-                        {field.label}
-                        <input
-                          defaultValue={String(selectedSettingsMod.settings?.[field.key] ?? field.default ?? "")}
-                          onBlur={(e) => {
-                            const val = field.type === "number" ? Number(e.target.value) : e.target.value;
-                            void onUpdateModuleSettings(selectedSettingsMod.module_id, { [field.key]: val });
-                          }}
-                        />
-                      </label>
-                    ))}
-                  </div>
+              </>
+            ) : (
+              <>
+                {personalPinned.length > 0 && (
+                  <section className="plugin-group">
+                    <span className="group-caption">ЗАКРЕПЛЁННЫЕ</span>
+                    <div className="catalog-grid">{personalPinned.map(renderCard)}</div>
+                  </section>
                 )}
+                {personalOther.length > 0 && (
+                  <section className="plugin-group">
+                    <span className="group-caption">УСТАНОВЛЕННЫЕ</span>
+                    <div className="catalog-grid">{personalOther.map(renderCard)}</div>
+                  </section>
+                )}
+              </>
+            )}
 
-                {filtered.length === 0 && <p className="empty">Модули не найдены</p>}
+            {selectedSettingsMod && isAdmin && (
+              <div style={{ marginTop: "10px" }}>
+                <p className="group-caption">НАСТРОЙКИ: {selectedSettingsMod.manifest.name}</p>
+                {(selectedSettingsMod.manifest.settings_schema || []).map((field) => (
+                  <label key={field.key} className="field">
+                    {field.label}
+                    <input
+                      defaultValue={String(selectedSettingsMod.settings?.[field.key] ?? field.default ?? "")}
+                      onBlur={(e) => {
+                        const val = field.type === "number" ? Number(e.target.value) : e.target.value;
+                        void onUpdateModuleSettings(selectedSettingsMod.module_id, { [field.key]: val });
+                      }}
+                    />
+                  </label>
+                ))}
               </div>
-            </>
-          )}
+            )}
 
-          {tab === "install" && isAdmin && (
+            {filtered.length === 0 && <p className="empty">Плагины не найдены.</p>}
+          </div>
+
+          {showInstallForm && isAdmin && (
             <form id="new-plugin-form" className="new-plugin" onSubmit={handleInstallSubmit}>
               <label className="choice" style={{ marginBottom: "8px" }}>
                 <input
@@ -881,7 +893,7 @@ export function PluginsDialog({
                 <label className="field">
                   Манифест модуля (JSON)
                   <textarea
-                    rows={8}
+                    rows={6}
                     required
                     value={rawJson}
                     onChange={(e) => setRawJson(e.target.value)}
@@ -917,7 +929,7 @@ export function PluginsDialog({
                       maxLength={200}
                       value={newDesc}
                       onChange={(e) => setNewDesc(e.target.value)}
-                      placeholder="Что делает модуль"
+                      placeholder="Что делает плагин"
                     />
                   </label>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
@@ -941,11 +953,16 @@ export function PluginsDialog({
                 </>
               )}
               <div className="actions" style={{ justifyContent: "flex-end", marginTop: "6px" }}>
-                <button type="button" className="secondary" onClick={() => setTab("installed")}>
+                <button
+                  type="button"
+                  className="secondary"
+                  id="new-plugin-cancel"
+                  onClick={() => setShowInstallForm(false)}
+                >
                   Отмена
                 </button>
                 <button type="submit" className="primary" disabled={busyId === "install"}>
-                  {busyId === "install" ? "Установка…" : "Установить"}
+                  {busyId === "install" ? "Установка…" : "Создать"}
                 </button>
               </div>
             </form>
@@ -954,15 +971,21 @@ export function PluginsDialog({
 
         <footer className="modal-foot">
           <p id="plugin-feedback" role="status" aria-live="polite">
-            {feedback || `Активно модулей: ${modules.filter((m) => m.enabled).length} из ${modules.length}`}
+            {feedback ||
+              `Активно плагинов: ${visibleModules.filter((m) => m.enabled).length} из ${visibleModules.length}`}
           </p>
           <div className="actions">
             <button type="button" className="secondary" onClick={onClose}>
               Закрыть
             </button>
-            {isAdmin && tab === "installed" && (
-              <button type="button" className="primary" id="plugin-new" onClick={() => setTab("install")}>
-                Добавить
+            {isAdmin && (
+              <button
+                type="button"
+                className="primary"
+                id="plugin-new"
+                onClick={() => setShowInstallForm((v) => !v)}
+              >
+                {showInstallForm ? "Скрыть форму" : "Добавить"}
               </button>
             )}
           </div>
@@ -1362,7 +1385,7 @@ export function PaletteDialog({
   );
 }
 
-/* ---------------- 7. GIF DIALOG (REAL /api/giphy) ---------------- */
+/* ---------------- 7. GIF DIALOG (HC-19 COMPACT 480x485 + REAL /api/giphy) ---------------- */
 export function GifDialog({
   open,
   onClose,
@@ -1379,20 +1402,27 @@ export function GifDialog({
   const [q, setQ] = useState("");
   const [items, setItems] = useState<Array<{ id: string; title: string; url: string; preview?: string }>>([]);
   const [loading, setLoading] = useState(false);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
   const localRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 25);
     let alive = true;
     const timer = setTimeout(async () => {
       setLoading(true);
+      setErrMsg(null);
       try {
         const res = await apiFetch(`/api/giphy?q=${encodeURIComponent(q.trim())}`);
         if (!alive) return;
         const arr = Array.isArray(res.items) ? (res.items as Array<{ id: string; title: string; url: string; preview?: string }>) : [];
         setItems(arr);
-      } catch {
-        if (alive) setItems([]);
+      } catch (err) {
+        if (alive) {
+          setItems([]);
+          setErrMsg(err instanceof Error ? err.message : "Не удалось загрузить каталог GIF");
+        }
       } finally {
         if (alive) setLoading(false);
       }
@@ -1419,31 +1449,46 @@ export function GifDialog({
           </button>
         </header>
         <div className="modal-body">
-          <label className="pattern" style={{ marginBottom: "8px" }}>
+          <label className="pattern">
             <TIcon id="search" />
             <input
+              ref={inputRef}
               type="search"
+              aria-label="Поиск GIF"
               placeholder="Найти GIF…"
               value={q}
               onChange={(e) => setQ(e.target.value)}
             />
           </label>
-          <div id="gif-grid">
-            {items.map((g) => (
-              <button
-                key={g.id || g.url}
-                type="button"
-                className="gif-tile"
-                onClick={() => {
-                  onSelectGifUrl(g.url);
-                  onClose();
-                }}
-              >
-                <img src={g.preview || g.url} alt={g.title || "GIF"} draggable={false} />
-              </button>
-            ))}
+          <div id="gif-grid" role="list" aria-label="Список GIF">
+            {items.map((g, idx) => {
+              const title = (g.title || "").trim() || `GIF ${idx + 1}`;
+              return (
+                <button
+                  key={g.id || g.url}
+                  type="button"
+                  role="listitem"
+                  className="gif-choice"
+                  aria-label={`Отправить GIF: ${title}`}
+                  onClick={() => {
+                    onSelectGifUrl(g.url);
+                    onClose();
+                  }}
+                >
+                  <span className="gif-choice-thumb">
+                    <img src={g.preview || g.url} alt={title} loading="lazy" draggable={false} />
+                  </span>
+                  <strong>{title}</strong>
+                </button>
+              );
+            })}
           </div>
-          {!loading && items.length === 0 && <p className="empty">GIF не найдены.</p>}
+          {errMsg && (
+            <p id="gif-error" className="empty" role="status">
+              {errMsg}
+            </p>
+          )}
+          {!loading && !errMsg && items.length === 0 && <p className="empty">GIF не найдены.</p>}
           <input
             ref={localRef}
             id="gif-local"
@@ -1461,7 +1506,7 @@ export function GifDialog({
           />
         </div>
         <footer className="modal-foot">
-          <p>{loading ? "Загрузка…" : "Giphy / локальный файл"}</p>
+          <p>{loading ? "Загрузка…" : "Giphy и локальный файл"}</p>
           <div className="actions">
             <button type="button" className="secondary" onClick={onClose}>
               Закрыть
@@ -1699,6 +1744,285 @@ export function CreateChannelDialog({
             </div>
           </footer>
         </form>
+      </section>
+    </StudioDialog>
+  );
+}
+
+/* ---------------- 11. GRAPHITE THREAD DIALOG (HC-09) ---------------- */
+export function ThreadDialog({
+  rootMessage,
+  replies,
+  members,
+  onSendReply,
+  onClose,
+}: {
+  rootMessage: ChatMessage | null;
+  replies: ChatMessage[];
+  members: Member[];
+  onSendReply: (rootMessageId: string, text: string) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+
+  useEffect(() => {
+    setText("");
+  }, [rootMessage?.message_id]);
+
+  return (
+    <StudioDialog id="thread-dialog" open={Boolean(rootMessage)} onClose={onClose} compact labelledBy="thread-dialog-heading">
+      {rootMessage && (
+        <section className="modal">
+          <header className="modal-head">
+            <div className="modal-heading">
+              <span className="item-icon"><TIcon id="hash" /></span>
+              <div>
+                <h3 id="thread-dialog-heading">Тред ({replies.length})</h3>
+                <p>Ответы связаны с выбранным сообщением (E2EE).</p>
+              </div>
+            </div>
+            <button type="button" className="x" aria-label="Закрыть тред" onClick={onClose}>
+              <TIcon id="studio-x" />
+            </button>
+          </header>
+          <div className="modal-body">
+            <div className="ctx-sheet-intro">
+              <strong>
+                {memberDisplayName(
+                  members.find((m) => m.user_id === rootMessage.sender_user_id),
+                  "Участник",
+                )}
+              </strong>
+              <div>{formatMessagePreview(rootMessage, members)}</div>
+            </div>
+            <div className="ctx-sheet-list" style={{ marginBottom: "10px" }}>
+              {replies.length === 0 ? (
+                <p className="empty">Пока нет ответов в треде.</p>
+              ) : (
+                replies.map((r) => (
+                  <div key={r.message_id} className="ctx-sheet-item">
+                    <div>{formatMessagePreview(r, members)}</div>
+                    <small>
+                      {memberDisplayName(
+                        members.find((m) => m.user_id === r.sender_user_id),
+                        "Участник",
+                      )}{" "}
+                      ·{" "}
+                      {new Date(r.created_at * 1000).toLocaleTimeString("ru-RU", {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                    </small>
+                  </div>
+                ))
+              )}
+            </div>
+            <form
+              className="ctx-sheet-form"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const clean = text.trim();
+                if (!clean || sending) return;
+                setSending(true);
+                try {
+                  await onSendReply(rootMessage.message_id, clean);
+                  setText("");
+                } finally {
+                  setSending(false);
+                }
+              }}
+            >
+              <label>
+                Ответ в тред
+                <textarea
+                  rows={2}
+                  required
+                  maxLength={2000}
+                  placeholder="Напишите ответ…"
+                  value={text}
+                  onChange={(e) => setText(e.target.value)}
+                />
+              </label>
+              <button type="submit" className="primary ctx-sheet-action" disabled={sending || !text.trim()}>
+                {sending ? "Отправка…" : "Ответить"}
+              </button>
+            </form>
+          </div>
+          <footer className="modal-foot">
+            <p>Сквозное шифрование E2EE</p>
+            <div className="actions">
+              <button type="button" className="secondary" onClick={onClose}>
+                Закрыть
+              </button>
+            </div>
+          </footer>
+        </section>
+      )}
+    </StudioDialog>
+  );
+}
+
+/* ---------------- 12. INVITE MEMBER DIALOG (HC-14) ---------------- */
+export function InviteDialog({
+  open,
+  isAdmin,
+  apiFetch,
+  onCopyText,
+  onClose,
+}: {
+  open: boolean;
+  isAdmin: boolean;
+  apiFetch: (path: string, opts?: RequestInit, tok?: string) => Promise<Record<string, unknown>>;
+  onCopyText: (text: string) => Promise<void> | void;
+  onClose: () => void;
+}) {
+  const [inviteCode, setInviteCode] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setInviteCode(null);
+    setError(null);
+  }, [open]);
+
+  const generateInvite = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await apiFetch("/api/invites", { method: "POST" });
+      const code = String(res.invite_code || res.code || "");
+      if (!code) throw new Error("Сервер не вернул код приглашения");
+      setInviteCode(code);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Не удалось создать приглашение");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <StudioDialog id="invite-dialog" open={open} onClose={onClose} compact labelledBy="invite-dialog-heading">
+      <section className="modal">
+        <header className="modal-head">
+          <div className="modal-heading">
+            <span className="item-icon"><TIcon id="people" /></span>
+            <div>
+              <h3 id="invite-dialog-heading">Пригласить участника</h3>
+              <p>Одноразовый код приглашения для защищённой регистрации.</p>
+            </div>
+          </div>
+          <button type="button" className="x" aria-label="Закрыть приглашение" onClick={onClose}>
+            <TIcon id="studio-x" />
+          </button>
+        </header>
+        <div className="modal-body">
+          {!isAdmin ? (
+            <p className="ctx-sheet-intro">
+              Создавать одноразовые коды приглашения могут только администраторы рабочего пространства.
+            </p>
+          ) : (
+            <>
+              <p className="ctx-sheet-intro">
+                Сгенерируйте одноразовый код и передайте его новому участнику. После активации участник привяжет TOTP и получит E2EE-ключи.
+              </p>
+              {inviteCode && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "8px",
+                    padding: "10px 12px",
+                    borderRadius: "8px",
+                    background: "rgba(255,255,255,.07)",
+                    marginBottom: "8px",
+                  }}
+                >
+                  <code style={{ flex: 1, fontFamily: '"Geist Mono Local", monospace', fontSize: "14px", color: "#9dc4ef" }}>
+                    {inviteCode}
+                  </code>
+                  <button type="button" className="secondary" onClick={() => void onCopyText(inviteCode)}>
+                    Копировать
+                  </button>
+                </div>
+              )}
+              {error && (
+                <p className="empty" style={{ color: "#f3a8aa" }} role="status">
+                  {error}
+                </p>
+              )}
+            </>
+          )}
+        </div>
+        <footer className="modal-foot">
+          <p>HyperCord Invite</p>
+          <div className="actions">
+            <button type="button" className="secondary" onClick={onClose}>
+              Закрыть
+            </button>
+            {isAdmin && (
+              <button type="button" className="primary" disabled={busy} onClick={() => void generateInvite()}>
+                {busy ? "Создание…" : inviteCode ? "Новый код" : "Создать код"}
+              </button>
+            )}
+          </div>
+        </footer>
+      </section>
+    </StudioDialog>
+  );
+}
+
+/* ---------------- 13. KEYBOARD SHORTCUTS DIALOG (HC-14) ---------------- */
+export function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const rows: Array<[string, string]> = [
+    ["Ctrl + K / ⌘ + K", "Открыть командную палитру и быстрый переход"],
+    ["Enter / Shift + Enter", "Отправить сообщение / перенос строки"],
+    ["Shift + F10", "Открыть контекстное меню выбранного элемента"],
+    ["Escape", "Закрыть окно, меню или отменить перетаскивание границы"],
+    ["Стрелки на разделителе", "Изменить ширину/высоту панели (Shift — крупный шаг, Home — сброс)"],
+    ["Стрелки на окне звонка PiP", "Сдвинуть PiP-окно (Shift + стрелка — примагнитить к краю, Home — сброс)"],
+    ["V (в звонке)", "Push-to-Talk (при включённой рации в настройках)"],
+  ];
+  return (
+    <StudioDialog id="shortcuts-dialog" open={open} onClose={onClose} compact labelledBy="shortcuts-dialog-heading">
+      <section className="modal">
+        <header className="modal-head">
+          <div className="modal-heading">
+            <span className="item-icon"><TIcon id="tune" /></span>
+            <div>
+              <h3 id="shortcuts-dialog-heading">Горячие клавиши</h3>
+              <p>Быстрая навигация и управление с клавиатуры.</p>
+            </div>
+          </div>
+          <button type="button" className="x" aria-label="Закрыть горячие клавиши" onClick={onClose}>
+            <TIcon id="studio-x" />
+          </button>
+        </header>
+        <div className="modal-body">
+          <div className="ctx-sheet-list">
+            {rows.map(([keys, desc]) => (
+              <div
+                key={keys}
+                className="ctx-sheet-item"
+                style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}
+              >
+                <span style={{ fontSize: "12.5px" }}>{desc}</span>
+                <kbd className="palette-key" style={{ flex: "none" }}>
+                  {keys}
+                </kbd>
+              </div>
+            ))}
+          </div>
+        </div>
+        <footer className="modal-foot">
+          <p>Доступно на десктопе</p>
+          <div className="actions">
+            <button type="button" className="secondary" onClick={onClose}>
+              Закрыть
+            </button>
+          </div>
+        </footer>
       </section>
     </StudioDialog>
   );

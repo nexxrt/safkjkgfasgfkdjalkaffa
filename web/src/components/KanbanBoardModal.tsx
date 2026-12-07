@@ -465,15 +465,21 @@ export function KanbanBoardModal({
   return (
     <div
       data-testid="kanban-modal"
+      data-theme="graphite"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Доска задач (Kanban)"
       onClick={onClose}
-      className="animate-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-2 sm:p-4"
+      className="animate-backdrop-in fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4"
+      style={{ background: "#07070875", backdropFilter: "blur(2px)" }}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="animate-modal-in flex h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-zinc-700 bg-[#2b2d31] shadow-2xl"
+        className="animate-modal-in flex h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-[14px] border border-white/10 bg-[#202021]/95 shadow-2xl"
+        style={{ backdropFilter: "blur(21px) saturate(115%)" }}
       >
         {/* Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-[#232428] px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#18181a] px-4 py-3">
           <div className="flex items-center gap-2">
             <KanbanSquare className="h-5 w-5 text-indigo-400" />
             <h2 className="text-base font-bold text-white">Доска задач</h2>

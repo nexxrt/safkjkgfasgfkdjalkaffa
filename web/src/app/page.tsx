@@ -16,27 +16,22 @@ import {
 } from "@/lib/crypto";
 import { getAndroidBridge } from "@/lib/sound";
 import { stripProfileSettings } from "@/lib/profile-settings";
-import { normalizeSharedMediaURL, type SharedMediaQueueItem, type SharedMediaState } from "@/lib/shared-media-types";
+import type { SharedMediaState } from "@/lib/shared-media-types";
 import { sendWsEvent } from "@/lib/ws-send";
 import {
   DEFAULT_CLIENT_SETTINGS,
-  formatDuration,
   isImageName,
   type Channel,
 } from "@/lib/app-types";
 import type { ChatMessage } from "@/lib/chat-types";
 import { FxOverlay } from "@/components/FxOverlay";
 import { OnboardingView } from "@/components/OnboardingView";
-import type { ClientSettings, SettingsTab } from "@/components/SettingsModal";
+import type { ClientSettings } from "@/components/SettingsModal";
 import type { BoardStroke } from "@/components/WhiteboardModal";
 import { VideoTile } from "@/components/call/MediaTiles";
 import { TotpResetSetupModal } from "@/components/auth/TotpResetSetupModal";
-import { ServerMonitorModal, type TelemetryPoint } from "@/components/ServerMonitorModal";
-import { FilesPanel } from "@/components/chat/FilesPanel";
-import { TamagotchiPet } from "@/components/TamagotchiPet";
+import type { TelemetryPoint } from "@/components/ServerMonitorModal";
 import { TemplateWorkspace } from "@/components/template/TemplateWorkspace";
-import { StudioDialog } from "@/components/template/TemplateDialogs";
-import { TIcon } from "@/components/template/TemplateIcons";
 import { BUILTIN_MODULE_IDS, useModules } from "@/modules/registry";
 import { useTypingIndicator } from "@/hooks/useTypingIndicator";
 import { useOutboxAndSync } from "@/hooks/useOutboxAndSync";
@@ -50,11 +45,6 @@ import {
   type WbRemoteEventState,
 } from "@/hooks/useWebSocketConnection";
 
-const SettingsModal = dynamic(() => import("@/components/SettingsModal").then((m) => m.SettingsModal), { ssr: false });
-const SharedMediaPlayer = dynamic(
-  () => import("@/components/SharedMediaPlayer").then((m) => m.SharedMediaPlayer),
-  { ssr: false },
-);
 const SoundpadModal = dynamic(() => import("@/components/SoundpadModal").then((m) => m.SoundpadModal), { ssr: false });
 const WhiteboardModal = dynamic(
   () => import("@/components/WhiteboardModal").then((m) => m.WhiteboardModal),
@@ -74,11 +64,7 @@ export default function HyperCordPage() {
   activeChannelRef.current = activeChannelId;
   const [callError, setCallError] = useState<string | null>(null);
 
-  // Feature modal & overlay state
-  const [showSettings, setShowSettings] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("profile");
-  const [showMonitor, setShowMonitor] = useState(false);
-  const [showTamagotchi, setShowTamagotchi] = useState(false);
+  // Feature modal & overlay state (all core Settings/Files/Monitor live inside unified Graphite dialogs)
   const [telemetryHistory, setTelemetryHistory] = useState<TelemetryPoint[]>([]);
   const [cipherEmojis, setCipherEmojis] = useState<string[] | null>(null);
   const [showSoundpad, setShowSoundpad] = useState(false);
@@ -91,12 +77,8 @@ export default function HyperCordPage() {
   const [wbRemoteCursors, setWbRemoteCursors] = useState<WbRemoteCursorsState>({});
   const [incomingStroke, setIncomingStroke] = useState<BoardStroke | null>(null);
   const [boardClearSignal, setBoardClearSignal] = useState(0);
-  const [showFilesDrawer, setShowFilesDrawer] = useState(false);
-  const [filesSearch, setFilesSearch] = useState("");
-  const [filesFilter, setFilesFilter] = useState<"all" | "image" | "doc" | "media">("all");
-  const [filesViewMode, setFilesViewMode] = useState<"list" | "grid">("list");
-  const [showMediaPlayer, setShowMediaPlayer] = useState(false);
-  const [sharedMedia, setSharedMedia] = useState<SharedMediaState | null>(null);
+  const [, setSharedMedia] = useState<SharedMediaState | null>(null);
+  const noopSetBool = useCallback((_v: React.SetStateAction<boolean>) => {}, []);
   const [peeActive, setPeeActive] = useState(false);
   const [doodooActive, setDoodooActive] = useState(false);
   const [megadoodooActive, setMegadoodooActive] = useState(false);
@@ -176,11 +158,11 @@ export default function HyperCordPage() {
     apiFetch: auth.apiFetch,
     setCallError,
     silentSend,
-    setShowMediaPlayer,
+    setShowMediaPlayer: noopSetBool,
     setShowSoundpad,
     setShowBoard,
     setShowKanban,
-    setShowFilesDrawer,
+    setShowFilesDrawer: noopSetBool,
     setCipherEmojis,
     onClearComposer: () => {},
     onMessagesLoaded: (decoded) => reconcileRef.current?.(decoded),
@@ -273,7 +255,7 @@ export default function HyperCordPage() {
     setAllFilesDeleted: chat.setAllFilesDeleted,
     setDeletedBlobIds: chat.setDeletedBlobIds,
     setSharedMedia,
-    setShowMediaPlayer,
+    setShowMediaPlayer: noopSetBool,
     setIncomingStroke,
     setBoardClearSignal,
     setWbRemoteEvent,
@@ -284,35 +266,6 @@ export default function HyperCordPage() {
     setMegadoodooActive,
     setGoydaActive,
   });
-
-  // Fetch active shared media state on channel switch for late joiners
-  useEffect(() => {
-    const tok = auth.sessionRef.current?.token;
-    if (tok && activeChannelId) {
-      fetch(`/api/media/state?channel_id=${encodeURIComponent(activeChannelId)}`, {
-        headers: { Authorization: `Bearer ${tok}` },
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d) => {
-          if (!d || !d.state || activeChannelRef.current !== activeChannelId) return;
-          const st = d.state as Record<string, unknown>;
-          const mediaURL = normalizeSharedMediaURL(String(st.url || ""));
-          if (!mediaURL) return;
-          const action = String(st.action || "");
-          if (action === "close") return;
-          setSharedMedia({
-            url: mediaURL,
-            title: String(st.title || mediaURL).slice(0, 512),
-            playing: action === "load" || action === "play" || action === "seek",
-            time: Number(st.time ?? 0),
-            updatedAt: Date.now(),
-            fromUser: String(st.from_user_id || ""),
-            queue: Array.isArray(st.queue) ? (st.queue as SharedMediaQueueItem[]) : [],
-          });
-        })
-        .catch(() => {});
-    }
-  }, [activeChannelId, auth.sessionRef]);
 
   // Register static-only PWA Service Worker + Android Share Sheet text handoff
   useEffect(() => {
@@ -511,7 +464,6 @@ export default function HyperCordPage() {
   );
 
   const handleLogout = useCallback(async () => {
-    setShowSettings(false);
     try {
       await auth.apiFetch("/api/auth/logout", { method: "POST" });
     } catch {}
@@ -661,10 +613,7 @@ export default function HyperCordPage() {
         onToggleCam={() => void call.toggleCam()}
         onToggleScreen={() => void call.toggleScreenShare()}
         onFullscreenStream={(s) => call.setFullscreenStream(s)}
-        onOpenStreamSettings={() => {
-          setSettingsInitialTab("voice");
-          setShowSettings(true);
-        }}
+        onOpenStreamSettings={() => {}}
         p2pStatus={p2p.p2pStatus}
         p2pSendProgress={p2p.p2pSendProgress}
         p2pRecvProgress={p2p.p2pRecvProgress}
@@ -693,11 +642,8 @@ export default function HyperCordPage() {
         onUpdateClientSettings={handleUpdateClientSettings}
         onSaveProfile={handleSaveProfile}
         onLogout={() => void handleLogout()}
-        onOpenFullSettings={() => {
-          setSettingsInitialTab("security");
-          setShowSettings(true);
-        }}
-        onOpenFilesDrawer={() => setShowFilesDrawer(true)}
+        onOpenFullSettings={() => {}}
+        onOpenFilesDrawer={() => {}}
         onOpenWhiteboard={() => {
           if (whiteboardEnabled) setShowBoard(true);
         }}
@@ -709,11 +655,111 @@ export default function HyperCordPage() {
           setKanbanFocusTaskId(taskId);
           setShowKanban(true);
         }}
-        onOpenTamagotchi={() => {
-          if (tamagotchiEnabled) setShowTamagotchi(true);
+        onCreateKanbanFromMessage={(draft) => {
+          if (!kanbanEnabled) return;
+          setKanbanFocusTaskId(null);
+          setKanbanInitialDraft(draft);
+          setShowKanban(true);
         }}
-        onOpenMediaPlayer={() => setShowMediaPlayer((v) => !v)}
+        onSendThreadReply={async (rootMessageId, text) => {
+          await chat.sendThreadReply(rootMessageId, text, outbox);
+        }}
         onOpenSoundpad={() => setShowSoundpad(true)}
+        fileTransfers={chat.fileTransfers}
+        allFilesDeleted={chat.allFilesDeleted}
+        deletedBlobIds={chat.deletedBlobIds}
+        onFetchDecryptedFile={chat.fetchDecryptedFile}
+        safetyCodeStr={auth.currentRoomKey ? safetyCode(auth.currentRoomKey.key) : ""}
+        currentEpoch={auth.currentRoomKey?.epoch || 1}
+        onMembersChanged={async () => {
+          await chat.refreshMembers(session.token);
+        }}
+        onGrantMcpKeyRoomKeys={async (keyId, e2eePubkeyB64) => {
+          const pubBytes = b64uDecode(e2eePubkeyB64);
+          if (pubBytes.length !== 32) {
+            throw new Error("Некорректный X25519 e2ee_pubkey MCP-ключа");
+          }
+          const entries = Object.entries(session.bundle.room_keys)
+            .map(([epochStr, rkB64]) => ({ epoch: Number(epochStr), rkB64 }))
+            .filter((item) => Number.isInteger(item.epoch) && item.epoch > 0 && Boolean(item.rkB64));
+          if (entries.length === 0) {
+            throw new Error("Локальные ключи комнаты отсутствуют");
+          }
+          const keysPayload = entries.map(({ epoch, rkB64 }) => ({
+            epoch,
+            encrypted_room_key: sealRoomKey(b64uDecode(rkB64), pubBytes),
+          }));
+          await auth.apiFetch(`/api/admin/mcp-keys/${encodeURIComponent(keyId)}/room-keys`, {
+            method: "POST",
+            body: JSON.stringify({ keys: keysPayload }),
+          });
+          return keysPayload.length;
+        }}
+        onGrantBotRoomKeys={async (botUserId, identityPubkeyB64) => {
+          const pubBytes = b64uDecode(identityPubkeyB64);
+          if (pubBytes.length !== 32) {
+            throw new Error("Некорректный X25519 identity_pubkey бота");
+          }
+          const entries = Object.entries(session.bundle.room_keys)
+            .map(([epochStr, rkB64]) => ({ epoch: Number(epochStr), rkB64 }))
+            .filter((item) => Number.isInteger(item.epoch) && item.epoch > 0 && Boolean(item.rkB64));
+          if (entries.length === 0) {
+            throw new Error("Локальные ключи комнаты отсутствуют");
+          }
+          const keysPayload = entries.map(({ epoch, rkB64 }) => ({
+            epoch,
+            user_id: botUserId,
+            encrypted_room_key: sealRoomKey(b64uDecode(rkB64), pubBytes),
+          }));
+          await auth.apiFetch("/api/room/keys", {
+            method: "POST",
+            body: JSON.stringify({ keys: keysPayload }),
+          });
+          return keysPayload.length;
+        }}
+        onReissueRoomKey={async () => {
+          const nextEpoch = (auth.currentRoomKey?.epoch || 0) + 1;
+          const newKey = randomBytes(32);
+          const nextBundle: UserKeyBundle = {
+            ...session.bundle,
+            room_keys: { ...session.bundle.room_keys, [String(nextEpoch)]: b64uEncode(newKey) },
+          };
+          const keysPayload = chat.members.map((m) => ({
+            epoch: nextEpoch,
+            user_id: m.user_id,
+            encrypted_room_key: sealRoomKey(newKey, b64uDecode(m.identity_pubkey)),
+          }));
+          await auth.apiFetch("/api/room/keys", { method: "POST", body: JSON.stringify({ keys: keysPayload }) });
+          try {
+            const membersRes = await auth.apiFetch("/api/room/members");
+            const activeE2EEKeys: Array<{ key_id: string; e2ee_pubkey: string }> = Array.isArray(
+              membersRes?.e2ee_mcp_keys,
+            )
+              ? membersRes.e2ee_mcp_keys
+              : [];
+            for (const mk of activeE2EEKeys) {
+              if (!mk?.key_id || !mk?.e2ee_pubkey) continue;
+              const pub = b64uDecode(mk.e2ee_pubkey);
+              if (pub.length !== 32) continue;
+              await auth.apiFetch(`/api/admin/mcp-keys/${encodeURIComponent(mk.key_id)}/room-keys`, {
+                method: "POST",
+                body: JSON.stringify({
+                  keys: [{ epoch: nextEpoch, encrypted_room_key: sealRoomKey(newKey, pub) }],
+                }),
+              });
+            }
+          } catch {}
+          const encB = encryptBundle(nextBundle, b64uDecode(session.kekB64));
+          await auth.apiFetch("/api/users/me/bundle", {
+            method: "PUT",
+            body: JSON.stringify({ enc_key_bundle: encB, bundle_version: session.bundleVersion || 1 }),
+          });
+          auth.persistSession({ ...session, bundle: nextBundle });
+        }}
+        onSavePqcSeed={auth.handleSavePqcSeed}
+        serverMetrics={wsConn.serverMetrics}
+        clientVersion={packageJson.version}
+        telemetryHistory={telemetryHistory}
       />
 
       {/* Fullscreen video / screen share overlay */}
@@ -829,241 +875,6 @@ export default function HyperCordPage() {
         </div>
       )}
 
-      {/* Shared Media Player overlay */}
-      {showMediaPlayer && (
-        <div className="fixed inset-x-4 top-16 z-40 mx-auto max-w-3xl shadow-2xl">
-          <SharedMediaPlayer
-            media={sharedMedia}
-            token={session.token}
-            channelId={call.callStatus === "connected" ? "global" : activeChannelId}
-            pingMs={wsConn.pingMs}
-            onSync={(action, url, title, time, queue) => {
-              sendWsEvent(wsRef.current, "media.sync", {
-                action,
-                url,
-                title,
-                time: time || 0,
-                channel_id: call.callStatus === "connected" ? "global" : activeChannelId,
-                ...(queue !== undefined ? { queue } : {}),
-              });
-            }}
-            onClose={() => setShowMediaPlayer(false)}
-          />
-        </div>
-      )}
-
-      {/* E2EE Files Drawer modal */}
-      {showFilesDrawer && (
-        <div
-          className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-          onClick={() => setShowFilesDrawer(false)}
-        >
-          <div
-            className="w-full max-w-3xl overflow-hidden rounded-2xl border border-zinc-700/80 bg-[#1a1c20] shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <FilesPanel
-              messages={chat.messages}
-              fileTransfers={chat.fileTransfers}
-              filesViewMode={filesViewMode}
-              filesSearch={filesSearch}
-              filesFilter={filesFilter}
-              allFilesDeleted={chat.allFilesDeleted}
-              deletedBlobIds={chat.deletedBlobIds}
-              onChangeViewMode={setFilesViewMode}
-              onChangeSearch={setFilesSearch}
-              onChangeFilter={setFilesFilter}
-              onJumpToMessage={(id) => {
-                setShowFilesDrawer(false);
-                chat.jumpToMessage(id);
-              }}
-              onFetchDecryptedFile={chat.fetchDecryptedFile}
-              onSaveFileAs={chat.saveFileAs}
-              onClose={() => setShowFilesDrawer(false)}
-            />
-          </div>
-        </div>
-      )}
-
-      {/* Built-in Tamagotchi Module Studio Dialog */}
-      <StudioDialog
-        id="tamagotchi-dialog"
-        open={showTamagotchi && tamagotchiEnabled}
-        onClose={() => setShowTamagotchi(false)}
-        compact
-        labelledBy="tamagotchi-dialog-heading"
-      >
-        <section className="modal">
-          <header className="modal-head">
-            <div className="modal-heading">
-              <span className="item-icon">
-                <TIcon id="tune" />
-              </span>
-              <div>
-                <h3 id="tamagotchi-dialog-heading">Тамагочи</h3>
-                <p>Интерактивный питомец и индикатор состояния сервера HyperCord</p>
-              </div>
-            </div>
-            <button type="button" className="x" aria-label="Закрыть окно" onClick={() => setShowTamagotchi(false)}>
-              <TIcon id="studio-x" />
-            </button>
-          </header>
-          <div className="modal-body" style={{ display: "grid", gap: "12px", justifyItems: "center", padding: "18px" }}>
-            <TamagotchiPet
-              lastMessageAt={lastMessageAt}
-              scared={peeActive || doodooActive || megadoodooActive}
-              wsConnected={wsConnected}
-              pingMs={wsConn.pingMs}
-              serverLoadHigh={Boolean(wsConn.serverMetrics?.load_high)}
-              clientVersion={packageJson.version}
-              serverVersion={wsConn.serverMetrics?.version}
-              onClick={() => {
-                setShowTamagotchi(false);
-                setShowMonitor(true);
-              }}
-            />
-            <p className="hint" style={{ textAlign: "center" }}>
-              WS: {wsConnected ? `подключено (${wsConn.pingMs} мс)` : "офлайн"} · Версия: v
-              {wsConn.serverMetrics?.version || packageJson.version}
-            </p>
-          </div>
-          <footer className="modal-foot">
-            <p>Встроенный модуль builtin.tamagotchi</p>
-            <div className="actions">
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => {
-                  setShowTamagotchi(false);
-                  setShowMonitor(true);
-                }}
-              >
-                Монитор сервера
-              </button>
-              <button type="button" className="primary" onClick={() => setShowTamagotchi(false)}>
-                Готово
-              </button>
-            </div>
-          </footer>
-        </section>
-      </StudioDialog>
-
-      {/* Full Security, E2EE Keys, Admin MCP/Bots & Devices Settings Modal */}
-      <SettingsModal
-        isOpen={showSettings}
-        onClose={() => setShowSettings(false)}
-        token={session.token}
-        blobNamesMap={Object.fromEntries(
-          chat.messages.filter((m) => m.file_blob_id && m.file_name).map((m) => [m.file_blob_id!, m.file_name!]),
-        )}
-        username={session.username}
-        userId={session.userId}
-        role={session.role}
-        safetyCodeStr={auth.currentRoomKey ? safetyCode(auth.currentRoomKey.key) : ""}
-        currentEpoch={auth.currentRoomKey?.epoch || 1}
-        initialTab={settingsInitialTab}
-        members={chat.members}
-        channels={chat.channels}
-        onMembersChanged={async () => {
-          await chat.refreshMembers(session.token);
-        }}
-        onGrantMcpKeyRoomKeys={async (keyId, e2eePubkeyB64) => {
-          const pubBytes = b64uDecode(e2eePubkeyB64);
-          if (pubBytes.length !== 32) {
-            throw new Error("Некорректный X25519 e2ee_pubkey MCP-ключа");
-          }
-          const entries = Object.entries(session.bundle.room_keys)
-            .map(([epochStr, rkB64]) => ({ epoch: Number(epochStr), rkB64 }))
-            .filter((item) => Number.isInteger(item.epoch) && item.epoch > 0 && Boolean(item.rkB64));
-          if (entries.length === 0) {
-            throw new Error("Локальные ключи комнаты отсутствуют");
-          }
-          const keysPayload = entries.map(({ epoch, rkB64 }) => ({
-            epoch,
-            encrypted_room_key: sealRoomKey(b64uDecode(rkB64), pubBytes),
-          }));
-          await auth.apiFetch(`/api/admin/mcp-keys/${encodeURIComponent(keyId)}/room-keys`, {
-            method: "POST",
-            body: JSON.stringify({ keys: keysPayload }),
-          });
-          return keysPayload.length;
-        }}
-        onGrantBotRoomKeys={async (botUserId, identityPubkeyB64) => {
-          const pubBytes = b64uDecode(identityPubkeyB64);
-          if (pubBytes.length !== 32) {
-            throw new Error("Некорректный X25519 identity_pubkey бота");
-          }
-          const entries = Object.entries(session.bundle.room_keys)
-            .map(([epochStr, rkB64]) => ({ epoch: Number(epochStr), rkB64 }))
-            .filter((item) => Number.isInteger(item.epoch) && item.epoch > 0 && Boolean(item.rkB64));
-          if (entries.length === 0) {
-            throw new Error("Локальные ключи комнаты отсутствуют");
-          }
-          const keysPayload = entries.map(({ epoch, rkB64 }) => ({
-            epoch,
-            user_id: botUserId,
-            encrypted_room_key: sealRoomKey(b64uDecode(rkB64), pubBytes),
-          }));
-          await auth.apiFetch("/api/room/keys", {
-            method: "POST",
-            body: JSON.stringify({ keys: keysPayload }),
-          });
-          return keysPayload.length;
-        }}
-        onReissueRoomKey={async () => {
-          const nextEpoch = (auth.currentRoomKey?.epoch || 0) + 1;
-          const newKey = randomBytes(32);
-          const nextBundle: UserKeyBundle = {
-            ...session.bundle,
-            room_keys: { ...session.bundle.room_keys, [String(nextEpoch)]: b64uEncode(newKey) },
-          };
-          const keysPayload = chat.members.map((m) => ({
-            epoch: nextEpoch,
-            user_id: m.user_id,
-            encrypted_room_key: sealRoomKey(newKey, b64uDecode(m.identity_pubkey)),
-          }));
-          await auth.apiFetch("/api/room/keys", { method: "POST", body: JSON.stringify({ keys: keysPayload }) });
-          try {
-            const membersRes = await auth.apiFetch("/api/room/members");
-            const activeE2EEKeys: Array<{ key_id: string; e2ee_pubkey: string }> = Array.isArray(
-              membersRes?.e2ee_mcp_keys,
-            )
-              ? membersRes.e2ee_mcp_keys
-              : [];
-            for (const mk of activeE2EEKeys) {
-              if (!mk?.key_id || !mk?.e2ee_pubkey) continue;
-              const pub = b64uDecode(mk.e2ee_pubkey);
-              if (pub.length !== 32) continue;
-              await auth.apiFetch(`/api/admin/mcp-keys/${encodeURIComponent(mk.key_id)}/room-keys`, {
-                method: "POST",
-                body: JSON.stringify({
-                  keys: [{ epoch: nextEpoch, encrypted_room_key: sealRoomKey(newKey, pub) }],
-                }),
-              });
-            }
-          } catch {}
-          const encB = encryptBundle(nextBundle, b64uDecode(session.kekB64));
-          await auth.apiFetch("/api/users/me/bundle", {
-            method: "PUT",
-            body: JSON.stringify({ enc_key_bundle: encB, bundle_version: session.bundleVersion || 1 }),
-          });
-          auth.persistSession({ ...session, bundle: nextBundle });
-        }}
-        onSavePqcSeed={auth.handleSavePqcSeed}
-        onLogout={handleLogout}
-        onSaveProfile={async (statusText, statusColor, displayName, bio, avatarColor, avatarUrl) => {
-          await handleSaveProfile({
-            display_name: displayName,
-            bio,
-            avatar_color: avatarColor,
-            avatar_url: avatarUrl,
-            status_text: statusText,
-            status_color: statusColor,
-          });
-        }}
-        onSettingsChange={handleUpdateClientSettings}
-      />
-
       {auth.totpResetPrompt && (
         <TotpResetSetupModal
           apiBase=""
@@ -1073,18 +884,6 @@ export default function HyperCordPage() {
           onDone={() => auth.setTotpResetPrompt(null)}
         />
       )}
-
-      <ServerMonitorModal
-        isOpen={showMonitor}
-        onClose={() => setShowMonitor(false)}
-        wsConnected={wsConnected}
-        pingMs={wsConn.pingMs}
-        packetLossPct={call.packetLossPct}
-        serverMetrics={wsConn.serverMetrics}
-        clientVersion={packageJson.version}
-        telemetryHistory={telemetryHistory}
-        formatDuration={formatDuration}
-      />
 
       {cipherEmojis && (
         <div

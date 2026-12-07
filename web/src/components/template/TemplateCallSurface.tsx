@@ -366,6 +366,59 @@ export function TemplateCallSurface({
     placePip(drag.leftNow, drag.topNow);
   };
 
+  const settlePip = React.useCallback(
+    (
+      rawX: number,
+      rawY: number,
+      edgeX: "left" | "right" | null = null,
+      edgeY: "top" | "bottom" | null = null,
+      magnet = false,
+    ) => {
+      const dlg = pipDialogRef.current;
+      if (!dlg) return;
+      const b = pipBounds();
+      const x = Math.max(b.left, Math.min(b.right, rawX));
+      const y = Math.max(b.top, Math.min(b.bottom, rawY));
+      let nextEdgeX = edgeX;
+      let nextEdgeY = edgeY;
+      if (magnet) {
+        const h: "left" | "right" = x - b.left <= b.right - x ? "left" : "right";
+        const v: "top" | "bottom" = y - b.top <= b.bottom - y ? "top" : "bottom";
+        nextEdgeX = Math.abs(x - b[h]) <= 34 ? h : null;
+        nextEdgeY = Math.abs(y - b[v]) <= 34 ? v : null;
+      }
+      const endX = nextEdgeX ? b[nextEdgeX] : x;
+      const endY = nextEdgeY ? b[nextEdgeY] : y;
+      pipPosRef.current = { x: endX, y: endY, edgeX: nextEdgeX, edgeY: nextEdgeY };
+      placePip(endX, endY);
+    },
+    [],
+  );
+
+  // HC-11: keep floating PiP clamped inside visualViewport on resize/scroll/orientation change
+  useEffect(() => {
+    if (!showFloating) return;
+    const restore = () => {
+      const dlg = pipDialogRef.current;
+      const p = pipPosRef.current;
+      if (!dlg?.open || !p || pipDragRef.current || dlg.hasAttribute("data-layout-resizing")) return;
+      const b = pipBounds();
+      placePip(
+        p.edgeX ? b[p.edgeX] : Math.max(b.left, Math.min(b.right, p.x)),
+        p.edgeY ? b[p.edgeY] : Math.max(b.top, Math.min(b.bottom, p.y)),
+      );
+    };
+    restore();
+    window.addEventListener("resize", restore, { passive: true });
+    window.visualViewport?.addEventListener("resize", restore, { passive: true });
+    window.visualViewport?.addEventListener("scroll", restore, { passive: true });
+    return () => {
+      window.removeEventListener("resize", restore);
+      window.visualViewport?.removeEventListener("resize", restore);
+      window.visualViewport?.removeEventListener("scroll", restore);
+    };
+  }, [showFloating]);
+
   const handlePipPointerUp = (e: React.PointerEvent<HTMLElement>) => {
     const drag = pipDragRef.current;
     const dlg = pipDialogRef.current;
@@ -374,16 +427,35 @@ export function TemplateCallSurface({
     delete dlg.dataset.pipDragging;
     if (e.currentTarget.hasPointerCapture(drag.id)) e.currentTarget.releasePointerCapture(drag.id);
     if (!drag.moved) return;
-    const b = pipBounds();
-    const magnet = 34;
-    const h = drag.leftNow - b.left <= b.right - drag.leftNow ? "left" : "right";
-    const v = drag.topNow - b.top <= b.bottom - drag.topNow ? "top" : "bottom";
-    const edgeX = Math.abs(drag.leftNow - b[h]) <= magnet ? h : null;
-    const edgeY = Math.abs(drag.topNow - b[v]) <= magnet ? v : null;
-    const endX = edgeX ? b[edgeX] : drag.leftNow;
-    const endY = edgeY ? b[edgeY] : drag.topNow;
-    pipPosRef.current = { x: endX, y: endY, edgeX, edgeY };
-    placePip(endX, endY);
+    settlePip(drag.leftNow, drag.topNow, null, null, true);
+  };
+
+  // HC-11: v14 keyboard movement (Arrow keys nudge 16px, Shift+Arrow snaps to edge, Home resets corner)
+  const handlePipGripKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    const dlg = pipDialogRef.current;
+    if (!dlg?.open) return;
+    const moveMap: Record<string, [number, number, "left" | "right" | "top" | "bottom"]> = {
+      ArrowLeft: [-16, 0, "left"],
+      ArrowRight: [16, 0, "right"],
+      ArrowUp: [0, -16, "top"],
+      ArrowDown: [0, 16, "bottom"],
+    };
+    if (e.key === "Home") {
+      e.preventDefault();
+      pipPosRef.current = null;
+      delete dlg.dataset.pipPlaced;
+      dlg.style.removeProperty("--pip-x");
+      dlg.style.removeProperty("--pip-y");
+      return;
+    }
+    const move = moveMap[e.key];
+    if (!move) return;
+    e.preventDefault();
+    const [dx, dy, edge] = move;
+    const box = dlg.getBoundingClientRect();
+    const curEdgeX = dx ? (e.shiftKey ? (edge as "left" | "right") : null) : (pipPosRef.current?.edgeX ?? null);
+    const curEdgeY = dy ? (e.shiftKey ? (edge as "top" | "bottom") : null) : (pipPosRef.current?.edgeY ?? null);
+    settlePip(box.left + dx, box.top + dy, curEdgeX, curEdgeY, false);
   };
 
   const formatClock = (s: number) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
@@ -523,7 +595,8 @@ export function TemplateCallSurface({
             className="pip-grip"
             id="pip-grip"
             aria-label="Переместить окно звонка"
-            title="Перетащить окно"
+            title="Перетащить окно. Стрелки перемещают, Shift + стрелка прикрепляет к краю, Home сбрасывает"
+            onKeyDown={handlePipGripKeyDown}
           >
             <TIcon id="call-pip-grip-icon" />
           </button>
