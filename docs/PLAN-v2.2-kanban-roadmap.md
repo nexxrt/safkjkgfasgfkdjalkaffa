@@ -20,14 +20,14 @@
   - `deploy/docker-compose.yml`, `.env.example`, `deploy/README.md`: Add `extra_hosts` & document `SFU_UDP_PORT` / `SFU_TURN_HOST`.
   - Verified: full Go `-race` suite (incl. new `sfu_transport_test.go`, `voice_reconnect_test.go`, updated `sfu_ice_test.go`), Web typecheck + 197 Vitest + 15 E2EE security tests + prod build, live 2-browser Edge SFU plain + Mute/Deafen + SFU Media E2EE v4 (6.5s+ post-grace) audible 440Hz/880Hz FFT E2E.
 
-## PR 2 — `fix/v2.2-p2p-call-scenarios-and-e2ee-accept` (READY FOR PR)
+## PR 2 — `fix/v2.2-p2p-call-scenarios-and-e2ee-accept` (MERGED — PR #62 @ `cf4efdb`)
 - [x] `300a5cb3`: Route P2P call-ended system notification (`📞CALL:::`) strictly to the peer DM channel via `POST /api/channels/dm` (never `#general`).
 - [x] `4a54cb7a`: Offer one-click accept (`"Принять (включить E2EE)"`) with automatic Media E2EE v4 enablement when receiving an encrypted call while local `mediaE2EE=false` (when browser supports Encoded Transform).
 - [x] `280da1f5`: Proper 2nd incoming call handling while already in a P2P call (accept switches cleanly; reject keeps current call alive; removed silent `extraPeersRef` auto-merge and cross-call E2EE drop), multi-step ICE/connectionstate reconnect + one-click reconnect banner on drop, and duplicate same-user device eviction in both SFU (`RemoveUserInRoomExcept` + `voice.evicted` across rooms) and P2P (`call.claimed` + `to_device_id` pinning + `answered_elsewhere`).
 
-## PR 3 — `feat/v2.2-active-call-hud-settings-and-hideable-pip` (PENDING)
-- [ ] `aab75257`: Uncropped video/screenshare (`object-fit: contain`), responsive SFU video grid, keep local cam visible alongside remote video, multi-stream P2P video, live telemetry HUD (RTT, packet loss, bitrate, FPS, resolution, codec) for broadcaster & viewers, in-call settings popover (devices, quality, per-stream volume), and P2P local/remote speaking indicators.
-- [ ] `8fc82acd`: Hideable PiP active call collapsed to a top status bar pill (persists hidden state across chat switches; click jumps back to call chat; keeps audio alive).
+## PR 3 — `feat/v2.2-active-call-hud-settings-and-hideable-pip` (READY FOR PR)
+- [x] `aab75257`: Uncropped video/screenshare (`object-fit: contain` + `#121216` stage), responsive SFU video tiles (`has-video` 16:9), keep local cam visible alongside remote video/screenshare, multi-stream P2P video tiles, live telemetry HUD (RTT, packet loss, outbound/inbound bitrate, FPS, resolution, codec) visible to both broadcasters & viewers, inline in-call settings popover (mic/cam/speaker devices, screen/cam resolution, FPS, bitrate, per-stream volume), and P2P local & remote speaking indicators.
+- [x] `8fc82acd`: Hideable PiP active call collapsed into a persistent top status bar (`#call-hidden-bar` with speaking pulse, timer, E2EE, click-to-jump to call chat, mute, hangup, expand PIP); stays hidden across chat switches without popping back open; keeps remote audio alive.
 
 ## PR 4 — `feat/v2.2-chat-ux-files-presence-and-dnd` (PENDING)
 - [ ] `77b81f6b`: Instant scroll positioning on channel/DM switch (`behavior: "instant"` in `useLayoutEffect`), persisted per-channel scroll position + `data-message-id` anchor + `ResizeObserver`; reorder sidebar sections to Text → Voice → DMs.

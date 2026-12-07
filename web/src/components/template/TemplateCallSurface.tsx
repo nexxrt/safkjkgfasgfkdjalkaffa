@@ -10,6 +10,7 @@ import type {
   IncomingCallState,
   StreamStatsState,
 } from "@/hooks/useCallManager";
+import type { ClientSettings } from "@/components/SettingsModal";
 import type { P2PTransferState } from "@/hooks/useP2PFileTransfer";
 import { soundManager } from "@/lib/sound";
 import { TemplateAvatar, memberDisplayName } from "./TemplateAvatar";
@@ -44,7 +45,8 @@ function StreamVideo({
       style={{
         width: "100%",
         height: "100%",
-        objectFit: "cover",
+        objectFit: "contain",
+        background: "#121216",
         borderRadius: "8px",
         transform: mirror ? "scaleX(-1)" : undefined,
         cursor: onClick ? "zoom-in" : undefined,
@@ -161,6 +163,8 @@ export interface TemplateCallSurfaceProps {
   mediaE2eeActive: boolean;
   micOn: boolean;
   deafened: boolean;
+  localSpeaking?: boolean;
+  remoteSpeaking?: boolean;
   camOn: boolean;
   screenOn: boolean;
   localStream: MediaStream | null;
@@ -168,12 +172,25 @@ export interface TemplateCallSurfaceProps {
   remoteStreams: { id: string; stream: MediaStream }[];
   remoteStreamMeta: Record<string, { userId: string; deviceId: string; kind?: string }>;
   streamAudioPrefs: Record<string, { volume: number; muted: boolean }>;
+  setStreamAudioPrefs?: React.Dispatch<React.SetStateAction<Record<string, { volume: number; muted: boolean }>>>;
   streamStats: StreamStatsState;
   packetLossPct: number;
   audioDiagnostics?: CallAudioDiagnostics;
   audioOutputId?: string;
   inlineDock: boolean;
   detached: boolean;
+  pipHidden?: boolean;
+  onHidePip?: () => void;
+  onShowPip?: () => void;
+  onReturnFromHiddenBar?: () => void;
+  showStreamSettings?: boolean;
+  setShowStreamSettings?: React.Dispatch<React.SetStateAction<boolean>>;
+  callInputDevices?: MediaDeviceInfo[];
+  callDeviceError?: string | null;
+  clientSettings?: ClientSettings;
+  onUpdateClientSettings?: (next: ClientSettings) => void;
+  onChangeCallInputDevice?: (kind: "audioinput" | "videoinput", deviceId: string) => void;
+  onApplyLiveCallSettings?: (next?: ClientSettings) => void;
   onToggleDetached: () => void;
   onReturnToChat: () => void;
   onToggleMic: () => void;
@@ -218,6 +235,8 @@ export function TemplateCallSurface({
   mediaE2eeActive,
   micOn,
   deafened,
+  localSpeaking = false,
+  remoteSpeaking = false,
   camOn,
   screenOn,
   localStream,
@@ -225,12 +244,25 @@ export function TemplateCallSurface({
   remoteStreams,
   remoteStreamMeta,
   streamAudioPrefs,
+  setStreamAudioPrefs,
   streamStats,
   packetLossPct,
   audioDiagnostics,
   audioOutputId,
   inlineDock,
   detached,
+  pipHidden = false,
+  onHidePip,
+  onShowPip,
+  onReturnFromHiddenBar,
+  showStreamSettings = false,
+  setShowStreamSettings,
+  callInputDevices = [],
+  callDeviceError = null,
+  clientSettings,
+  onUpdateClientSettings,
+  onChangeCallInputDevice,
+  onApplyLiveCallSettings,
   onToggleDetached,
   onReturnToChat,
   onToggleMic,
@@ -260,6 +292,8 @@ export function TemplateCallSurface({
 }: TemplateCallSurfaceProps) {
   const [elapsedSec, setElapsedSec] = useState(0);
   const [transferOpen, setTransferOpen] = useState(false);
+  const [telemetryOpen, setTelemetryOpen] = useState(false);
+  const [localSettingsOpen, setLocalSettingsOpen] = useState(false);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [selectedRecipientDeviceId, setSelectedRecipientDeviceId] = useState<string>("");
   const [sendingGroupFiles, setSendingGroupFiles] = useState(false);
@@ -314,7 +348,14 @@ export function TemplateCallSurface({
   const isActive = callStatus === "calling" || callStatus === "connected";
   const isVoiceRoom = Boolean(activeVoiceChannelId);
   const showInline = isActive && inlineDock && !detached;
-  const showFloating = isActive && (!inlineDock || detached);
+  const wouldFloat = isActive && (!inlineDock || detached);
+  const showFloating = wouldFloat && !pipHidden;
+  const showHiddenBar = wouldFloat && pipHidden;
+  const settingsPopoverOpen = setShowStreamSettings ? showStreamSettings : localSettingsOpen;
+  const toggleSettingsPopover = () => {
+    if (setShowStreamSettings) setShowStreamSettings((prev) => !prev);
+    else setLocalSettingsOpen((prev) => !prev);
+  };
 
   useEffect(() => {
     if (!callConnectedAt || callStatus !== "connected") {
@@ -496,8 +537,31 @@ export function TemplateCallSurface({
   };
 
   const formatClock = (s: number) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
-  const hasRemoteVideo = remoteStreams.some((r) => r.stream.getVideoTracks().some((t) => t.readyState === "live"));
-  const hasAnyVideo = camOn || hasRemoteVideo;
+  const remoteVideoStreams = remoteStreams.filter((r) => r.stream.getVideoTracks().some((t) => t.readyState === "live"));
+  const hasRemoteVideo = remoteVideoStreams.length > 0;
+  const hasAnyVideo = camOn || screenOn || hasRemoteVideo;
+  const showTelemetryHud = callStatus === "connected" && (telemetryOpen || hasAnyVideo);
+  const anySpeaking = isVoiceRoom
+    ? localSpeaking || voiceParticipants.some((p) => p.speaking)
+    : localSpeaking || remoteSpeaking;
+
+  const formatRate = (mbpsStr: string) => {
+    const val = Number(mbpsStr);
+    if (!Number.isFinite(val) || val <= 0) return "0 кбит/с";
+    if (val < 1) return `${Math.round(val * 1000)} кбит/с`;
+    return `${val.toFixed(1)} Мбит/с`;
+  };
+
+  const applyCallQualityChange = (patch: Partial<ClientSettings>) => {
+    if (!clientSettings || !onUpdateClientSettings) return;
+    const next: ClientSettings = { ...clientSettings, ...patch };
+    onUpdateClientSettings(next);
+    onApplyLiveCallSettings?.(next);
+  };
+
+  const audioInputDevices = callInputDevices.filter((d) => d.kind === "audioinput");
+  const videoInputDevices = callInputDevices.filter((d) => d.kind === "videoinput");
+  const audioOutputDevices = callInputDevices.filter((d) => d.kind === "audiooutput");
 
   const callTitle = isVoiceRoom
     ? voiceChannel?.name || "Голосовой канал"
@@ -620,6 +684,30 @@ export function TemplateCallSurface({
           <button
             type="button"
             className="x call-dock-toggle"
+            id="call-stats-toggle"
+            aria-label="Служебная статистика звонка"
+            aria-pressed={showTelemetryHud}
+            title={showTelemetryHud ? "Скрыть статистику" : "Показать статистику (пинг, потери, битрейт, FPS)"}
+            onClick={() => setTelemetryOpen((prev) => !prev)}
+            style={showTelemetryHud ? { background: "rgba(255,255,255,0.14)", color: "var(--ink)" } : undefined}
+          >
+            <TIcon id="activity" />
+          </button>
+          {showFloating && onHidePip && (
+            <button
+              type="button"
+              className="x call-dock-toggle"
+              id="call-pip-hide"
+              aria-label="Скрыть PIP в верхнюю панель"
+              title="Скрыть PIP в верхнюю панель"
+              onClick={onHidePip}
+            >
+              <TIcon id="minus" />
+            </button>
+          )}
+          <button
+            type="button"
+            className="x call-dock-toggle"
             id="call-dock-toggle"
             aria-label={showInline ? "Открепить звонок" : "Вернуть звонок в чат"}
             title={showInline ? "Открепить звонок" : "Вернуть звонок в чат"}
@@ -648,29 +736,49 @@ export function TemplateCallSurface({
           data-screen={String(screenOn || hasRemoteVideo)}
           data-group={String(isVoiceRoom)}
         >
-          {/* Direct 1-on-1 P2P tile */}
-          {!isVoiceRoom && (
-            <div className="call-tile" id="call-person-tile">
-              {remoteStreams.find((r) => r.stream.getVideoTracks().length > 0) ? (
-                <StreamVideo
-                  stream={remoteStreams.find((r) => r.stream.getVideoTracks().length > 0)!.stream}
-                  onClick={() =>
-                    onFullscreenStream(remoteStreams.find((r) => r.stream.getVideoTracks().length > 0)!.stream)
-                  }
-                />
-              ) : (
-                <>
-                  <div className="call-portrait" id="demo-call-avatar">
-                    <TemplateAvatar member={peerMember} className="dm-avatar" />
-                  </div>
-                  <strong className="call-label" id="demo-call-person">
-                    {memberDisplayName(peerMember, "Собеседник")}
-                  </strong>
-                  <small id="call-peer-caption">
-                    {callTopology === "sfu" ? "SFU" : "Прямое P2P соединение"}
-                  </small>
-                </>
-              )}
+          {/* Direct 1-on-1 P2P tiles (supports multiple simultaneous remote video streams + speaking rings) */}
+          {!isVoiceRoom && remoteVideoStreams.length > 0 &&
+            remoteVideoStreams.map((rs, idx) => (
+              <div
+                key={`p2p-vid-${rs.id}`}
+                className={`call-tile${remoteSpeaking ? " is-speaking" : ""}`}
+                id={idx === 0 ? "call-person-tile" : undefined}
+              >
+                <div className="call-video-frame">
+                  <StreamVideo stream={rs.stream} onClick={() => onFullscreenStream(rs.stream)} />
+                </div>
+                <strong className="call-label" id={idx === 0 ? "demo-call-person" : undefined}>
+                  {memberDisplayName(peerMember, "Собеседник")}
+                  {remoteVideoStreams.length > 1 ? ` · Поток ${idx + 1}` : ""}
+                  {remoteSpeaking ? " · говорит" : ""}
+                </strong>
+              </div>
+            ))}
+          {!isVoiceRoom && remoteVideoStreams.length === 0 && (
+            <div className={`call-tile${remoteSpeaking ? " is-speaking" : ""}`} id="call-person-tile">
+              <div className="call-portrait" id="demo-call-avatar">
+                <TemplateAvatar member={peerMember} className="dm-avatar" speaking={remoteSpeaking} />
+              </div>
+              <strong className="call-label" id="demo-call-person">
+                {memberDisplayName(peerMember, "Собеседник")}
+              </strong>
+              <small id="call-peer-caption">
+                {remoteSpeaking
+                  ? "Говорит…"
+                  : callTopology === "sfu"
+                    ? "SFU"
+                    : "Прямое P2P соединение"}
+              </small>
+              <div
+                id="call-p2p-self-indicator"
+                className={`call-self-chip${localSpeaking ? " is-speaking" : ""}`}
+                data-speaking={String(localSpeaking)}
+              >
+                <TemplateAvatar member={selfMember} className="voice-avatar" speaking={localSpeaking} />
+                <span>
+                  {!micOn ? "Вы · микр. выкл" : localSpeaking ? "Вы · говорите" : "Вы · микрофон вкл"}
+                </span>
+              </div>
             </div>
           )}
 
@@ -687,25 +795,26 @@ export function TemplateCallSurface({
                       return matchesUser && r.stream.getVideoTracks().some((t) => t.readyState === "live");
                     })
                   : null;
+                const participantSpeaking = isSelf ? localSpeaking || p.speaking : p.speaking;
                 return (
                   <div
                     key={p.device_id}
-                    className="call-group-member"
+                    className={`call-group-member${matchingVideo ? " has-video" : ""}`}
                     style={
-                      p.speaking
+                      participantSpeaking
                         ? { boxShadow: "inset 0 0 0 1.5px #4cc38a" }
                         : undefined
                     }
                   >
                     {matchingVideo ? (
-                      <div style={{ width: "100%", height: "86px", overflow: "hidden", borderRadius: "6px" }}>
+                      <div className="call-group-video">
                         <StreamVideo
                           stream={matchingVideo.stream}
                           onClick={() => onFullscreenStream(matchingVideo.stream)}
                         />
                       </div>
                     ) : (
-                      <TemplateAvatar member={mem} className="voice-avatar" speaking={p.speaking} />
+                      <TemplateAvatar member={mem} className="voice-avatar" speaking={participantSpeaking} />
                     )}
                     <span>
                       {memberDisplayName(mem, p.user_id.slice(0, 8))}
@@ -720,31 +829,291 @@ export function TemplateCallSurface({
                 );
               })}
               {voiceParticipants.length === 0 && (
-                <div className="call-group-member">
-                  <TemplateAvatar member={selfMember} className="voice-avatar" />
+                <div
+                  className="call-group-member"
+                  style={localSpeaking ? { boxShadow: "inset 0 0 0 1.5px #4cc38a" } : undefined}
+                >
+                  <TemplateAvatar member={selfMember} className="voice-avatar" speaking={localSpeaking} />
                   <span>{memberDisplayName(selfMember, "Вы")} (Вы)</span>
                 </div>
               )}
             </div>
           )}
 
-          {/* Local Camera Tile */}
+          {/* Local Camera Tile (kept visible alongside remote video / screenshare) */}
           {camOn && localStream && localStream.getVideoTracks().length > 0 && (
-            <div className="call-tile" id="call-local">
-              <StreamVideo stream={localStream} muted mirror onClick={() => onFullscreenStream(localStream)} />
-              <strong className="call-label">Вы</strong>
+            <div className={`call-tile${localSpeaking ? " is-speaking" : ""}`} id="call-local">
+              <div className="call-video-frame">
+                <StreamVideo stream={localStream} muted mirror onClick={() => onFullscreenStream(localStream)} />
+              </div>
+              <strong className="call-label">{localSpeaking ? "Вы · говорите" : "Вы"}</strong>
             </div>
           )}
 
-          {/* Screen Share Tile (local or remote video screen) */}
+          {/* Screen Share Tile */}
           {screenOn && screenStream && (
             <div className="call-tile call-screen-tile" id="call-screen">
-              <StreamVideo stream={screenStream} muted onClick={() => onFullscreenStream(screenStream)} />
+              <div className="call-video-frame">
+                <StreamVideo stream={screenStream} muted onClick={() => onFullscreenStream(screenStream)} />
+              </div>
               <strong className="call-label">Ваш экран</strong>
               <small>Нажмите для полноэкранного режима</small>
             </div>
           )}
         </div>
+
+        {/* Live Telemetry HUD (visible to both broadcasters and viewers in inline & floating modes) */}
+        {showTelemetryHud && (
+          <div className="call-telemetry-hud" id="call-telemetry-hud" data-testid="call-telemetry-hud">
+            <span className="call-telemetry-item">
+              Пинг: <strong>{streamStats.rttMs !== null ? `${streamStats.rttMs} мс` : "—"}</strong>
+            </span>
+            <span className="call-telemetry-item">
+              Потери: <strong>{packetLossPct}%</strong>
+            </span>
+            <span className="call-telemetry-item">
+              Битрейт:{" "}
+              <strong>
+                ↑{formatRate(streamStats.outBitrateMbps)} / ↓{formatRate(streamStats.inBitrateMbps)}
+              </strong>
+            </span>
+            {(streamStats.outFps > 0 || streamStats.inFps > 0 || hasAnyVideo) && (
+              <span className="call-telemetry-item">
+                FPS: <strong>↑{streamStats.outFps} / ↓{streamStats.inFps}</strong>
+              </span>
+            )}
+            {(streamStats.outRes || streamStats.inRes) && (
+              <span className="call-telemetry-item">
+                Разрешение:{" "}
+                <strong>
+                  {streamStats.outRes ? `↑${streamStats.outRes}` : ""}
+                  {streamStats.outRes && streamStats.inRes ? " · " : ""}
+                  {streamStats.inRes ? `↓${streamStats.inRes}` : ""}
+                </strong>
+              </span>
+            )}
+            {(streamStats.outCodec || streamStats.inCodec) && (
+              <span className="call-telemetry-item">
+                Кодек:{" "}
+                <strong>
+                  {streamStats.outCodec && streamStats.inCodec && streamStats.outCodec !== streamStats.inCodec
+                    ? `${streamStats.outCodec}/${streamStats.inCodec}`
+                    : streamStats.outCodec || streamStats.inCodec}
+                </strong>
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Inline In-Call Settings Popover (devices, quality, per-stream volume) */}
+        {settingsPopoverOpen && (
+          <div className="call-settings-popover" id="call-settings-popover" data-testid="call-settings-popover">
+            <div className="call-settings-popover-head">
+              <span>Настройки звонка</span>
+              <div style={{ display: "flex", gap: "6px" }}>
+                <button
+                  type="button"
+                  className="call-hidden-btn"
+                  onClick={() => {
+                    toggleSettingsPopover();
+                    onOpenStreamSettings();
+                  }}
+                >
+                  Все настройки…
+                </button>
+                <button
+                  type="button"
+                  className="call-hidden-btn"
+                  aria-label="Скрыть настройки звонка"
+                  onClick={toggleSettingsPopover}
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+            {callDeviceError && <div style={{ color: "#f69da1", fontSize: "11px" }}>{callDeviceError}</div>}
+            <div className="call-settings-grid">
+              <div className="call-settings-field">
+                <label htmlFor="call-set-mic">Микрофон</label>
+                <select
+                  id="call-set-mic"
+                  value={clientSettings?.audioInputId || ""}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    if (onChangeCallInputDevice) onChangeCallInputDevice("audioinput", id);
+                    else applyCallQualityChange({ audioInputId: id });
+                  }}
+                >
+                  <option value="">По умолчанию</option>
+                  {audioInputDevices.map((d, idx) => (
+                    <option key={d.deviceId || idx} value={d.deviceId}>
+                      {d.label || `Микрофон ${idx + 1}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="call-settings-field">
+                <label htmlFor="call-set-cam">Камера</label>
+                <select
+                  id="call-set-cam"
+                  value={clientSettings?.videoInputId || ""}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    if (onChangeCallInputDevice) onChangeCallInputDevice("videoinput", id);
+                    else applyCallQualityChange({ videoInputId: id });
+                  }}
+                >
+                  <option value="">По умолчанию</option>
+                  {videoInputDevices.map((d, idx) => (
+                    <option key={d.deviceId || idx} value={d.deviceId}>
+                      {d.label || `Камера ${idx + 1}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {audioOutputDevices.length > 0 && (
+                <div className="call-settings-field">
+                  <label htmlFor="call-set-out">Вывод звука</label>
+                  <select
+                    id="call-set-out"
+                    value={clientSettings?.audioOutputId || ""}
+                    onChange={(e) => applyCallQualityChange({ audioOutputId: e.target.value })}
+                  >
+                    <option value="">По умолчанию</option>
+                    {audioOutputDevices.map((d, idx) => (
+                      <option key={d.deviceId || idx} value={d.deviceId}>
+                        {d.label || `Динамик ${idx + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {clientSettings && (
+                <>
+                  <div className="call-settings-field">
+                    <label htmlFor="call-set-scr-res">Экран: разрешение</label>
+                    <select
+                      id="call-set-scr-res"
+                      value={clientSettings.screenResolution}
+                      onChange={(e) =>
+                        applyCallQualityChange({
+                          screenResolution: e.target.value as ClientSettings["screenResolution"],
+                        })
+                      }
+                    >
+                      <option value="720p">720p</option>
+                      <option value="1080p">1080p</option>
+                      <option value="1440p">1440p</option>
+                      <option value="4k">4K</option>
+                    </select>
+                  </div>
+                  <div className="call-settings-field">
+                    <label htmlFor="call-set-scr-fps">Экран: FPS</label>
+                    <select
+                      id="call-set-scr-fps"
+                      value={clientSettings.screenFps}
+                      onChange={(e) =>
+                        applyCallQualityChange({
+                          screenFps: e.target.value as ClientSettings["screenFps"],
+                        })
+                      }
+                    >
+                      <option value="15">15 fps</option>
+                      <option value="30">30 fps</option>
+                      <option value="60">60 fps</option>
+                      <option value="120">120 fps</option>
+                    </select>
+                  </div>
+                  <div className="call-settings-field">
+                    <label htmlFor="call-set-scr-br">Битрейт видео</label>
+                    <select
+                      id="call-set-scr-br"
+                      value={clientSettings.screenBitrateKbps}
+                      onChange={(e) =>
+                        applyCallQualityChange({
+                          screenBitrateKbps: e.target.value as ClientSettings["screenBitrateKbps"],
+                        })
+                      }
+                    >
+                      <option value="2500">2.5 Мбит/с</option>
+                      <option value="6000">6 Мбит/с</option>
+                      <option value="15000">15 Мбит/с</option>
+                      <option value="30000">30 Мбит/с</option>
+                    </select>
+                  </div>
+                  <div className="call-settings-field">
+                    <label htmlFor="call-set-cam-res">Камера: разрешение</label>
+                    <select
+                      id="call-set-cam-res"
+                      value={clientSettings.cameraResolution}
+                      onChange={(e) =>
+                        applyCallQualityChange({
+                          cameraResolution: e.target.value as ClientSettings["cameraResolution"],
+                        })
+                      }
+                    >
+                      <option value="480p">480p</option>
+                      <option value="720p">720p</option>
+                      <option value="1080p">1080p</option>
+                      <option value="1440p">1440p</option>
+                    </select>
+                  </div>
+                  <div className="call-settings-field">
+                    <label htmlFor="call-set-audio-br">Битрейт аудио</label>
+                    <select
+                      id="call-set-audio-br"
+                      value={clientSettings.audioBitrateKbps}
+                      onChange={(e) =>
+                        applyCallQualityChange({
+                          audioBitrateKbps: e.target.value as ClientSettings["audioBitrateKbps"],
+                        })
+                      }
+                    >
+                      <option value="32">32 кбит/с</option>
+                      <option value="64">64 кбит/с</option>
+                      <option value="128">128 кбит/с</option>
+                      <option value="256">256 кбит/с</option>
+                    </select>
+                  </div>
+                </>
+              )}
+            </div>
+            {remoteStreams.length > 0 && setStreamAudioPrefs && (
+              <div style={{ display: "grid", gap: "5px", borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: "7px" }}>
+                <span style={{ fontSize: "11px", color: "var(--sub)" }}>Громкость собеседников</span>
+                {remoteStreams.map((rs, idx) => {
+                  const meta = remoteStreamMeta[rs.id];
+                  const m = meta?.userId ? members.find((mem) => mem.user_id === meta.userId) : peerMember;
+                  const label = memberDisplayName(m, `Поток ${idx + 1}`);
+                  const pref = streamAudioPrefs[rs.id] || { volume: 1, muted: false };
+                  return (
+                    <div key={`vol-${rs.id}`} className="call-volume-row">
+                      <span style={{ minWidth: "78px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {label}
+                      </span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={Math.round((pref.muted ? 0 : pref.volume) * 100)}
+                        onChange={(e) => {
+                          const v = Number(e.target.value) / 100;
+                          setStreamAudioPrefs((prev) => ({
+                            ...prev,
+                            [rs.id]: { volume: v, muted: v === 0 },
+                          }));
+                        }}
+                      />
+                      <span style={{ width: "32px", textAlign: "right" }}>
+                        {Math.round((pref.muted ? 0 : pref.volume) * 100)}%
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="call-controls" aria-label="Управление звонком">
           <button
@@ -842,9 +1211,11 @@ export function TemplateCallSurface({
           <button
             type="button"
             className="call-action"
+            id="call-settings-toggle"
             aria-label="Параметры звонка"
-            title="Устройства и качество"
-            onClick={onOpenStreamSettings}
+            aria-pressed={settingsPopoverOpen}
+            title="Устройства и качество звонка"
+            onClick={toggleSettingsPopover}
           >
             <span className="call-key">
               <TIcon id="tune" />
@@ -1269,6 +1640,59 @@ export function TemplateCallSurface({
             />
           );
         })}
+
+      {/* Compact persistent top status bar when active call PiP is hidden */}
+      {showHiddenBar && (
+        <div className="call-hidden-bar" id="call-hidden-bar" data-testid="call-hidden-bar" role="region" aria-label="Активный звонок (свёрнут)">
+          <button
+            type="button"
+            className="call-hidden-bar-main"
+            id="call-hidden-bar-jump"
+            title="Перейти в чат звонка"
+            onClick={onReturnFromHiddenBar || onReturnToChat}
+          >
+            <span className={`call-hidden-dot${anySpeaking ? " is-speaking" : ""}`} />
+            <span className="call-hidden-title">
+              {isVoiceRoom ? voiceChannel?.name || "Голосовой канал" : memberDisplayName(peerMember, callTitle)}
+            </span>
+            <span className="call-hidden-meta">
+              {callStatus === "connected" ? formatClock(elapsedSec) : stageLabel}
+              {mediaE2eeActive ? " · E2EE v4" : ""}
+              {streamStats.rttMs !== null ? ` · ${streamStats.rttMs} мс` : ""}
+            </span>
+          </button>
+          <div className="call-hidden-actions">
+            <button
+              type="button"
+              className={`call-hidden-btn${!micOn ? " is-muted" : ""}`}
+              aria-label={micOn ? "Выключить микрофон" : "Включить микрофон"}
+              onClick={onToggleMic}
+            >
+              {micOn ? "Микр." : "Выкл."}
+            </button>
+            {onShowPip && (
+              <button
+                type="button"
+                className="call-hidden-btn"
+                id="call-hidden-bar-expand"
+                aria-label="Показать окно PIP"
+                title="Показать окно PIP"
+                onClick={onShowPip}
+              >
+                PIP
+              </button>
+            )}
+            <button
+              type="button"
+              className="call-hidden-btn is-danger"
+              aria-label={isVoiceRoom ? "Выйти из канала" : "Завершить звонок"}
+              onClick={onFinish}
+            >
+              {isVoiceRoom ? "Выйти" : "Завершить"}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Inline docked call surface (rendered inside stage when showInline) */}
       <section

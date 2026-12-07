@@ -592,6 +592,8 @@ export default function HyperCordPage() {
         voiceNotice={call.voiceNotice}
         micOn={call.micOn}
         deafened={call.deafened}
+        localSpeaking={call.localSpeaking}
+        remoteSpeaking={call.remoteSpeaking}
         camOn={call.camOn}
         screenOn={call.screenOn}
         localStream={call.localStream}
@@ -599,9 +601,19 @@ export default function HyperCordPage() {
         remoteStreams={call.remoteStreams}
         remoteStreamMeta={call.remoteStreamMeta}
         streamAudioPrefs={call.streamAudioPrefs}
+        setStreamAudioPrefs={call.setStreamAudioPrefs}
         streamStats={call.streamStats}
         packetLossPct={call.packetLossPct}
         audioDiagnostics={call.audioDiagnostics}
+        showStreamSettings={call.showStreamSettings}
+        setShowStreamSettings={call.setShowStreamSettings}
+        callInputDevices={call.callInputDevices}
+        callDeviceError={call.callDeviceError}
+        onChangeCallInputDevice={(kind, deviceId) => void call.changeCallInputDevice(kind, deviceId)}
+        onApplyLiveCallSettings={(next) => {
+          const prev = clientSettingsRef.current;
+          void call.applyLiveCallSettings(prev, next || prev);
+        }}
         peerUserId={call.peerUserIdRef.current}
         incomingCall={call.incomingCall}
         disconnectedCallPeer={call.disconnectedCallPeer}

@@ -180,6 +180,8 @@ export interface TemplateWorkspaceProps {
   voiceNotice: string | null;
   micOn: boolean;
   deafened: boolean;
+  localSpeaking?: boolean;
+  remoteSpeaking?: boolean;
   camOn: boolean;
   screenOn: boolean;
   localStream: MediaStream | null;
@@ -187,9 +189,16 @@ export interface TemplateWorkspaceProps {
   remoteStreams: { id: string; stream: MediaStream }[];
   remoteStreamMeta: Record<string, { userId: string; deviceId: string; kind?: string }>;
   streamAudioPrefs: Record<string, { volume: number; muted: boolean }>;
+  setStreamAudioPrefs?: React.Dispatch<React.SetStateAction<Record<string, { volume: number; muted: boolean }>>>;
   streamStats: StreamStatsState;
   packetLossPct: number;
   audioDiagnostics?: CallAudioDiagnostics;
+  showStreamSettings?: boolean;
+  setShowStreamSettings?: React.Dispatch<React.SetStateAction<boolean>>;
+  callInputDevices?: MediaDeviceInfo[];
+  callDeviceError?: string | null;
+  onChangeCallInputDevice?: (kind: "audioinput" | "videoinput", deviceId: string) => void;
+  onApplyLiveCallSettings?: (next?: ClientSettings) => void;
   peerUserId: string | null;
   incomingCall: IncomingCallState | null;
   disconnectedCallPeer?: DisconnectedCallPeer | null;
@@ -330,6 +339,8 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     voiceNotice,
     micOn,
     deafened,
+    localSpeaking = false,
+    remoteSpeaking = false,
     camOn,
     screenOn,
     localStream,
@@ -337,9 +348,16 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     remoteStreams,
     remoteStreamMeta,
     streamAudioPrefs,
+    setStreamAudioPrefs,
     streamStats,
     packetLossPct,
     audioDiagnostics,
+    showStreamSettings = false,
+    setShowStreamSettings,
+    callInputDevices = [],
+    callDeviceError = null,
+    onChangeCallInputDevice,
+    onApplyLiveCallSettings,
     peerUserId,
     incomingCall,
     disconnectedCallPeer = null,
@@ -450,6 +468,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
   const [functionsPopupOpen, setFunctionsPopupOpen] = useState(false);
   const [emojiPopupOpen, setEmojiPopupOpen] = useState(false);
   const [callDetached, setCallDetached] = useState(false);
+  const [callPipHidden, setCallPipHidden] = useState(false);
   const [noticeText, setNoticeText] = useState<string | null>(null);
   const [composerState, setComposerState] = useState<ChannelComposerState>(EMPTY_CHANNEL_COMPOSER_STATE);
   const [dragOverExternal, setDragOverExternal] = useState(false);
@@ -815,6 +834,14 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     isCallActive &&
     ((activeVoiceChannelId && activeChannelId === activeVoiceChannelId) || isDmCallOnActivePeer);
   const callInlineActive = isCallActive && callMatchesActiveView && !callDetached;
+
+  // Reset PiP detach/hidden flags ONLY when the call actually ends — never when switching chats!
+  useEffect(() => {
+    if (!isCallActive) {
+      setCallDetached(false);
+      setCallPipHidden(false);
+    }
+  }, [isCallActive]);
 
   // HC-11: Auto-collapse DM card whenever a DM call starts; restore previous dmCardCollapsed when call ends
   const prevDmCallActiveRef = useRef(false);
@@ -2227,6 +2254,8 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             mediaE2eeActive={mediaE2eeActive}
             micOn={micOn}
             deafened={deafened}
+            localSpeaking={localSpeaking}
+            remoteSpeaking={remoteSpeaking}
             camOn={camOn}
             screenOn={screenOn}
             localStream={localStream}
@@ -2234,15 +2263,37 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             remoteStreams={remoteStreams}
             remoteStreamMeta={remoteStreamMeta}
             streamAudioPrefs={streamAudioPrefs}
+            setStreamAudioPrefs={setStreamAudioPrefs}
             streamStats={streamStats}
             packetLossPct={packetLossPct}
             audioDiagnostics={audioDiagnostics}
             audioOutputId={clientSettings.audioOutputId}
             inlineDock={Boolean(callMatchesActiveView)}
             detached={callDetached}
-            onToggleDetached={() => setCallDetached(true)}
+            pipHidden={callPipHidden}
+            onHidePip={() => setCallPipHidden(true)}
+            onShowPip={() => setCallPipHidden(false)}
+            onReturnFromHiddenBar={() => {
+              setCallDetached(false);
+              setCallPipHidden(false);
+              if (activeVoiceChannelId) onSelectChannel(activeVoiceChannelId);
+              else if (peerUserId) void onOpenOrCreateDM(peerUserId);
+            }}
+            showStreamSettings={showStreamSettings}
+            setShowStreamSettings={setShowStreamSettings}
+            callInputDevices={callInputDevices}
+            callDeviceError={callDeviceError}
+            clientSettings={clientSettings}
+            onUpdateClientSettings={onUpdateClientSettings}
+            onChangeCallInputDevice={onChangeCallInputDevice}
+            onApplyLiveCallSettings={onApplyLiveCallSettings}
+            onToggleDetached={() => {
+              setCallPipHidden(false);
+              setCallDetached(true);
+            }}
             onReturnToChat={() => {
               setCallDetached(false);
+              setCallPipHidden(false);
               if (activeVoiceChannelId) onSelectChannel(activeVoiceChannelId);
               else if (peerUserId) void onOpenOrCreateDM(peerUserId);
             }}

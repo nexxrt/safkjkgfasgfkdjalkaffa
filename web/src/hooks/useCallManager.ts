@@ -239,6 +239,8 @@ export function useCallManager({
   const [voiceRooms, setVoiceRooms] = useState<VoiceRoomsMap>({});
   const [activeVoiceChannelId, setActiveVoiceChannelId] = useState<string | null>(null);
   const [deafened, setDeafenedState] = useState(false);
+  const [localSpeaking, setLocalSpeaking] = useState(false);
+  const [remoteSpeaking, setRemoteSpeaking] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const [remoteStreamMeta, setRemoteStreamMeta] = useState<
     Record<string, { userId: string; deviceId: string; kind?: string }>
@@ -348,7 +350,10 @@ export function useCallManager({
         const devices = await mediaDevices.enumerateDevices();
         if (active) {
           setCallInputDevices(
-            devices.filter((device) => device.kind === "audioinput" || device.kind === "videoinput"),
+            devices.filter(
+              (device) =>
+                device.kind === "audioinput" || device.kind === "videoinput" || device.kind === "audiooutput",
+            ),
           );
           setCallDeviceError(null);
         }
@@ -467,6 +472,8 @@ export function useCallManager({
         let outCodec = "";
         let inCodec = "";
         let encoder = "";
+        let outAudioCodec = "";
+        let inAudioCodec = "";
         let lostTotal = 0;
         let rxTotal = 0;
         let rttMs: number | null = null;
@@ -479,18 +486,28 @@ export function useCallManager({
           }
           if (rep.type === "outbound-rtp" && rep.kind === "audio") {
             outAudioPkts += Math.max(0, Number(rep.packetsSent || 0));
+            outBytes += Math.max(0, Number(rep.bytesSent || 0));
+            if (rep.codecId && !outAudioCodec) {
+              const c = stats.get(rep.codecId);
+              if (c?.mimeType) outAudioCodec = String(c.mimeType).replace("audio/", "");
+            }
           } else if (rep.type === "inbound-rtp" && rep.kind === "audio") {
             inAudioPkts += Math.max(0, Number(rep.packetsReceived || 0));
             inAudioBytes += Math.max(0, Number(rep.bytesReceived || 0));
+            inBytes += Math.max(0, Number(rep.bytesReceived || 0));
             if (typeof rep.audioLevel === "number" && rep.audioLevel > maxRemoteAudioLevel) {
               maxRemoteAudioLevel = rep.audioLevel;
             }
+            if (rep.codecId && !inAudioCodec) {
+              const c = stats.get(rep.codecId);
+              if (c?.mimeType) inAudioCodec = String(c.mimeType).replace("audio/", "");
+            }
           } else if (rep.type === "outbound-rtp" && rep.kind === "video") {
+            outBytes += Math.max(0, Number(rep.bytesSent || 0));
             const mediaSrc = rep.mediaSourceId ? stats.get(rep.mediaSourceId) : null;
             const isScr = !scrTrackId || !mediaSrc || mediaSrc.trackIdentifier === scrTrackId;
             if (isScr) {
               outFrames += Number(rep.framesEncoded || 0);
-              outBytes += Number(rep.bytesSent || 0);
               if (typeof rep.framesPerSecond === "number") outFpsFallback = Math.round(rep.framesPerSecond);
               if (rep.frameWidth && rep.frameHeight) outRes = `${rep.frameWidth}x${rep.frameHeight}`;
               if (rep.encoderImplementation) encoder = String(rep.encoderImplementation);
@@ -501,7 +518,7 @@ export function useCallManager({
             }
           } else if (rep.type === "inbound-rtp" && rep.kind === "video") {
             inFrames += Number(rep.framesDecoded || 0);
-            inBytes += Number(rep.bytesReceived || 0);
+            inBytes += Math.max(0, Number(rep.bytesReceived || 0));
             if (typeof rep.framesPerSecond === "number") inFpsFallback = Math.round(rep.framesPerSecond);
             if (rep.frameWidth && rep.frameHeight) inRes = `${rep.frameWidth}x${rep.frameHeight}`;
             if (rep.codecId) {
@@ -516,6 +533,8 @@ export function useCallManager({
             rttMs = Math.round(rep.currentRoundTripTime * 1000);
           }
         });
+        if (!outCodec && outAudioCodec) outCodec = outAudioCodec;
+        if (!inCodec && inAudioCodec) inCodec = inAudioCodec;
 
         const localAudioTracks = localStreamRef.current?.getAudioTracks() || [];
         const liveLocalAudio = localAudioTracks.find((t) => t.readyState === "live");
@@ -552,8 +571,14 @@ export function useCallManager({
             const dInB = inBytes - prevRtpRef.current.inBytes;
             if (dOutF >= 0) outFps = Math.round(dOutF / dt);
             if (dInF >= 0) inFps = Math.round(dInF / dt);
-            if (dOutB >= 0) outBitrateMbps = ((dOutB * 8) / dt / 1_000_000).toFixed(1);
-            if (dInB >= 0) inBitrateMbps = ((dInB * 8) / dt / 1_000_000).toFixed(1);
+            if (dOutB >= 0) {
+              const mbps = (dOutB * 8) / dt / 1_000_000;
+              outBitrateMbps = mbps >= 1 ? mbps.toFixed(1) : mbps.toFixed(2);
+            }
+            if (dInB >= 0) {
+              const mbps = (dInB * 8) / dt / 1_000_000;
+              inBitrateMbps = mbps >= 1 ? mbps.toFixed(1) : mbps.toFixed(2);
+            }
           }
         }
         prevRtpRef.current = { ts: now, outFrames, inFrames, outBytes, inBytes };
@@ -665,6 +690,8 @@ export function useCallManager({
       fileP2PTargetRef.current = null;
       fileP2PPendingIceRef.current = {};
       localSpeakingRef.current = false;
+      setLocalSpeaking(false);
+      setRemoteSpeaking(false);
       deafenedRef.current = false;
       setDeafenedState(false);
       setRemoteStreamMeta({});
@@ -2782,9 +2809,13 @@ export function useCallManager({
     };
   }, [callStatus, clientSettingsRef, setMicOn]);
 
-  // Local speaking activity detector (WebAudio AnalyserNode) for Discord-style voice rooms.
+  // Local speaking activity detector (WebAudio AnalyserNode) for both SFU voice rooms AND direct P2P calls.
   useEffect(() => {
-    if (!activeVoiceChannelId || !localStream) return;
+    if ((!activeVoiceChannelId && callStatus !== "connected") || !localStream) {
+      localSpeakingRef.current = false;
+      setLocalSpeaking(false);
+      return;
+    }
     const audioTracks = localStream.getAudioTracks();
     if (audioTracks.length === 0) return;
     const AC =
@@ -2808,7 +2839,10 @@ export function useCallManager({
         if (!micOnRef.current || deafenedRef.current) {
           if (localSpeakingRef.current) {
             localSpeakingRef.current = false;
-            syncVoiceState({ speaking: false });
+            setLocalSpeaking(false);
+            if (activeVoiceChannelIdRef.current) {
+              syncVoiceState({ speaking: false });
+            }
           }
           return;
         }
@@ -2820,13 +2854,16 @@ export function useCallManager({
         }
         const rms = Math.sqrt(sumSq / data.length);
         const now = Date.now();
-        if (rms > 0.035) {
+        if (rms > 0.03) {
           holdUntil = now + 450;
         }
         const nextSpeaking = now < holdUntil;
         if (nextSpeaking !== localSpeakingRef.current) {
           localSpeakingRef.current = nextSpeaking;
-          syncVoiceState({ speaking: nextSpeaking });
+          setLocalSpeaking(nextSpeaking);
+          if (activeVoiceChannelIdRef.current) {
+            syncVoiceState({ speaking: nextSpeaking });
+          }
         }
       }, 150);
     } catch {}
@@ -2837,8 +2874,74 @@ export function useCallManager({
       if (localSpeakingRef.current) {
         localSpeakingRef.current = false;
       }
+      setLocalSpeaking(false);
     };
-  }, [activeVoiceChannelId, localStream, syncVoiceState]);
+  }, [activeVoiceChannelId, callStatus, localStream, syncVoiceState]);
+
+  // Remote speaking activity detector for direct 1-on-1 P2P calls (WebAudio AnalyserNode + RTP audioLevel fallback).
+  useEffect(() => {
+    if (callStatus !== "connected" || activeVoiceChannelId || remoteStreams.length === 0) {
+      setRemoteSpeaking(false);
+      return;
+    }
+    const audioTrack = remoteStreams
+      .flatMap((r) => r.stream.getAudioTracks())
+      .find((t) => t.readyState === "live");
+    if (!audioTrack) {
+      setRemoteSpeaking(false);
+      return;
+    }
+    const AC =
+      typeof window !== "undefined"
+        ? window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+        : null;
+    if (!AC) return;
+
+    let ctx: AudioContext | null = null;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let lastState = false;
+    try {
+      ctx = new AC();
+      const src = ctx.createMediaStreamSource(new MediaStream([audioTrack]));
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      let holdUntil = 0;
+
+      timer = setInterval(() => {
+        if (deafenedRef.current) {
+          if (lastState) {
+            lastState = false;
+            setRemoteSpeaking(false);
+          }
+          return;
+        }
+        analyser.getByteTimeDomainData(data);
+        let sumSq = 0;
+        for (let i = 0; i < data.length; i++) {
+          const norm = (data[i] - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / data.length);
+        const now = Date.now();
+        if (rms > 0.025 || audioDiagnosticsRef.current.remoteAudioLevel > 0.025) {
+          holdUntil = now + 450;
+        }
+        const nextSpeaking = now < holdUntil;
+        if (nextSpeaking !== lastState) {
+          lastState = nextSpeaking;
+          setRemoteSpeaking(nextSpeaking);
+        }
+      }, 150);
+    } catch {}
+
+    return () => {
+      if (timer) clearInterval(timer);
+      if (ctx) ctx.close().catch(() => {});
+      setRemoteSpeaking(false);
+    };
+  }, [activeVoiceChannelId, callStatus, remoteStreams]);
 
   const applyDynamicVoiceMediaKey = useCallback((rawKey: Uint8Array, revokeOldKeys: boolean, epoch = 0) => {
     if (!mediaE2EEForCallRef.current || rawKey.byteLength !== 32) return;
@@ -3379,6 +3482,8 @@ export function useCallManager({
     voiceRooms,
     activeVoiceChannelId,
     deafened,
+    localSpeaking,
+    remoteSpeaking,
     voiceNotice,
     remoteStreamMeta,
     pttActive,

@@ -1151,8 +1151,80 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 }
 :scope .call-screen-demo i{display:block;border-radius:2px;background:#24242a}
 :scope .call-screen-demo i+i{background:linear-gradient(0deg,#23232a 8%,#373742 8% 17%,#25252c 17% 44%,#35353f 44% 49%,#292930 49%)}
-:scope .call-media[data-screen=true]{grid-template-columns:1fr minmax(0,1.3fr)}
-:scope .call-media[data-screen=true] #call-local{display:none}
+:scope .call-media[data-screen=true]{grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
+:scope .call-media[data-screen=true] .call-screen-tile{grid-column:1 / -1;min-height:190px}
+:scope .call-tile.is-speaking{box-shadow:inset 0 0 0 1.5px #4cc38a}
+:scope .call-video-frame{
+ width:100%;height:100%;min-height:145px;max-height:360px;background:#121216;
+ border-radius:8px;overflow:hidden;display:flex;align-items:center;justify-content:center;
+}
+:scope#demo-call-dialog .call-video-frame{min-height:110px;max-height:200px}
+:scope .call-self-chip{
+ display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:999px;
+ background:rgba(48,48,53,.72);color:var(--sub);font-size:11px;margin-top:4px;
+ transition:box-shadow .16s ease,color .16s ease;
+}
+:scope .call-self-chip.is-speaking{box-shadow:inset 0 0 0 1.5px #4cc38a;color:#9df0c6}
+:scope .call-self-chip .voice-avatar{width:18px;height:18px;border-radius:50%;flex:none}
+:scope .call-telemetry-hud{
+ display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:6px 9px;
+ border-radius:8px;background:rgba(24,24,28,.78);border:1px solid rgba(255,255,255,.07);
+ font-size:11px;color:var(--sub);font-variant-numeric:tabular-nums;
+}
+:scope .call-telemetry-hud strong{color:var(--ink);font-weight:600}
+:scope .call-telemetry-item{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+:scope .call-settings-popover{
+ display:grid;gap:8px;padding:10px 11px;border-radius:9px;
+ background:rgba(30,30,35,.94);border:1px solid rgba(255,255,255,.09);
+ font-size:12px;color:var(--ink);max-height:260px;overflow:auto;overscroll-behavior:contain;
+}
+:scope .call-settings-popover-head{
+ display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:600;font-size:12px;
+}
+:scope .call-settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 10px}
+@media(max-width:520px){:scope .call-settings-grid{grid-template-columns:1fr}}
+:scope .call-settings-field{display:grid;gap:3px;min-width:0}
+:scope .call-settings-field label{font-size:11px;color:var(--sub)}
+:scope .call-settings-field select{
+ width:100%;min-width:0;padding:5px 7px;border:0;border-radius:6px;
+ background:var(--field-lit);color:var(--ink);font-size:11.5px;
+}
+:scope .call-volume-row{
+ display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--sub);
+}
+:scope .call-volume-row input[type=range]{flex:1;accent-color:#9df0c6}
+:scope .call-hidden-bar{
+ display:flex;align-items:center;justify-content:space-between;gap:8px;
+ padding:6px 12px;background:#242429;border-bottom:1px solid rgba(255,255,255,.08);
+ color:var(--ink);font-size:12px;flex:none;min-height:36px;
+}
+:scope .call-hidden-bar-main{
+ display:flex;align-items:center;gap:8px;min-width:0;flex:1;padding:2px 4px;
+ background:transparent;border:0;color:inherit;text-align:left;cursor:pointer;border-radius:6px;
+}
+:scope .call-hidden-bar-main:hover{background:rgba(255,255,255,.06)}
+:scope .call-hidden-dot{
+ width:8px;height:8px;border-radius:50%;background:#4cc38a;flex:none;
+}
+:scope .call-hidden-dot.is-speaking{box-shadow:0 0 0 3px rgba(76,195,138,.32)}
+:scope .call-hidden-title{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+:scope .call-hidden-meta{color:var(--sub);font-size:11px;white-space:nowrap;font-variant-numeric:tabular-nums}
+:scope .call-hidden-actions{display:flex;align-items:center;gap:5px;flex:none}
+:scope .call-hidden-btn{
+ display:inline-flex;align-items:center;justify-content:center;gap:4px;
+ height:26px;padding:0 8px;border:0;border-radius:6px;
+ background:rgba(255,255,255,.08);color:var(--ink);font-size:11px;cursor:pointer;
+}
+:scope .call-hidden-btn:hover{background:rgba(255,255,255,.14)}
+:scope .call-hidden-btn.is-muted{background:#46292d;color:#f69da1}
+:scope .call-hidden-btn.is-danger{background:#a43b45;color:#fff}
+:scope .call-hidden-btn.is-danger:hover{background:#bd4650}
+:scope .call-group-member.has-video{grid-column:span 2;align-content:stretch;justify-items:stretch}
+:scope .call-group-video{
+ width:100%;aspect-ratio:16/9;min-height:135px;max-height:240px;
+ background:#121216;border-radius:6px;overflow:hidden;
+}
+:scope#demo-call-dialog .call-group-video{min-height:92px;max-height:140px}
 :scope .call-action[data-sharing=true] .call-key{background:#eeeef0;color:#242429}
 :scope#demo-call-dialog .call-layout{padding-bottom:10px}
 :scope#demo-call-dialog .call-media .call-tile{min-height:100px;padding:7px}

@@ -43,6 +43,8 @@ export function TemplateSvgDefs() {
         <symbol id="puzzle" viewBox="0 0 24 24"><path d="M4 5h6a2.5 2.5 0 1 1 5 0h5v5a2.5 2.5 0 1 1 0 5v5h-5a2.5 2.5 0 1 0-5 0H4v-5a2.5 2.5 0 1 0 0-5Z" /></symbol>
         <symbol id="board" viewBox="0 0 24 24"><path d="M3 5h18v13H3zM8 21h8M12 18v3m-4-7 6-5m-2 0h2v2" /></symbol>
         <symbol id="video" viewBox="0 0 24 24"><rect x="3" y="6" width="12" height="12" rx="2" /><path d="m15 10 5-3v10l-5-3" /></symbol>
+        <symbol id="activity" viewBox="0 0 24 24"><path d="M3 12h4l2.5-7 5 14 2.5-7H21" /></symbol>
+        <symbol id="minus" viewBox="0 0 24 24"><path d="M5 12h14" /></symbol>
       </defs>
     </svg>
   );
