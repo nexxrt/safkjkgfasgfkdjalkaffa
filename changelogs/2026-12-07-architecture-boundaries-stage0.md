@@ -1,0 +1,5 @@
+# Stage 0: architecture boundaries
+
+Baseline v2.3.0 (`7f374d419cd189dd8a7d368436ce1cfb3531c007`). Define Core and optional module ownership, public boundary and eight measurable target invariants. Record legacy coupling without claiming that optional modules are independently packaged or isolated today. Add AST-based direct import regression guard, exact legacy edge baseline, negative tests and CI integration. No runtime, protocol, data, dependencies, product version, or release workflow changes.
+
+Verification: 51 existing forbidden edges, zero unaccounted/stale edges; four architecture tests including injected Go/TS violations, `actionlint`, version consistency, `npm ci`, Web typecheck, 228 Vitest tests (52 files), 18 Node security tests, Web production build, Go 1.26.11 vet and fresh race-enabled tests across 16 packages including server E2E. Shared Go module cache was not writable for one dependency; isolated cache resolved the issue. Runtime acceptance criteria B01–B08 require later extraction and isolation work; native client, browser E2E, container and remote CI checks are not claimed here.
