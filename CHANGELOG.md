@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.1](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v2.2.0...v2.2.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **voice:** direct SFU UDP/TCP mux, Media E2EE sync and 4 Kanban UI fixes ([#66](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/66)) ([cbb1cfc](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/cbb1cfca52d49db8659706f8f52000cd5dabe3e6))
+
 ## [2.2.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v2.1.0...v2.2.0) (2026-12-07)
 
 
