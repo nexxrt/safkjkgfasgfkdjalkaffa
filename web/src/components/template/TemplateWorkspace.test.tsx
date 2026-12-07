@@ -279,10 +279,12 @@ describe("v2.0 Template UI, Voice Channels & Modular Plugins", () => {
 
     expect(html).toContain("Whiteboard");
     expect(html).toContain("Standup Helper");
-    expect(html).toContain("ВСТРОЕННЫЕ МОДУЛИ (НЕУДАЛЯЕМЫЕ)");
-    expect(html).toContain("СТОРОННИЕ МОДУЛИ");
-    // Only the third-party module gets the "Удалить" action button.
-    const deleteMatches = html.match(/>Удалить</g) || [];
+    expect(html).toContain("ПОПУЛЯРНЫЕ");
+    expect(html).toContain("НОВОЕ");
+    // Only the third-party module gets an uninstall action button; built-in modules cannot be deleted.
+    expect(html).toContain('aria-label="Удалить Standup Helper"');
+    expect(html).not.toContain('aria-label="Удалить Whiteboard"');
+    const deleteMatches = html.match(/title="Удалить модуль"/g) || [];
     expect(deleteMatches.length).toBe(1);
   });
 

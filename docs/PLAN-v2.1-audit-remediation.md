@@ -38,7 +38,7 @@
 - [x] `HC-49`: Bind `sender_device_id` ownership in MCP `sendMessageAs` (reject foreign device IDs) and resolve server-assigned `actor.DeviceID` in `cmd/mcp`.
 - [x] `HC-50` (`ARCH-07`): Dedicated `module_secrets` table & `PublicState` redaction — exclude secret settings and `WebhookURL` from `GET /api/modules*` and `module.updated` WS broadcasts; admin-only `/admin` and `/secrets` endpoints.
 
-## PR 2 — `fix/v2-voice-audio-e2ee-chat` (`HC-01…04, 10, 12, 13`, `ARCH-09`)
+## PR 2 — `fix/v2-voice-audio-e2ee-chat` (MERGED — PR #57 @ `5eef98c`) (`HC-01…04, 10, 12, 13`, `ARCH-09`)
 - [x] `HC-01`: Fix 4 root causes of voice silence:
   - Dynamic HMAC-SHA1 coturn TURN UDP+TCP credentials provider (`SetICEServersProvider`) for embedded Go-SFU inside Docker bridge NAT (`server/internal/sfu/sfu.go`, `server/internal/ws/voice.go`, `server/internal/api/handlers.go`, `sfu_ice_test.go`).
   - Eliminate Media E2EE v4 dynamic voice key clobber in `useCallManager.ts` (`workerKeyInitializedRef` + `activeVoiceMediaKeyRef`), plus prevent `pc.ontrack` stream object churn on `onunmute`.
@@ -53,7 +53,15 @@
 - [x] `HC-13`: Decouple voice room chevron collapse/expand (`expandedVoiceIds`) from joined state; row click joins & expands once without duplicate join; chevron collapses/expands cleanly while joined.
 
 ## PR 3 — `feat/v2-ui-v14-resizable-parity` (`HC-05…09, 11, 14, 16…22`, `ARCH-10`)
-- [ ] Pending (after PR 2 merges).
+- [x] `HC-05`: Exact v14 DM right-side card (`.dm-card-head` / `.dm-dot` / `.dm-call-actions` with equal `Позвонить` + `Видео`, `О пользователе`, `Общие файлы · N` + `Все файлы`, `Закреплённое`, mute toggle persisted per channel, zero duplicate header phone call button, clean ellipsis truncation for long usernames).
+- [x] `HC-06`: Unified Graphite `TemplateFilesDialog` replacing legacy `FilesPanel` across rail, mobile sidebar, DM card (`Все файлы` & channel pre-filter), and Spotlight; resizable `.files-split` with live E2EE image/UTF-8 text preview, category/search/sort controls, `FileTransferBar`, jump-to-message, download, and upload.
+- [x] `HC-07` & `HC-08`: Single unified Graphite `TemplateSettingsDialog` replacing legacy `SettingsModal` and standalone `ServerMonitorModal` (v14 top-3 categories `Интерфейс`/`Сообщения`/`Уведомления` + `Размеры панелей` `#layout-reset`, consolidated `Звонки и E2EE`, `Безопасность` + `SecurityV2Panel`/Logout, and strictly admin-gated `Монитор сервера` & `MCP и боты`); exact v14 resizable layout engine (`useResizableLayout.ts`, `hypercord.layout-sizes.v1`, 50 accessible `role="separator"` grips, independent `nav` vs `nav-mobile`, double-click & Settings reset).
+- [x] `HC-09`: Unified context menus across messages (reactions, Reply, Thread, Kanban task, Copy, Pin, Edit, Delete), text channels, DM rows, and voice rooms via right-click, `.ctx-row-control`, `Shift+F10`/`ContextMenu`, and 520 ms touch long-press, with viewport clamping, keyboard navigation, and focus restoration; Graphite `#thread-dialog`.
+- [x] `HC-11`: Independent `rosterCollapsed` vs `dmCardCollapsed` state with fixed `.roster-collapsed`/`.dm-panel-collapsed` shell classes, auto-collapse/restore DM card during DM calls, and full v14 `#pip-grip` keyboard drag/magnetic snap + `visualViewport` clamping.
+- [x] `HC-14`: Restored exact 4 v14 Functions entries (`Команды`, `Быстрый переход`, `Пригласить участника` with real `POST /api/invites` Graphite `#invite-dialog`, `Горячие клавиши` `#shortcuts-dialog`); removed Tamagotchi, Shared Media Player, and Soundpad from Functions/Spotlight (keeping Soundpad exclusively in active call controls).
+- [x] `HC-16`: Two-column v14 Graphite Plugins catalog (`Публичные`/`Личные` tabs, `Настройки каталога`, `ПОПУЛЯРНЫЕ`/`НОВОЕ`/`ЗАКРЕПЛЁННЫЕ`/`УСТАНОВЛЕННЫЕ`, inline `#new-plugin-form`, Tamagotchi hidden per A3); Whiteboard & Kanban outer shells aligned to Graphite v14 tokens.
+- [x] `HC-17`, `HC-18`, `HC-19`, `HC-20`: Dynamic `aria-expanded`/`aria-controls` on `#members-toggle` & focus restoration in `StudioDialog`; short-message `.send-flight-text` animation respecting `prefers-reduced-motion`; compact GIF modal (`#gif-grid` bounded scroll, uniform `16:10` tiles, always-visible local GIF button); Graphite v14 Auth/Onboarding screen (`OnboardingView.tsx`) with honest Passkey availability state.
+- [x] `HC-21` & `HC-22` (`ARCH-10`): Verified paired live vs pinned `hypercord-v14-resizable-layout.html` (`SHA-256: 1751270498aa7b3e2ff2b8b4be70c3c0b69d30033f1d747c9d13bb88cd645863`) at `1807×909` (0 px diff on rail/sidebar/stage/teamPane/composer; exact DM card `x:1512, y:54, w:286`) plus 8-viewport matrix (`320, 390, 760, 761, 1119, 1120, 1440, 1807`) with zero horizontal overflow and valid composer/send hitboxes (`12/12` audit checks PASS; `44/44` Vitest files / `189/189` tests + `15/15` E2EE worker tests PASS). Note: native Android/Windows/Linux WebView wrappers remain covered by their CI build/unit suites rather than live device UI E2E.
 
 ## PR 4 — `feat/v2-module-adapters-runtime` (`HC-15, 32, 37, 38`, `ARCH-01…05, 08`)
 - [ ] Pending (after PR 3 merges).
