@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.3.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v2.2.1...v2.3.0) (2026-12-07)
+
+
+### Features
+
+* **core:** harden E2EE/P2P CVEs, granular permissions, removable Soundpad & local plugins, and UX fixes ([#68](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/68)) ([48b8976](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/48b8976ffe941268c190606c892c427c047afb81))
+
 ## [2.2.1](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v2.2.0...v2.2.1) (2026-12-07)
 
 
