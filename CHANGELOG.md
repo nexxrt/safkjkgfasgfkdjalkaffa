@@ -2,6 +2,13 @@
 
 Architecture maintenance: [Stage 0 boundary specification and import guard](changelogs/2026-12-07-architecture-boundaries-stage0.md) (no product release).
 
+## [2.4.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v2.3.0...v2.4.0) (2026-12-08)
+
+
+### Features
+
+* **core:** refactor server authority validation and cleanup processes ([#73](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/73)) ([76848bf](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/76848bf74b8d9346eb2fbc2f917a657d5cb54b04))
+
 ## [2.3.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v2.2.1...v2.3.0) (2026-12-07)
 
 
