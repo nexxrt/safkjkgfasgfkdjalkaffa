@@ -266,9 +266,7 @@ function makeBaseWorkspaceProps(overrides: Partial<React.ComponentProps<typeof T
     onLogout: () => {},
     onOpenFullSettings: () => {},
     onOpenFilesDrawer: () => {},
-    onOpenWhiteboard: () => {},
-    onOpenKanban: () => {},
-    onOpenSoundpad: () => {},
+    soundpadEnabled: true,
     ...overrides,
   };
 }

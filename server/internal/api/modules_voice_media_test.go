@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/pion/webrtc/v4"
 
 	"hypercord/server/internal/modules"
 )
@@ -316,6 +317,174 @@ func TestVoiceChannelsPresenceACLAndPrivateDMs(t *testing.T) {
 	evicted := readWSEvent(t, aliceWS, "voice.evicted", 3*time.Second)
 	if evicted["channel_id"] != vch.ChannelID {
 		t.Fatalf("expected voice.evicted for %s, got %+v", vch.ChannelID, evicted)
+	}
+}
+
+func TestAdministrativeSFUEvictionHTTPAndWS(t *testing.T) {
+	for _, reason := range []string{"channel_closed", "access_revoked", "permission_revoked"} {
+		t.Run(reason, func(t *testing.T) {
+			srv, handler := newTestServer(t, 5)
+			srv.hub.SetSFUICEServersProvider(nil)
+			srv.hub.SetSFUICEServers([]webrtc.ICEServer{})
+			t.Cleanup(srv.hub.CloseSFU)
+			adminToken := createTestSession(t, srv, "eviction-admin", "admin")
+			token := createTestSession(t, srv, "eviction-member", "member")
+			member, err := srv.store.GetUserByUsername("eviction-member")
+			if err != nil {
+				t.Fatal(err)
+			}
+			admin, err := srv.store.GetUserByUsername("eviction-admin")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rr := doJSON(t, handler, http.MethodPost, "/api/channels", adminToken, map[string]any{
+				"name": "Eviction fixture", "kind": "voice", "max_participants": 4,
+				"allowed_users": []string{member.UserID},
+			})
+			if rr.Code != http.StatusCreated {
+				t.Fatalf("create channel: %d %s", rr.Code, rr.Body.String())
+			}
+			var channel struct {
+				ID string `json:"channel_id"`
+			}
+			if err := json.Unmarshal(rr.Body.Bytes(), &channel); err != nil || channel.ID == "" {
+				t.Fatal("missing channel ID")
+			}
+			room := "room_" + channel.ID
+			ts := httptest.NewServer(handler)
+			defer ts.Close()
+			conn := dialTestWS(t, ts.URL, token)
+			readWSEvent(t, conn, "voice.snapshot", 3*time.Second)
+			sendWSEvent(t, conn, "voice.join", map[string]any{"channel_id": channel.ID})
+			update := readWSEvent(t, conn, "voice.room_update", 3*time.Second)
+			if parts, ok := update["participants"].([]any); !ok || len(parts) != 1 {
+				t.Fatal("voice roster admission failed")
+			}
+			pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pc.Close()
+			if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+				t.Fatal(err)
+			}
+			offer, err := pc.CreateOffer(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := pc.SetLocalDescription(offer); err != nil {
+				t.Fatal(err)
+			}
+			sendWSEvent(t, conn, "sfu.join", map[string]any{"room_id": room, "sdp": offer.SDP})
+			answer := readWSEvent(t, conn, "sfu.answer", 5*time.Second)
+			sdp, ok := answer["sdp"].(string)
+			if !ok || answer["room_id"] != room {
+				t.Fatal("invalid SFU answer")
+			}
+			if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: sdp}); err != nil {
+				t.Fatal(err)
+			}
+			if srv.hub.SFUMetrics().ActivePeers != 1 {
+				t.Fatal("initial SFU admission missing")
+			}
+			method, voiceReason := http.MethodDelete, "channel_deleted"
+			path := "/api/channels/" + channel.ID
+			body := []byte(nil)
+			if reason == "access_revoked" {
+				method, voiceReason = http.MethodPatch, "access_revoked"
+				body, err = json.Marshal(map[string]any{"name": "Eviction fixture", "allowed_users": []string{admin.UserID}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if reason == "permission_revoked" {
+				method, voiceReason = http.MethodPatch, "permission_revoked"
+				path = "/api/admin/users/" + member.UserID + "/permissions"
+				body, err = json.Marshal(map[string]any{"permissions": map[string]bool{"can_use_voice": false}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, method, ts.URL+path, bytes.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+adminToken)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("admin mutation returned %d", resp.StatusCode)
+			}
+			if srv.hub.SFUMetrics().ActivePeers != 0 {
+				t.Fatal("administrative SFU cleanup incomplete")
+			}
+			allowed, err := srv.store.CanUserAccessChannel(channel.ID, member.UserID, "member")
+			if reason == "access_revoked" && (err != nil || allowed) {
+				t.Fatalf("ACL still grants access: %v %v", allowed, err)
+			}
+			if reason == "channel_closed" {
+				if _, err := srv.store.GetChannel(channel.ID); err == nil {
+					t.Fatal("channel still exists")
+				}
+			}
+			if reason == "permission_revoked" {
+				current, err := srv.store.GetUserByID(member.UserID)
+				if err != nil || current.Permissions.CanUseVoice {
+					t.Fatalf("voice permission still granted: %v", err)
+				}
+			}
+			sendWSEvent(t, conn, "ping", nil)
+			readCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			sfuCount, voiceCount := 0, 0
+			for {
+				_, raw, err := conn.Read(readCtx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var event struct {
+					Type    string         `json:"t"`
+					Payload map[string]any `json:"payload"`
+				}
+				if err := json.Unmarshal(raw, &event); err != nil {
+					t.Fatal(err)
+				}
+				switch event.Type {
+				case "sfu.evicted":
+					sfuCount++
+					if event.Payload["room_id"] != room || event.Payload["reason"] != reason {
+						t.Fatalf("incorrect SFU eviction: %v", event.Payload)
+					}
+				case "voice.evicted":
+					voiceCount++
+					if event.Payload["reason"] != voiceReason {
+						t.Fatalf("incorrect voice eviction: %v", event.Payload)
+					}
+					if reason == "permission_revoked" {
+						if _, exists := event.Payload["channel_id"]; exists {
+							t.Fatalf("permission eviction changed payload: %v", event.Payload)
+						}
+					} else if event.Payload["channel_id"] != channel.ID {
+						t.Fatalf("incorrect voice eviction room: %v", event.Payload)
+					}
+				case "pong":
+					wantSFU := 1
+					if reason == "permission_revoked" {
+						wantSFU = 0 // This path has always emitted only voice.evicted.
+					}
+					if sfuCount != wantSFU || voiceCount != 1 {
+						t.Fatalf("missing or duplicate administrative controls: SFU=%d voice=%d", sfuCount, voiceCount)
+					}
+					return
+				}
+			}
+		})
 	}
 }
 

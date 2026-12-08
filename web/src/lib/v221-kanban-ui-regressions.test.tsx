@@ -11,6 +11,7 @@ import { DEFAULT_CLIENT_SETTINGS, type Channel, type SessionData } from "@/lib/a
 import type { ChatMessage, Member } from "@/lib/chat-types";
 import { EMPTY_AUDIO_DIAGNOSTICS } from "@/hooks/useCallManager";
 import { BUILTIN_MODULE_IDS, type ModuleState } from "@/modules/contracts";
+import { createTamagotchiAdapter } from "@/composition/official-widgets";
 
 const cssPath = path.resolve(__dirname, "../styles/hypercord-template.css");
 const templateCss = fs.readFileSync(cssPath, "utf8").replace(/\r\n/g, "\n");
@@ -66,6 +67,16 @@ const CHANNELS: Channel[] = [
 ];
 
 function renderWorkspace(messages: ChatMessage[], readUpToByPeer: Record<string, number>, role: "admin" | "member" = "member") {
+  const pet: ModuleState = {
+    module_id: BUILTIN_MODULE_IDS.TAMAGOTCHI, builtin: true, kind: "hybrid", version: "2.0.0",
+    enabled: true, status: "active", settings: {},
+    manifest: {
+      id: BUILTIN_MODULE_IDS.TAMAGOTCHI, builtin: true, name: "Synthetic pet",
+      kind: "hybrid", version: "2.0.0", api_version: "2.0", permissions: ["ui:rail", "telemetry:read"],
+      entrypoints: {client: {slot: "widget", view_type: "builtin", builtin_view: "tamagotchi"}},
+    },
+  };
+  const petAdapter = createTamagotchiAdapter(vi.fn());
   return renderToStaticMarkup(
     <TemplateWorkspace
       session={makeSession(role)}
@@ -163,7 +174,8 @@ function renderWorkspace(messages: ChatMessage[], readUpToByPeer: Record<string,
       p2pRecvProgress={null}
       onSendP2PFile={vi.fn()}
       onCancelP2P={vi.fn()}
-      modules={[]}
+      modules={[pet]}
+      resolveModuleContributions={(ctx) => [petAdapter.getContributions!(pet, ctx)]}
       isModuleEnabled={() => true}
       onSetModuleEnabled={vi.fn()}
       onInstallModule={vi.fn()}
@@ -176,12 +188,7 @@ function renderWorkspace(messages: ChatMessage[], readUpToByPeer: Record<string,
       onLogout={vi.fn()}
       onOpenFullSettings={vi.fn()}
       onOpenFilesDrawer={vi.fn()}
-      onOpenWhiteboard={vi.fn()}
-      onOpenKanban={vi.fn()}
-      onOpenTamagotchi={vi.fn()}
-      onOpenSoundpad={vi.fn()}
-      lastMessageAt={1700000100}
-      tamagotchiEnabled={true}
+      soundpadEnabled
       serverMetrics={{
         version: "2.2.1",
         uptime_sec: 3600,

@@ -394,16 +394,24 @@ func (s *Server) authenticateWebSocketRequest(r *http.Request) (string, string, 
 			return "", "", "", ws.ClientOptions{}, false
 		}
 		if ticket.MCPKeyID != "bootstrap" {
-			k, err := s.store.GetMCPAPIKeyByID(ticket.MCPKeyID)
-			if err != nil || k.RevokedAt != nil || (k.ExpiresAt != nil && *k.ExpiresAt <= now) {
+			scopes, channels, err := s.mcp.RedeemWebSocketGrant(ticket)
+			if err != nil {
 				return "", "", "", ws.ClientOptions{}, false
 			}
-			if k.BotID != "" {
-				bot, err := s.store.GetBot(k.BotID)
-				if err != nil || !bot.Enabled {
-					return "", "", "", ws.ClientOptions{}, false
-				}
-			}
+			// Registration must not regain grants already narrowed at redemption.
+			ticket.Scopes, ticket.AllowedChannels = scopes, channels
+			return ticket.UserID, ticket.DeviceID, ticket.Role, ws.ClientOptions{
+				MCPKeyID: ticket.MCPKeyID, Scopes: scopes, AllowedChannels: channels,
+				MCPAuthority: store.MCPMessageAuthority{
+					KeyID: ticket.MCPKeyID, KeyHash: ticket.MCPKeyHash, BotID: ticket.MCPBotID,
+				},
+				ValidateMCPRegistration: func() ([]string, []string, error) {
+					return s.mcp.RedeemWebSocketGrant(ticket)
+				},
+				ValidateMCPLive: func() ([]string, []string, error) {
+					return s.mcp.CurrentWebSocketGrant(ticket)
+				},
+			}, true
 		}
 		user, err := s.store.GetUserByID(ticket.UserID)
 		if err != nil || user.Disabled {
@@ -424,7 +432,7 @@ func (s *Server) authenticateWebSocketRequest(r *http.Request) (string, string, 
 	if err != nil || user.Disabled {
 		return "", "", "", ws.ClientOptions{}, false
 	}
-	return userID, deviceID, user.Role, ws.ClientOptions{}, true
+	return userID, deviceID, user.Role, ws.ClientOptions{SessionTokenHash: ticket.SessionTokenHash}, true
 }
 
 func (s *Server) authenticateToken(token string) (string, string, string, bool) {

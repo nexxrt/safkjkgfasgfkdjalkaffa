@@ -119,7 +119,7 @@ func TestMCPBotWSChannelACLAndPresenceIsolation(t *testing.T) {
 	}
 
 	// 2. Connect a mobile device for admin and verify SendToUser("signal") delivers to mobile (NOT suppressed by desktopOnly from MCP!) and NOT to MCP!
-	mobileClient := &Client{UserID: adminID, DeviceID: "dev-admin-mobile", Role: "admin", IsMobile: true, Send: make(chan []byte, 4)}
+	mobileClient := &Client{UserID: adminID, DeviceID: "dev-admin-mobile", Role: "admin", IsMobile: true, Send: make(chan outboundFrame, 4)}
 	hub.mu.Lock()
 	hub.clients[mobileClient.DeviceID] = mobileClient
 	hub.mu.Unlock()
@@ -132,8 +132,8 @@ func TestMCPBotWSChannelACLAndPresenceIsolation(t *testing.T) {
 	hub.SendToUser(adminID, "signal", map[string]any{"call_id": "c-1", "type": "offer"}, "dev-other")
 	select {
 	case raw := <-mobileClient.Send:
-		if !strings.Contains(string(raw), `"c-1"`) {
-			t.Fatalf("unexpected signal payload: %s", raw)
+		if !strings.Contains(string(raw.payload), `"c-1"`) {
+			t.Fatalf("unexpected signal payload: %s", raw.payload)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("mobile device did NOT receive call signal when admin had MCP WS client connected!")

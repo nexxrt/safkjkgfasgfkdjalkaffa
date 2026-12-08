@@ -285,6 +285,45 @@ func TestWebFullProtocolE2E(t *testing.T) {
 	}
 	charlieTok := verC["session_token"].(string)
 
+	// A rejected combined authority patch must leave the account unchanged.
+	bobAuthorityPath := ts.URL + "/api/admin/users/" + verB["user_id"].(string) + "/permissions"
+	myAuthorityPath := ts.URL + "/api/users/me/permissions"
+	assertBobAuthority := func(wantRole string, wantCreate, wantUpload bool) {
+		t.Helper()
+		status, response := httpJSON(t, "GET", myAuthorityPath, bobTok, nil)
+		if status != http.StatusOK {
+			t.Fatalf("get current authority: %d", status)
+		}
+		permissions, ok := response["permissions"].(map[string]any)
+		if !ok || response["role"] != wantRole || permissions["can_create_channels"] != wantCreate || permissions["can_upload_files"] != wantUpload {
+			t.Fatalf("unexpected authority after patch: role=%v permissions=%v", response["role"], response["permissions"])
+		}
+	}
+	assertBobAuthority("member", false, true)
+	if status, _ := httpJSON(t, "PATCH", bobAuthorityPath, bobTok, map[string]any{"role": "admin"}); status != http.StatusForbidden {
+		t.Fatalf("member authority patch: %d", status)
+	}
+	if status, _ := httpJSON(t, "PATCH", bobAuthorityPath, aliceTok, map[string]any{"role": "admin", "permissions": map[string]bool{"unknown_permission": true}}); status != http.StatusBadRequest {
+		t.Fatalf("invalid combined patch: %d", status)
+	}
+	assertBobAuthority("member", false, true)
+	if status, _ := httpJSON(t, "PATCH", ts.URL+"/api/admin/users/"+verA["user_id"].(string)+"/permissions", aliceTok, map[string]any{"role": "member", "permissions": map[string]bool{"can_upload_files": false}}); status != http.StatusConflict {
+		t.Fatalf("last admin demotion: %d", status)
+	}
+	if status, _ := httpJSON(t, "PATCH", bobAuthorityPath, aliceTok, map[string]any{"role": "admin", "permissions": map[string]bool{"can_upload_files": false}}); status != http.StatusOK {
+		t.Fatalf("valid combined promotion: %d", status)
+	}
+	assertBobAuthority("admin", true, true)
+	if status, _ := httpJSON(t, "PATCH", bobAuthorityPath, aliceTok, map[string]any{"role": "member", "permissions": map[string]bool{"can_create_channels": true}}); status != http.StatusOK {
+		t.Fatalf("valid combined demotion: %d", status)
+	}
+	assertBobAuthority("member", true, false)
+	// Restore legacy permissions before the existing chat/file scenarios.
+	if status, _ := httpJSON(t, "PATCH", bobAuthorityPath, aliceTok, map[string]any{"permissions": map[string]bool{"can_create_channels": false, "can_upload_files": true}}); status != http.StatusOK {
+		t.Fatalf("restore member permissions: %d", status)
+	}
+	assertBobAuthority("member", false, true)
+
 	// 4. Channels: create & list
 	code, chRes := httpJSON(t, "POST", ts.URL+"/api/channels", aliceTok, map[string]any{"name": "dev-chat"})
 	if code != 201 {

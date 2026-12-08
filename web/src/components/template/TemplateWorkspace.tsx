@@ -17,7 +17,6 @@ import {
 import { attachSmoothWheelScroll } from "@/lib/smooth-wheel";
 import type { ClientSettings } from "@/components/SettingsModal";
 import type { TelemetryPoint } from "@/components/ServerMonitorModal";
-import { TamagotchiPet } from "@/components/TamagotchiPet";
 import type { ServerMetricsState } from "@/hooks/useWebSocketConnection";
 import type { FileTransferProgress } from "@/lib/file-transfer-v3";
 import { ChatMessageBody } from "@/components/ChatMessageBody";
@@ -251,6 +250,8 @@ export interface TemplateWorkspaceProps {
   onSetModuleLocallyDisabled?: (moduleId: string, disabled: boolean) => void;
   registryState?: ModuleRegistryState;
   registryError?: string | null;
+  localRegistryIssue?: string | null;
+  onReloadLocalPlugins?: () => Promise<void>;
   onRefreshModules?: () => Promise<unknown>;
   isModuleEnabled: (moduleId: string) => boolean;
   resolveModuleContributions?: (ctx: ModuleContributionContext) => ModuleContributions[];
@@ -281,16 +282,11 @@ export interface TemplateWorkspaceProps {
   onLogout: () => void;
   onOpenFullSettings: () => void;
   onOpenFilesDrawer: () => void;
-  onOpenWhiteboard: () => void;
-  onOpenKanban: () => void;
   onOpenKanbanTask?: (taskId: string) => void;
-  onCreateKanbanFromMessage?: (draft: { title: string; description: string }) => void;
   onSendThreadReply?: (rootMessageId: string, text: string) => Promise<void>;
-  onOpenTamagotchi?: () => void;
-  lastMessageAt?: number;
-  tamagotchiEnabled?: boolean;
   onOpenMediaPlayer?: () => void;
-  onOpenSoundpad?: () => void;
+  // Legacy slash-command suggestion visibility; call actions come from the runtime.
+  soundpadEnabled?: boolean;
   // Unified Graphite Files & Settings props (HC-06, HC-07, HC-14)
   activeUploadProgress?: FileTransferProgress | null;
   onDismissUploadProgress?: () => void;
@@ -422,6 +418,8 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     onSetModuleLocallyDisabled,
     registryState = "ready",
     registryError = null,
+    localRegistryIssue = null,
+    onReloadLocalPlugins,
     onRefreshModules,
     isModuleEnabled,
     resolveModuleContributions,
@@ -439,15 +437,9 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     onLogout,
     onOpenFullSettings,
     onOpenFilesDrawer,
-    onOpenWhiteboard,
-    onOpenKanban,
     onOpenKanbanTask,
-    onCreateKanbanFromMessage,
     onSendThreadReply,
-    onOpenTamagotchi,
-    lastMessageAt = 0,
-    tamagotchiEnabled = true,
-    onOpenSoundpad,
+    soundpadEnabled = false,
     activeUploadProgress = null,
     onDismissUploadProgress,
     fileTransfers,
@@ -693,10 +685,10 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
       slashDismissed
         ? []
         : filterSlashCommands(draft, {
-            soundpadEnabled: Boolean(onOpenSoundpad),
+            soundpadEnabled,
             editing: Boolean(editingMsg),
           }),
-    [draft, editingMsg, onOpenSoundpad, slashDismissed],
+    [draft, editingMsg, soundpadEnabled, slashDismissed],
   );
   const slashMenuOpen = slashMatches.length > 0;
 
@@ -995,15 +987,23 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
       ? dmDrawerOpen
       : membersDrawerOpen;
 
+  // Only bounded, existing presentation data; trusted composition, not a public capability.
+  const widgetSnapshot = useMemo(() => ({
+    lastMessageAt: messages.length > 0 ? messages[messages.length - 1].created_at : 0,
+    connected: wsConnected,
+    latencyMs: pingMs ?? 0,
+    loadHigh: Boolean(serverMetrics?.load_high),
+    clientVersion: clientVersion || "",
+    serverVersion: serverMetrics?.version || "",
+    ramPercent: serverMetrics?.ram_available ? serverMetrics.ram_percent : undefined,
+  }), [messages, wsConnected, pingMs, serverMetrics, clientVersion]);
+
   // HC-15 / ARCH-01: Resolve all module UI contributions purely through registered ClientModuleAdapters
   const moduleContributions = useMemo<ModuleContributions[]>(() => {
     const ctx: ModuleContributionContext = {
       isAdmin: session.role === "admin",
-      openWhiteboard: onOpenWhiteboard,
-      openKanban: onOpenKanban,
-      openSoundpad: onOpenSoundpad,
-      openSettingsMcp: () => openUnifiedSettings("mcp"),
-      createKanbanFromMessage: onCreateKanbanFromMessage,
+      widgetSnapshot,
+      openSettingsTab: openUnifiedSettings,
       openCustomModule: (mod) => setActiveCustomModule(mod),
       notify: showNotice,
     };
@@ -1012,11 +1012,12 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     }
     // Generic manifest-only fallback for standalone unit tests that mount TemplateWorkspace without useModules
     return modules
-      .filter((m) => m.enabled && m.status === "active" && m.kind !== "server" && m.manifest.entrypoints.client?.slot !== "widget")
+      .filter((m) => m.enabled && m.status === "active" && m.manifest.entrypoints.client?.slot !== "widget")
       .map((mod) => {
         const open = () => setActiveCustomModule(mod);
         const icon = mod.manifest.icon || "puzzle";
         const contrib: ModuleContributions = { moduleId: mod.module_id, open };
+        if (mod.kind === "server") return contrib;
         if (mod.manifest.permissions?.includes("ui:rail")) {
           contrib.rail = {
             moduleId: mod.module_id,
@@ -1043,14 +1044,11 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
       });
   }, [
     modules,
-    onCreateKanbanFromMessage,
-    onOpenKanban,
-    onOpenSoundpad,
-    onOpenWhiteboard,
     openUnifiedSettings,
     resolveModuleContributions,
     session.role,
     showNotice,
+    widgetSnapshot,
   ]);
 
   const railContributions = useMemo(
@@ -1065,6 +1063,18 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     () => moduleContributions.flatMap((c) => c.messageActions || []),
     [moduleContributions],
   );
+  const callActionContributions = useMemo(
+    () => moduleContributions.flatMap((c) => c.callActions || []),
+    [moduleContributions],
+  );
+  const railFooterWidgets = useMemo(
+    () => moduleContributions.flatMap((c) => c.widgets || []).filter(w => w.slot === "rail-footer"),
+    [moduleContributions],
+  );
+  const declarativeWidgets = useMemo(
+    () => moduleContributions.flatMap(c => c.declarativeWidget ? [c.declarativeWidget] : []),
+    [moduleContributions],
+  );
   const contribByModuleId = useMemo(() => {
     const map = new Map<string, ModuleContributions>();
     for (const c of moduleContributions) {
@@ -1074,10 +1084,14 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
     return map;
   }, [moduleContributions]);
 
-  const effectivePinnedIds = useMemo(
-    () => pinnedModules ?? railContributions.map((r) => r.moduleId),
-    [pinnedModules, railContributions],
+  // An explicit widget slot defaults to the footer; existing explicit pins
+  // still use the existing rail path without duplicating a desktop button.
+  const defaultPinnedIds = useMemo(() =>
+    railContributions.filter(r => !declarativeWidgets.some(w => w.descriptor.moduleId === r.moduleId))
+      .map(r => r.moduleId),
+    [railContributions, declarativeWidgets],
   );
+  const effectivePinnedIds = pinnedModules ?? defaultPinnedIds;
 
   const openModuleByState = useCallback(
     (mod: ModuleState) => {
@@ -1085,13 +1099,13 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         showNotice(`Модуль «${mod.manifest.name}» отключён`);
         return;
       }
-      setPluginsOpen(false);
       const contrib = contribByModuleId.get(mod.module_id);
-      if (contrib?.open) {
-        contrib.open();
-      } else {
-        setActiveCustomModule(mod);
+      if (!contrib?.open) {
+        showNotice(`Интерфейс модуля «${mod.manifest.name}» недоступен`);
+        return;
       }
+      setPluginsOpen(false);
+      contrib.open();
     },
     [contribByModuleId, isModuleEnabled, showNotice],
   );
@@ -1099,11 +1113,11 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
   const togglePinModule = useCallback(
     (moduleId: string) => {
       setPinnedModules((prev) => {
-        const base = prev ?? railContributions.map((r) => r.moduleId);
+        const base = prev ?? defaultPinnedIds;
         return base.includes(moduleId) ? base.filter((id) => id !== moduleId) : [...base, moduleId];
       });
     },
-    [railContributions],
+    [defaultPinnedIds],
   );
 
   // Sidebar search filter
@@ -1884,19 +1898,24 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
           </div>
 
           <div className="rail-footer">
-            {tamagotchiEnabled && isModuleEnabled("builtin.tamagotchi") && onOpenTamagotchi && (
-              <TamagotchiPet
-                compact
-                lastMessageAt={lastMessageAt}
-                wsConnected={wsConnected}
-                pingMs={pingMs ?? 0}
-                serverLoadHigh={Boolean(serverMetrics?.load_high)}
-                clientVersion={clientVersion || ""}
-                serverVersion={serverMetrics?.version || ""}
-                ramPercent={serverMetrics?.ram_available ? serverMetrics.ram_percent : undefined}
-                onClick={onOpenTamagotchi}
-              />
-            )}
+            {declarativeWidgets.filter(w => !effectivePinnedIds.includes(w.descriptor.moduleId)).map(w => (
+              <button
+                key={w.descriptor.moduleId}
+                type="button"
+                className="icon"
+                data-declarative-widget={w.descriptor.moduleId}
+                aria-label={`Открыть модуль: ${w.descriptor.label}`}
+                title={`Модуль: ${w.descriptor.label}`}
+                onClick={w.onOpen}
+              >
+                <TIcon id={w.descriptor.icon} />
+              </button>
+            ))}
+            {railFooterWidgets.map((widget) => (
+              <React.Fragment key={`${widget.moduleId}:${widget.id}`}>
+                {widget.render(widget.onOpen)}
+              </React.Fragment>
+            ))}
             <button
               type="button"
               className="icon"
@@ -2293,19 +2312,34 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
               <TIcon id="search" />
               <span>Команды</span>
             </button>
-            {tamagotchiEnabled && isModuleEnabled("builtin.tamagotchi") && onOpenTamagotchi && (
+            {declarativeWidgets.map(w => (
               <button
+                key={w.descriptor.moduleId}
                 type="button"
-                data-open-tamagotchi=""
+                data-declarative-widget={w.descriptor.moduleId}
                 onClick={() => {
                   setNavOpenMobile(false);
-                  onOpenTamagotchi();
+                  w.onOpen();
                 }}
               >
-                <TIcon id="activity" />
-                <span>Монитор</span>
+                <TIcon id={w.descriptor.icon} />
+                <span>Модуль: {w.descriptor.label}</span>
               </button>
-            )}
+            ))}
+            {railFooterWidgets.map((widget) => widget.mobile && (
+              <button
+                key={`${widget.moduleId}:${widget.id}`}
+                type="button"
+                data-module-widget={`${widget.moduleId}:${widget.id}`}
+                onClick={() => {
+                  setNavOpenMobile(false);
+                  widget.onOpen();
+                }}
+              >
+                <TIcon id={widget.mobile.icon} />
+                <span>{widget.mobile.label}</span>
+              </button>
+            ))}
             <button
               type="button"
               data-open-settings=""
@@ -2533,7 +2567,7 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
             onToggleDeafen={onToggleDeafen}
             onToggleCam={onToggleCam}
             onToggleScreen={onToggleScreen}
-            onOpenSoundpad={onOpenSoundpad}
+            moduleCallActions={callActionContributions}
             onOpenStreamSettings={() => openUnifiedSettings("media")}
             onFinish={activeVoiceChannelId ? onLeaveVoiceChannel : onHangupCall}
             onFullscreenStream={onFullscreenStream}
@@ -3808,6 +3842,8 @@ export function TemplateWorkspace(props: TemplateWorkspaceProps) {
         onSetModuleLocallyDisabled={onSetModuleLocallyDisabled}
         registryState={registryState}
         registryError={registryError}
+        localRegistryIssue={localRegistryIssue}
+        onReloadLocalPlugins={onReloadLocalPlugins}
         onRefreshModules={onRefreshModules}
         pinnedIds={effectivePinnedIds}
         onTogglePin={togglePinModule}

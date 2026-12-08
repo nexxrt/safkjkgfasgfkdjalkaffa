@@ -26,8 +26,8 @@ func TestPresenceSnapshotIncludesSelfStatusAndMultiTabIdleSync(t *testing.T) {
 	}
 
 	hub := NewHub(st, slog.Default())
-	c1 := &Client{UserID: "u-dnd", DeviceID: "dev-1", Role: "admin", Active: true, Send: make(chan []byte, 16)}
-	c2 := &Client{UserID: "u-dnd", DeviceID: "dev-2", Role: "admin", Active: false, Send: make(chan []byte, 16)}
+	c1 := &Client{UserID: "u-dnd", DeviceID: "dev-1", Role: "admin", Active: true, Send: make(chan outboundFrame, 16)}
+	c2 := &Client{UserID: "u-dnd", DeviceID: "dev-2", Role: "admin", Active: false, Send: make(chan outboundFrame, 16)}
 	hub.mu.Lock()
 	hub.clients["dev-1"] = c1
 	hub.clients["dev-2"] = c2

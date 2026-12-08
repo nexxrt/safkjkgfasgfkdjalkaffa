@@ -503,6 +503,15 @@ func (s *Server) handlePrelogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) revokeLogoutTickets(userID, deviceID string, revoked map[string]struct{}) {
+	s.auth.RevokeWebSocketTicketsForSessions(userID, deviceID, revoked)
+}
+
+func (s *Server) applyLogoutEffects(userID, deviceID string, revoked map[string]struct{}) {
+	s.revokeLogoutTickets(userID, deviceID, revoked)
+	s.hub.DisconnectRevokedSessions(userID, deviceID, revoked)
+}
+
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(ctxUserID).(string)
 	deviceID, _ := r.Context().Value(ctxDeviceID).(string)
@@ -510,17 +519,26 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	count, err := s.store.DeleteSessionsForDevice(userID, deviceID)
+	authorization := r.Header.Get("Authorization")
+	if !strings.HasPrefix(authorization, "Bearer ") {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	token := strings.TrimSpace(strings.TrimPrefix(authorization, "Bearer "))
+	if token == "" {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	revoked, err := s.store.RevokeDeviceSessionsForSession(auth.HashString(token), userID, deviceID, time.Now().Unix())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "session revocation failed")
 		return
 	}
-	if count == 0 {
+	if len(revoked) == 0 {
 		writeErr(w, http.StatusUnauthorized, "session already revoked")
 		return
 	}
-	s.auth.RevokeWebSocketTicketsForDevice(userID, deviceID)
-	s.hub.DisconnectDevice(deviceID)
+	s.applyLogoutEffects(userID, deviceID, revoked)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

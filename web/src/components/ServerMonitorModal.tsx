@@ -3,7 +3,7 @@
 import React from "react";
 import { RefreshCw, ShieldAlert, X } from "lucide-react";
 import type { ServerMetricsState } from "@/hooks/useWebSocketConnection";
-import { isServerVersionNewer, normalizeVersionStr } from "@/components/TamagotchiPet";
+import { isServerVersionNewer, normalizeVersionStr } from "@/module-sdk/version-display";
 
 export interface TelemetryPoint {
   ts: number;

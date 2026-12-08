@@ -132,6 +132,16 @@ func ValidatePermissionsMap(patch map[string]bool) error {
 // UpdateUserPermissions merges validated permission overrides into users.permissions_json
 // for a human user account and returns the updated User with resolved Permissions.
 func (s *Store) UpdateUserPermissions(userID string, patch map[string]bool) (User, error) {
+	return s.UpdateUserAuthority(userID, nil, patch)
+}
+
+// UpdateUserAuthority applies a role change and permission overrides in one
+// transaction and returns the committed authority snapshot. Caller authorization
+// remains the responsibility of the calling operation.
+func (s *Store) UpdateUserAuthority(userID string, role *string, patch map[string]bool) (User, error) {
+	if role != nil && *role != "admin" && *role != "member" {
+		return User{}, ErrConflict
+	}
 	if err := ValidatePermissionsMap(patch); err != nil {
 		return User{}, fmt.Errorf("%w: %v", ErrConflict, err)
 	}
@@ -140,34 +150,56 @@ func (s *Store) UpdateUserPermissions(userID string, patch map[string]bool) (Use
 		return User{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if role != nil {
+		if err := updateUserRoleTx(tx, userID, *role); err != nil {
+			return User{}, err
+		}
+	}
+	if role == nil || len(patch) != 0 {
+		if err := updateUserPermissionsTx(tx, userID, patch); err != nil {
+			return User{}, err
+		}
+	}
+	updated, err := getUserByID(tx, userID)
+	if err != nil {
+		return User{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return User{}, err
+	}
+	return updated, nil
+}
 
+func updateUserPermissionsTx(tx *sql.Tx, userID string, patch map[string]bool) error {
 	var existingJSON string
 	var isBot int
 	if err := tx.QueryRow(`SELECT permissions_json, is_bot FROM users WHERE user_id = ?`, userID).Scan(&existingJSON, &isBot); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return User{}, ErrNotFound
+			return ErrNotFound
 		}
-		return User{}, err
+		return err
 	}
 	if isBot != 0 {
-		return User{}, ErrConflict
+		return ErrConflict
 	}
 	merged := make(map[string]bool)
 	if existingJSON != "" && existingJSON != "{}" {
-		_ = json.Unmarshal([]byte(existingJSON), &merged)
+		if err := json.Unmarshal([]byte(existingJSON), &merged); err != nil {
+			return err
+		}
+		if merged == nil {
+			merged = make(map[string]bool)
+		}
 	}
 	for k, v := range patch {
 		merged[k] = v
 	}
 	encoded, err := json.Marshal(merged)
 	if err != nil {
-		return User{}, err
+		return err
 	}
 	if _, err := tx.Exec(`UPDATE users SET permissions_json = ? WHERE user_id = ?`, string(encoded), userID); err != nil {
-		return User{}, err
+		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return User{}, err
-	}
-	return s.GetUserByID(userID)
+	return nil
 }

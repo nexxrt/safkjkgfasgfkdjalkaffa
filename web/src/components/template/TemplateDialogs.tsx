@@ -537,6 +537,8 @@ export function PluginsDialog({
   onSetModuleLocallyDisabled,
   registryState = "ready",
   registryError = null,
+  localRegistryIssue = null,
+  onReloadLocalPlugins,
   onRefreshModules,
   pinnedIds,
   onTogglePin,
@@ -557,6 +559,8 @@ export function PluginsDialog({
   onSetModuleLocallyDisabled?: (moduleId: string, disabled: boolean) => void;
   registryState?: ModuleRegistryState;
   registryError?: string | null;
+  localRegistryIssue?: string | null;
+  onReloadLocalPlugins?: () => Promise<void>;
   onRefreshModules?: () => Promise<unknown>;
   pinnedIds: string[];
   onTogglePin: (moduleId: string) => void;
@@ -578,7 +582,8 @@ export function PluginsDialog({
   const [onlyPinned, setOnlyPinned] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [selectedSettingsMod, setSelectedSettingsMod] = useState<ModuleState | null>(null);
+  const [selectedSettingsId, setSelectedSettingsId] = useState<string | null>(null);
+  const selectedSettingsMod = modules.find((mod) => mod.module_id === selectedSettingsId);
 
   // Install third-party module form state
   const [newId, setNewId] = useState("");
@@ -846,7 +851,7 @@ export function PluginsDialog({
                 className="catalog-icon-btn"
                 aria-label={`Настройки ${m.manifest.name}`}
                 title="Настройки модуля"
-                onClick={() => setSelectedSettingsMod((prev) => (prev?.module_id === m.module_id ? null : m))}
+                onClick={() => setSelectedSettingsId((prev) => (prev === m.module_id ? null : m.module_id))}
               >
                 <TIcon id="tune" />
               </button>
@@ -1173,6 +1178,18 @@ export function PluginsDialog({
           </details>
 
           <div id="plugin-catalog">
+            {localRegistryIssue && (
+              <div role="alert" id="plugins-local-registry-issue" className="studio-options">
+                <p>{localRegistryIssue}</p>
+                {onReloadLocalPlugins && registryState === "ready" && (
+                  <button type="button" className="secondary" onClick={() => {
+                    void onReloadLocalPlugins().catch(() => setFeedback("Не удалось повторно прочитать локальный реестр"));
+                  }}>
+                    Проверить снова
+                  </button>
+                )}
+              </div>
+            )}
             {registryState === "error" && (
               <div
                 id="plugins-registry-error"
@@ -1252,9 +1269,17 @@ export function PluginsDialog({
                     {field.label}
                     <input
                       defaultValue={String(selectedSettingsMod.settings?.[field.key] ?? field.default ?? "")}
-                      onBlur={(e) => {
-                        const val = field.type === "number" ? Number(e.target.value) : e.target.value;
-                        void onUpdateModuleSettings(selectedSettingsMod.module_id, { [field.key]: val });
+                      onBlur={async (e) => {
+                        const input = e.currentTarget;
+                        const attempted = input.value;
+                        const val = field.type === "number" ? Number(attempted) : attempted;
+                        setFeedback("");
+                        try {
+                          await onUpdateModuleSettings(selectedSettingsMod.module_id, { [field.key]: val });
+                        } catch (err) {
+                          if (input.isConnected && input.value === attempted) input.value = input.defaultValue;
+                          setFeedback(err instanceof Error ? err.message : "Ошибка сохранения настройки");
+                        }
                       }}
                     />
                   </label>

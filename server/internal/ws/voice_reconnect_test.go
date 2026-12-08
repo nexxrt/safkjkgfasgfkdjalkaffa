@@ -19,7 +19,7 @@ func drainClientEvents(c *Client) []Envelope {
 				return out
 			}
 			var env Envelope
-			if err := json.Unmarshal(raw, &env); err == nil {
+			if err := json.Unmarshal(raw.payload, &env); err == nil {
 				out = append(out, env)
 			}
 		default:
@@ -49,8 +49,8 @@ func openVoiceTestHub(t *testing.T) (*Hub, *store.Store) {
 
 func TestUnregisterReplacedClientDoesNotEvictSFUOrVoiceRoom(t *testing.T) {
 	hub, _ := openVoiceTestHub(t)
-	oldClient := &Client{UserID: "u1", DeviceID: "dev-1", Role: "member", Send: make(chan []byte, 32)}
-	newClient := &Client{UserID: "u1", DeviceID: "dev-1", Role: "member", Send: make(chan []byte, 32)}
+	oldClient := &Client{UserID: "u1", DeviceID: "dev-1", Role: "member", Send: make(chan outboundFrame, 32)}
+	newClient := &Client{UserID: "u1", DeviceID: "dev-1", Role: "member", Send: make(chan outboundFrame, 32)}
 
 	hub.mu.Lock()
 	hub.clients["dev-1"] = oldClient
@@ -111,15 +111,16 @@ func TestUnregisterReplacedClientDoesNotEvictSFUOrVoiceRoom(t *testing.T) {
 }
 
 func TestSFUOfferMissingPeerEmitsRejoinRequired(t *testing.T) {
-	hub, _ := openVoiceTestHub(t)
-	client := &Client{UserID: "u1", DeviceID: "dev-missing", Role: "member", Send: make(chan []byte, 16)}
+	hub, _, _, member, _ := setupHubWithUsersAndChannels(t)
+	t.Cleanup(hub.CloseSFU)
+	client := &Client{UserID: member, DeviceID: "dev-bob", Role: "member", Send: make(chan outboundFrame, 16)}
 	hub.mu.Lock()
 	hub.clients[client.DeviceID] = client
 	hub.mu.Unlock()
 	defer hub.unregister(client)
 
 	payload, _ := json.Marshal(map[string]any{
-		"room_id": "room_voice-1",
+		"room_id": "room_general",
 		"sdp":     "v=0",
 	})
 	hub.handleMessage(client, Envelope{
@@ -133,7 +134,7 @@ func TestSFUOfferMissingPeerEmitsRejoinRequired(t *testing.T) {
 		if ev.Type == "sfu.rejoin_required" {
 			var p map[string]any
 			_ = json.Unmarshal(ev.Payload, &p)
-			if p["room_id"] == "room_voice-1" && p["reason"] == "peer_missing" {
+			if p["room_id"] == "room_general" && p["reason"] == "peer_missing" {
 				foundRejoin = true
 			}
 		}
@@ -148,8 +149,8 @@ func TestSFUOfferMissingPeerEmitsRejoinRequired(t *testing.T) {
 
 func TestVoiceJoinEvictsPriorDeviceOfSameUser(t *testing.T) {
 	hub, _ := openVoiceTestHub(t)
-	dev1 := &Client{UserID: "u1", DeviceID: "dev-1", Role: "member", Send: make(chan []byte, 32)}
-	dev2 := &Client{UserID: "u1", DeviceID: "dev-2", Role: "member", Send: make(chan []byte, 32)}
+	dev1 := &Client{UserID: "u1", DeviceID: "dev-1", Role: "member", Send: make(chan outboundFrame, 32)}
+	dev2 := &Client{UserID: "u1", DeviceID: "dev-2", Role: "member", Send: make(chan outboundFrame, 32)}
 
 	hub.mu.Lock()
 	hub.clients["dev-1"] = dev1
@@ -187,9 +188,9 @@ func TestVoiceJoinEvictsPriorDeviceOfSameUser(t *testing.T) {
 
 func TestCallClaimedRelaysOnlyToOtherDevicesOfSameUser(t *testing.T) {
 	hub, _ := openVoiceTestHub(t)
-	u1Dev1 := &Client{UserID: "u1", DeviceID: "dev-1", Role: "member", Send: make(chan []byte, 16)}
-	u1Dev2 := &Client{UserID: "u1", DeviceID: "dev-2", Role: "member", Send: make(chan []byte, 16)}
-	u2Dev3 := &Client{UserID: "u2", DeviceID: "dev-3", Role: "member", Send: make(chan []byte, 16)}
+	u1Dev1 := &Client{UserID: "u1", DeviceID: "dev-1", Role: "member", Send: make(chan outboundFrame, 16)}
+	u1Dev2 := &Client{UserID: "u1", DeviceID: "dev-2", Role: "member", Send: make(chan outboundFrame, 16)}
+	u2Dev3 := &Client{UserID: "u2", DeviceID: "dev-3", Role: "member", Send: make(chan outboundFrame, 16)}
 
 	hub.mu.Lock()
 	hub.clients["dev-1"] = u1Dev1
@@ -227,9 +228,9 @@ func TestCallClaimedRelaysOnlyToOtherDevicesOfSameUser(t *testing.T) {
 
 func TestVoiceKeyRequestRelaysStrictlyWithinVoiceChannel(t *testing.T) {
 	hub, _ := openVoiceTestHub(t)
-	leader := &Client{UserID: "u1", DeviceID: "dev-a", Role: "member", Send: make(chan []byte, 32)}
-	joiner := &Client{UserID: "u2", DeviceID: "dev-b", Role: "member", Send: make(chan []byte, 32)}
-	outsider := &Client{UserID: "u3", DeviceID: "dev-c", Role: "member", Send: make(chan []byte, 32)}
+	leader := &Client{UserID: "u1", DeviceID: "dev-a", Role: "member", Send: make(chan outboundFrame, 32)}
+	joiner := &Client{UserID: "u2", DeviceID: "dev-b", Role: "member", Send: make(chan outboundFrame, 32)}
+	outsider := &Client{UserID: "u3", DeviceID: "dev-c", Role: "member", Send: make(chan outboundFrame, 32)}
 
 	hub.mu.Lock()
 	hub.clients["dev-a"] = leader
@@ -276,5 +277,74 @@ func TestVoiceKeyRequestRelaysStrictlyWithinVoiceChannel(t *testing.T) {
 	hub.handleMessage(outsider, Envelope{Type: "voice.key_request", Payload: reqPayload})
 	if evLeader2 := drainClientEvents(leader); len(evLeader2) != 0 {
 		t.Fatalf("outsider voice.key_request must be rejected: %+v", evLeader2)
+	}
+}
+
+// Isolate the selection/cleanup boundary of the administrative ACL path.
+// The production join and leave methods establish the roster incarnations.
+func TestVoiceAdministrativeCapturedRosterIncarnation(t *testing.T) {
+	for _, change := range []string{"leave-rejoin", "new-session", "unchanged"} {
+		t.Run(change, func(t *testing.T) {
+			h, st, admin, user, _ := setupHubWithUsersAndChannels(t)
+			t.Cleanup(h.CloseSFU)
+			const room, device = "voice-admin-incarnation", "dev-bob"
+			if err := st.CreateChannelWithACL(store.Channel{ChannelID: room, Name: room, Kind: "voice", CreatedBy: admin, CreatedAt: 1, AllowedUsers: []string{user}}); err != nil {
+				t.Fatal(err)
+			}
+			client := &Client{UserID: user, DeviceID: device, Role: "member", sessionTokenHash: "old-session", Send: make(chan outboundFrame, 32)}
+			h.mu.Lock()
+			h.clients[device] = client
+			h.mu.Unlock()
+			h.handleVoiceJoin(client, room, false, false, false, false, true)
+			h.mu.RLock()
+			old := h.voiceRooms[room][device]
+			h.mu.RUnlock()
+			if old == nil || old.sessionHash != "old-session" {
+				t.Fatal("initial admitting identity missing")
+			}
+			if change == "leave-rejoin" {
+				h.handleVoiceLeave(client, room)
+				h.handleVoiceJoin(client, room, true, false, false, false, true)
+			}
+			if change == "new-session" {
+				client = &Client{UserID: user, DeviceID: device, Role: "member", sessionTokenHash: "new-session", Send: make(chan outboundFrame, 32)}
+				h.mu.Lock()
+				h.clients[device] = client
+				h.mu.Unlock()
+				h.handleVoiceJoin(client, room, true, false, false, false, true)
+			}
+			h.mu.Lock()
+			current := h.voiceRooms[room][device]
+			ev, removed := h.removeCapturedVoiceAdminLocked(room, old)
+			remaining := h.voiceRooms[room][device]
+			reverse := h.voiceDeviceRoom[device]
+			h.mu.Unlock()
+			if change == "unchanged" {
+				if !removed || ev == nil || ev.client != client || remaining != nil || reverse != "" {
+					t.Fatal("current roster removal failed")
+				}
+				h.queueVoiceAdminEviction(ev, room, "access_revoked")
+				events := drainClientEvents(client)
+				count := 0
+				for _, event := range events {
+					if event.Type == "voice.evicted" {
+						count++
+					}
+				}
+				if count != 1 {
+					t.Fatalf("eviction count=%d", count)
+				}
+				return
+			}
+			if removed || ev != nil || current == nil || current == old || remaining != current || reverse != room || !current.Muted {
+				t.Fatal("stale roster cleanup changed the successor")
+			}
+			h.mu.RLock()
+			snapshot := h.snapshotVoiceParticipantsLocked(room)
+			h.mu.RUnlock()
+			if len(snapshot) != 1 || snapshot[0].sessionHash != "" {
+				t.Fatal("public roster snapshot retained admitting credential")
+			}
+		})
 	}
 }

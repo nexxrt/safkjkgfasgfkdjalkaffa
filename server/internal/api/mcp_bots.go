@@ -191,19 +191,11 @@ func (s *Server) handleCreateMCPWebSocketTicket(w http.ResponseWriter, r *http.R
 		writeErr(w, http.StatusTooManyRequests, "mcp rate limit exceeded")
 		return
 	}
-	if !actor.HasScope(mcp.ScopeChatRead) && !actor.HasScope(mcp.ScopeKanbanRead) && !actor.HasScope(mcp.ScopePlatformRead) && !actor.HasScope(mcp.ScopeWhiteboardRead) && !actor.HasScope(mcp.ScopeUsersRead) && !actor.HasScope(mcp.ScopeChannelsRead) {
+	if !actor.CanSubscribeWebSocket() {
 		writeErr(w, http.StatusForbidden, "at least one read scope is required for WebSocket subscription")
 		return
 	}
-	scopes := make([]string, 0, len(actor.Scopes))
-	for sc := range actor.Scopes {
-		scopes = append(scopes, sc)
-	}
-	allowedChans := make([]string, 0, len(actor.AllowedChannels))
-	for ch := range actor.AllowedChannels {
-		allowedChans = append(allowedChans, ch)
-	}
-	ticket, expiresAt, err := s.auth.NewMCPWebSocketTicket(actor.UserID, actor.DeviceID, actor.Role, actor.KeyID, scopes, allowedChans)
+	ticket, expiresAt, err := actor.NewWebSocketTicket(s.auth)
 	if err != nil {
 		if errors.Is(err, auth.ErrWSTicketRateLimited) {
 			writeErr(w, http.StatusTooManyRequests, "websocket ticket requested too frequently")

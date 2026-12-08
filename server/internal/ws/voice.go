@@ -2,13 +2,16 @@ package ws
 
 import (
 	"encoding/json"
+	"errors"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/pion/webrtc/v4"
 
 	"hypercord/server/internal/sfu"
+	"hypercord/server/internal/store"
 )
 
 // VoiceParticipant describes one live connected device inside a multi-user voice channel.
@@ -22,6 +25,8 @@ type VoiceParticipant struct {
 	ScreenOn  bool   `json:"screen_on"`
 	MediaE2EE bool   `json:"media_e2ee"`
 	JoinedAt  int64  `json:"joined_at"`
+	// Immutable admitting credential; never serialized.
+	sessionHash string
 }
 
 // VoiceRoomSnapshot summarizes active participants for a single voice channel.
@@ -85,7 +90,9 @@ func (h *Hub) snapshotVoiceParticipantsLocked(channelID string) []VoiceParticipa
 	}
 	out := make([]VoiceParticipant, 0, len(members))
 	for _, p := range members {
-		out = append(out, *p)
+		value := *p
+		value.sessionHash = ""
+		out = append(out, value)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].JoinedAt != out[j].JoinedAt {
@@ -129,42 +136,88 @@ func (h *Hub) VoiceRoomsSnapshotForUser(userID, role string) []VoiceRoomSnapshot
 	return out
 }
 
+// queuedVoiceSnapshot holds the original, server-captured room set and
+// roster values. Delivery may narrow that set, but must never add rooms.
+type queuedVoiceSnapshot struct {
+	rooms []VoiceRoomSnapshot
+	ts    int64
+}
+
 func (h *Hub) sendVoiceSnapshot(c *Client) {
 	liveRole, active := h.liveClientRole(c)
-	if !active {
+	if !active || c.isMCPClient() {
 		return
 	}
-	rooms := h.VoiceRoomsSnapshotForUser(c.UserID, liveRole)
-	raw, _ := json.Marshal(map[string]any{"rooms": rooms})
-	h.sendRaw(c, Envelope{
-		Type:    "voice.snapshot",
-		TS:      time.Now().Unix(),
-		Payload: raw,
-	})
+	snapshot := &queuedVoiceSnapshot{rooms: h.VoiceRoomsSnapshotForUser(c.UserID, liveRole), ts: time.Now().Unix()}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.clients[c.DeviceID] != c {
+		return
+	}
+	c.trySend(outboundFrame{voiceSnapshot: snapshot})
+}
+
+func (h *Hub) renderVoiceSnapshot(c *Client, snapshot *queuedVoiceSnapshot) ([]byte, error) {
+	if h.store == nil || c.isMCPClient() {
+		return nil, errors.New("voice snapshot recipient unavailable")
+	}
+	ids := make([]string, 0, len(snapshot.rooms))
+	for _, room := range snapshot.rooms {
+		ids = append(ids, room.ChannelID)
+	}
+	visible, err := h.store.FilterVoiceSnapshotChannels(ids, c.UserID, c.DeviceID, c.sessionTokenHash)
+	if err != nil {
+		return nil, err
+	}
+	h.mu.RLock()
+	current := h.clients[c.DeviceID] == c
+	h.mu.RUnlock()
+	if !current {
+		return nil, errors.New("voice snapshot recipient replaced")
+	}
+	rooms := make([]VoiceRoomSnapshot, 0, len(snapshot.rooms))
+	for _, room := range snapshot.rooms {
+		if visible[room.ChannelID] {
+			rooms = append(rooms, room)
+		}
+	}
+	raw, err := json.Marshal(map[string]any{"rooms": rooms})
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(Envelope{Type: "voice.snapshot", TS: snapshot.ts, Payload: raw})
 }
 
 func (h *Hub) EvictVoiceUser(userID string) {
 	if userID == "" {
 		return
 	}
-	h.mu.RLock()
-	var devIDs []string
-	for devID, chID := range h.voiceDeviceRoom {
-		if rm, ok := h.voiceRooms[chID]; ok {
-			if p, exists := rm[devID]; exists && p.UserID == userID {
-				devIDs = append(devIDs, devID)
-			}
-		}
+	type removal struct {
+		channelID string
+		recipient *queuedVoiceAdminEviction
+		peer      sfu.PeerRef
 	}
-	h.mu.RUnlock()
-	for _, devID := range devIDs {
-		h.removeDeviceFromVoice(devID)
-		if h.sfu != nil {
-			h.sfu.RemoveDevice(devID)
+	h.mu.Lock()
+	var removals []removal
+	for devID, chID := range h.voiceDeviceRoom {
+		p := h.voiceRooms[chID][devID]
+		if p == nil || p.UserID != userID {
+			continue
 		}
-		h.SendToDevice(devID, "voice.evicted", map[string]any{
-			"reason": "permission_revoked",
-		})
+		r := removal{channelID: chID, recipient: h.captureVoiceAdminRecipientLocked(p)}
+		if h.sfu != nil {
+			r.peer = h.sfu.CaptureDevicePeer(devID)
+		}
+		h.removeDeviceFromVoiceLocked(devID)
+		removals = append(removals, r)
+	}
+	h.mu.Unlock()
+	for _, r := range removals {
+		h.broadcastVoiceRoomUpdate(r.channelID)
+		if h.sfu != nil {
+			h.sfu.RemoveCapturedPeer(r.peer)
+		}
+		h.queueVoiceAdminEviction(r.recipient, "", "permission_revoked")
 	}
 }
 
@@ -186,8 +239,17 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 	if channelID == "" || len(channelID) > 128 || h.store == nil {
 		return
 	}
+	// Serialize the authority check and roster publication with administrative
+	// roster selection. A join waiting behind a completed revocation must
+	// not publish using a pre-lock ACL or permission result.
+	h.mu.Lock()
+	if h.clients[c.DeviceID] != c {
+		h.mu.Unlock()
+		return
+	}
 	ch, err := h.store.GetChannel(channelID)
 	if err != nil || ch.Kind != "voice" {
+		h.mu.Unlock()
 		h.SendToDevice(c.DeviceID, "voice.error", map[string]any{
 			"channel_id": channelID,
 			"error":      "voice channel not found",
@@ -196,6 +258,7 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 	}
 	liveRole, perms, active := h.liveClientAccess(c)
 	if !active || !perms.CanUseVoice {
+		h.mu.Unlock()
 		h.SendToDevice(c.DeviceID, "voice.error", map[string]any{
 			"channel_id": channelID,
 			"error":      "voice permission denied",
@@ -204,6 +267,7 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 	}
 	allowed, err := h.store.CanUserAccessChannel(channelID, c.UserID, liveRole)
 	if err != nil || !allowed {
+		h.mu.Unlock()
 		h.SendToDevice(c.DeviceID, "voice.error", map[string]any{
 			"channel_id": channelID,
 			"error":      "channel access denied",
@@ -216,13 +280,14 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 	}
 
 	type evictedVoiceDevice struct {
-		deviceID  string
+		client    *Client
+		peer      sfu.PeerRef
 		channelID string
 	}
 	var evicted []evictedVoiceDevice
 
 	var prevChannelID string
-	h.mu.Lock()
+	var prevPeer sfu.PeerRef
 	if h.voiceRooms == nil {
 		h.voiceRooms = make(map[string]map[string]*VoiceParticipant)
 	}
@@ -235,7 +300,11 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 			if part != nil && part.UserID == c.UserID && devID != c.DeviceID {
 				delete(members, devID)
 				delete(h.voiceDeviceRoom, devID)
-				evicted = append(evicted, evictedVoiceDevice{deviceID: devID, channelID: cid})
+				ev := evictedVoiceDevice{client: h.clients[devID], channelID: cid}
+				if h.sfu != nil {
+					ev.peer = h.sfu.CaptureDevicePeer(devID)
+				}
+				evicted = append(evicted, ev)
 			}
 		}
 		if len(members) == 0 {
@@ -244,6 +313,9 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 	}
 	if prev, ok := h.voiceDeviceRoom[c.DeviceID]; ok && prev != "" && prev != channelID {
 		prevChannelID = prev
+		if h.sfu != nil {
+			prevPeer = h.sfu.CaptureRoomPeer("room_"+prev, c.DeviceID)
+		}
 		if pm := h.voiceRooms[prev]; pm != nil {
 			delete(pm, c.DeviceID)
 			if len(pm) == 0 {
@@ -262,12 +334,9 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 		notifiedOnFull := map[string]bool{}
 		for _, ev := range evicted {
 			if h.sfu != nil {
-				h.sfu.RemoveDevice(ev.deviceID)
+				h.sfu.RemoveCapturedPeer(ev.peer)
 			}
-			h.SendToDevice(ev.deviceID, "voice.evicted", map[string]any{
-				"channel_id": ev.channelID,
-				"reason":     "connected_elsewhere",
-			})
+			h.queueVoiceTransferEviction(ev.client, ev.channelID)
 			if !notifiedOnFull[ev.channelID] {
 				notifiedOnFull[ev.channelID] = true
 				h.broadcastVoiceRoomUpdate(ev.channelID)
@@ -275,7 +344,7 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 		}
 		if prevChannelID != "" {
 			if h.sfu != nil {
-				h.sfu.Leave("room_"+prevChannelID, c.DeviceID)
+				h.sfu.RemoveCapturedPeer(prevPeer)
 			}
 			if !notifiedOnFull[prevChannelID] {
 				h.broadcastVoiceRoomUpdate(prevChannelID)
@@ -288,7 +357,8 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 		return
 	}
 	now := time.Now().Unix()
-	if existing, ok := roomMembers[c.DeviceID]; ok {
+	if existing := roomMembers[c.DeviceID]; existing != nil &&
+		existing.UserID == c.UserID && existing.sessionHash == c.sessionTokenHash {
 		existing.Muted = muted
 		existing.Deafened = deafened
 		existing.CamOn = camOn
@@ -296,28 +366,27 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 		existing.MediaE2EE = mediaE2EE
 	} else {
 		roomMembers[c.DeviceID] = &VoiceParticipant{
-			UserID:    c.UserID,
-			DeviceID:  c.DeviceID,
-			Muted:     muted,
-			Deafened:  deafened,
-			CamOn:     camOn,
-			ScreenOn:  screenOn,
-			MediaE2EE: mediaE2EE,
-			JoinedAt:  now,
+			UserID:      c.UserID,
+			DeviceID:    c.DeviceID,
+			Muted:       muted,
+			Deafened:    deafened,
+			CamOn:       camOn,
+			ScreenOn:    screenOn,
+			MediaE2EE:   mediaE2EE,
+			JoinedAt:    now,
+			sessionHash: c.sessionTokenHash,
 		}
 	}
+	c.mediaJoinEpoch++
 	h.voiceDeviceRoom[c.DeviceID] = channelID
 	h.mu.Unlock()
 
 	notifiedRooms := map[string]bool{channelID: true}
 	for _, ev := range evicted {
 		if h.sfu != nil {
-			h.sfu.RemoveDevice(ev.deviceID)
+			h.sfu.RemoveCapturedPeer(ev.peer)
 		}
-		h.SendToDevice(ev.deviceID, "voice.evicted", map[string]any{
-			"channel_id": ev.channelID,
-			"reason":     "connected_elsewhere",
-		})
+		h.queueVoiceTransferEviction(ev.client, ev.channelID)
 		if !notifiedRooms[ev.channelID] {
 			notifiedRooms[ev.channelID] = true
 			h.broadcastVoiceRoomUpdate(ev.channelID)
@@ -325,7 +394,7 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 	}
 	if prevChannelID != "" {
 		if h.sfu != nil {
-			h.sfu.Leave("room_"+prevChannelID, c.DeviceID)
+			h.sfu.RemoveCapturedPeer(prevPeer)
 		}
 		if !notifiedRooms[prevChannelID] {
 			notifiedRooms[prevChannelID] = true
@@ -335,19 +404,56 @@ func (h *Hub) handleVoiceJoin(c *Client, channelID string, muted, deafened, camO
 	h.broadcastVoiceRoomUpdate(channelID)
 }
 
+// Voice-transfer eviction is a control for the socket and absence of
+// membership established by the original roster mutation. Suppress it if
+// the recipient has since joined again, including an SFU-only session.
+// Caller holds h.mu; capture does not invoke Manager callbacks.
+func (h *Hub) voiceTransferEvictionCurrentLocked(c *Client) bool {
+	return c != nil && h.clients[c.DeviceID] == c && h.voiceDeviceRoom[c.DeviceID] == "" &&
+		(h.sfu == nil || h.sfu.CaptureDevicePeer(c.DeviceID) == (sfu.PeerRef{}))
+}
+
+func (h *Hub) queueVoiceTransferEviction(c *Client, channelID string) {
+	raw, _ := json.Marshal(map[string]any{"channel_id": channelID, "reason": "connected_elsewhere"})
+	b, _ := json.Marshal(Envelope{Type: "voice.evicted", ID: uuid.NewString(), TS: time.Now().Unix(), Payload: raw})
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.voiceTransferEvictionCurrentLocked(c) {
+		c.trySend(outboundFrame{payload: b, voiceTransferEviction: true})
+	}
+}
+
+func (h *Hub) canDeliverVoiceTransferEviction(c *Client) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.voiceTransferEvictionCurrentLocked(c)
+}
+
 func (h *Hub) handleVoiceLeave(c *Client, channelID string) {
 	if c == nil || c.isMCPClient() {
 		return
 	}
 	channelID = strings.TrimSpace(channelID)
 	h.mu.Lock()
+	if h.clients[c.DeviceID] != c {
+		h.mu.Unlock()
+		return
+	}
 	cur := h.voiceDeviceRoom[c.DeviceID]
 	if cur == "" || (channelID != "" && cur != channelID) {
-		h.mu.Unlock()
+		var peer sfu.PeerRef
 		if channelID != "" && h.sfu != nil {
-			h.sfu.Leave("room_"+channelID, c.DeviceID)
+			peer = h.sfu.CaptureRoomPeer("room_"+channelID, c.DeviceID)
+		}
+		h.mu.Unlock()
+		if h.sfu != nil {
+			h.sfu.RemoveCapturedPeer(peer)
 		}
 		return
+	}
+	var peer sfu.PeerRef
+	if h.sfu != nil {
+		peer = h.sfu.CaptureRoomPeer("room_"+cur, c.DeviceID)
 	}
 	delete(h.voiceDeviceRoom, c.DeviceID)
 	if members := h.voiceRooms[cur]; members != nil {
@@ -359,13 +465,14 @@ func (h *Hub) handleVoiceLeave(c *Client, channelID string) {
 	h.mu.Unlock()
 
 	if h.sfu != nil {
-		h.sfu.Leave("room_"+cur, c.DeviceID)
+		h.sfu.RemoveCapturedPeer(peer)
 	}
 	h.broadcastVoiceRoomUpdate(cur)
 }
 
-func (h *Hub) removeDeviceFromVoice(deviceID string) {
-	h.mu.Lock()
+// removeDeviceFromVoiceLocked removes the current roster entry while h.mu
+// is held. The caller publishes an updated snapshot after releasing the lock.
+func (h *Hub) removeDeviceFromVoiceLocked(deviceID string) string {
 	cur := h.voiceDeviceRoom[deviceID]
 	if cur != "" {
 		delete(h.voiceDeviceRoom, deviceID)
@@ -376,10 +483,7 @@ func (h *Hub) removeDeviceFromVoice(deviceID string) {
 			}
 		}
 	}
-	h.mu.Unlock()
-	if cur != "" {
-		h.broadcastVoiceRoomUpdate(cur)
-	}
+	return cur
 }
 
 func (h *Hub) handleVoiceState(c *Client, muted, deafened, speaking, camOn, screenOn bool) {
@@ -387,6 +491,12 @@ func (h *Hub) handleVoiceState(c *Client, muted, deafened, speaking, camOn, scre
 		return
 	}
 	h.mu.Lock()
+	// The frame may have been read before this socket was replaced.
+	// Check the connection incarnation in the roster mutation lock.
+	if h.clients[c.DeviceID] != c {
+		h.mu.Unlock()
+		return
+	}
 	cur := h.voiceDeviceRoom[c.DeviceID]
 	if cur == "" {
 		h.mu.Unlock()
@@ -419,20 +529,71 @@ func (h *Hub) handleVoiceState(c *Client, muted, deafened, speaking, camOn, scre
 	}
 }
 
+// queuedVoiceKey captures both endpoints at admission. Participant objects
+// survive in-room state changes but not leave/rejoin.
+type queuedVoiceKey struct {
+	source                     *Client
+	sourceMember, targetMember *VoiceParticipant
+}
+
+// queueVoiceKey binds a key packet to the current source and recipient
+// connections and membership incarnations.
+func (h *Hub) queueVoiceKey(sender *Client, channelID, deviceID, eventType string, payload any) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	b, err := json.Marshal(Envelope{Type: eventType, ID: uuid.NewString(), TS: time.Now().Unix(), Payload: raw})
+	if err != nil {
+		return
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	target := h.clients[deviceID]
+	members := h.voiceRooms[channelID]
+	sourceMember, targetMember := members[sender.DeviceID], members[deviceID]
+	if h.clients[sender.DeviceID] != sender || sourceMember == nil || sourceMember.UserID != sender.UserID ||
+		target == nil || target.isMCPClient() || targetMember == nil || targetMember.UserID != target.UserID ||
+		h.voiceDeviceRoom[sender.DeviceID] != channelID || h.voiceDeviceRoom[deviceID] != channelID {
+		return
+	}
+	select {
+	case target.Send <- outboundFrame{payload: b, channelID: channelID, voiceKey: &queuedVoiceKey{source: sender, sourceMember: sourceMember, targetMember: targetMember}}:
+	default:
+	}
+}
+
+func (h *Hub) canDeliverVoiceKey(c *Client, frame outboundFrame) bool {
+	key := frame.voiceKey
+	if key == nil || key.source == nil || c.isMCPClient() || key.source.isMCPClient() || h.store == nil {
+		return false
+	}
+	allowed, err := h.store.CanVoiceKeyReceive(frame.channelID,
+		store.VoicePrincipal{UserID: c.UserID, DeviceID: c.DeviceID, SessionHash: c.sessionTokenHash},
+		store.VoicePrincipal{UserID: key.source.UserID, DeviceID: key.source.DeviceID, SessionHash: key.source.sessionTokenHash})
+	return err == nil && allowed && h.currentVoiceKeyAudience(c, frame.channelID, key)
+}
+
+// Check both endpoints in one Hub snapshot, after the persisted authority
+// check. No Hub lock is held across SQLite queries or network writes.
+func (h *Hub) currentVoiceKeyAudience(c *Client, channelID string, key *queuedVoiceKey) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	current := func(client *Client, member *VoiceParticipant) bool {
+		return client != nil && member != nil && h.clients[client.DeviceID] == client &&
+			h.voiceDeviceRoom[client.DeviceID] == channelID &&
+			h.voiceRooms[channelID][client.DeviceID] == member && member.UserID == client.UserID
+	}
+	return key != nil && current(c, key.targetMember) && current(key.source, key.sourceMember)
+}
+
 // handleVoiceKeyDist relays an E2EE media key distribution packet strictly between two
 // devices currently joined to the exact same voice channel.
 func (h *Hub) handleVoiceKeyDist(c *Client, channelID, toDeviceID string, epoch int64, sealedKey, nonce string, revokeOld bool) {
 	if c == nil || c.isMCPClient() || channelID == "" || toDeviceID == "" || epoch <= 0 || sealedKey == "" || len(sealedKey) > 8192 || len(nonce) > 256 {
 		return
 	}
-	h.mu.RLock()
-	senderRoom := h.voiceDeviceRoom[c.DeviceID]
-	targetRoom := h.voiceDeviceRoom[toDeviceID]
-	h.mu.RUnlock()
-	if senderRoom != channelID || targetRoom != channelID {
-		return
-	}
-	h.SendToDevice(toDeviceID, "voice.key_dist", map[string]any{
+	h.queueVoiceKey(c, channelID, toDeviceID, "voice.key_dist", map[string]any{
 		"channel_id":      channelID,
 		"from_user_id":    c.UserID,
 		"from_device_id":  c.DeviceID,
@@ -475,37 +636,95 @@ func (h *Hub) handleVoiceKeyRequest(c *Client, channelID, toDeviceID, reason str
 		"reason":         reason,
 	}
 	for _, devID := range recipients {
-		h.SendToDevice(devID, "voice.key_request", payload)
+		h.queueVoiceKey(c, channelID, devID, "voice.key_request", payload)
+	}
+}
+
+// A removed roster entry authorizes a control only for the captured socket
+// and its media join epoch. A voice or SFU join followed by leave must not
+// revive old controls.
+type queuedVoiceAdminEviction struct {
+	client *Client
+	epoch  uint64
+}
+
+// Caller holds h.mu. The member's admitting identity is immutable.
+func (h *Hub) captureVoiceAdminRecipientLocked(p *VoiceParticipant) *queuedVoiceAdminEviction {
+	c := h.clients[p.DeviceID]
+	if c == nil || c.isMCPClient() || c.UserID != p.UserID || c.sessionTokenHash != p.sessionHash {
+		return nil
+	}
+	return &queuedVoiceAdminEviction{client: c, epoch: c.mediaJoinEpoch}
+}
+
+func (h *Hub) voiceAdminEvictionCurrentLocked(c *Client, ev *queuedVoiceAdminEviction) bool {
+	return ev != nil && ev.client == c && c != nil && c.mediaJoinEpoch == ev.epoch &&
+		h.voiceTransferEvictionCurrentLocked(c)
+}
+
+func (h *Hub) canDeliverVoiceAdminEviction(c *Client, ev *queuedVoiceAdminEviction) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.voiceAdminEvictionCurrentLocked(c, ev)
+}
+
+func (h *Hub) queueVoiceAdminEviction(ev *queuedVoiceAdminEviction, channelID, reason string) {
+	if ev == nil {
+		return
+	}
+	payload := map[string]any{"reason": reason}
+	if channelID != "" {
+		payload["channel_id"] = channelID
+	}
+	raw, _ := json.Marshal(payload)
+	b, _ := json.Marshal(Envelope{Type: "voice.evicted", ID: uuid.NewString(), TS: time.Now().Unix(), Payload: raw})
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.voiceAdminEvictionCurrentLocked(ev.client, ev) {
+		ev.client.trySend(outboundFrame{payload: b, directRecipient: true, voiceAdminEviction: ev})
 	}
 }
 
 // EvictVoiceChannel removes all participants and closes all SFU sessions for a deleted voice channel.
 func (h *Hub) EvictVoiceChannel(channelID string) {
 	h.mu.Lock()
-	members := h.voiceRooms[channelID]
-	var devIDs []string
-	for devID := range members {
-		devIDs = append(devIDs, devID)
+	var recipients []*queuedVoiceAdminEviction
+	for devID, p := range h.voiceRooms[channelID] {
+		if p != nil {
+			recipients = append(recipients, h.captureVoiceAdminRecipientLocked(p))
+		}
 		if h.voiceDeviceRoom[devID] == channelID {
 			delete(h.voiceDeviceRoom, devID)
 		}
 	}
 	delete(h.voiceRooms, channelID)
-	h.mu.Unlock()
-
+	var peers []sfu.PeerRef
 	if h.sfu != nil {
-		h.sfu.EvictRoom("room_" + channelID)
+		peers = h.sfu.CaptureRoomPeers("room_"+channelID, "")
 	}
-	for _, devID := range devIDs {
-		h.SendToDevice(devID, "voice.evicted", map[string]any{
-			"channel_id": channelID,
-			"reason":     "channel_deleted",
-		})
+	h.mu.Unlock()
+	for _, peer := range peers {
+		h.sfu.EvictCapturedPeer(peer, "channel_closed")
+	}
+	for _, ev := range recipients {
+		h.queueVoiceAdminEviction(ev, channelID, "channel_deleted")
 	}
 	h.BroadcastEvent("voice.room_update", map[string]any{
 		"channel_id":   channelID,
 		"participants": []VoiceParticipant{},
 	}, "")
+}
+
+// removeCapturedVoiceAdminLocked selects only the original roster incarnation.
+// A leave/rejoin or a new admitting session replaces its pointer.
+func (h *Hub) removeCapturedVoiceAdminLocked(channelID string, p *VoiceParticipant) (*queuedVoiceAdminEviction, bool) {
+	if p == nil || h.voiceDeviceRoom[p.DeviceID] != channelID ||
+		h.voiceRooms[channelID][p.DeviceID] != p {
+		return nil, false
+	}
+	ev := h.captureVoiceAdminRecipientLocked(p)
+	h.removeDeviceFromVoiceLocked(p.DeviceID)
+	return ev, true
 }
 
 // EvictUnauthorizedVoiceUsers kicks any active participant who lost ACL access to a voice channel.
@@ -515,42 +734,45 @@ func (h *Hub) EvictUnauthorizedVoiceUsers(channelID string) {
 	}
 	h.mu.RLock()
 	members := h.voiceRooms[channelID]
-	snapshot := make([]VoiceParticipant, 0, len(members))
+	snapshot := make([]*VoiceParticipant, 0, len(members))
 	for _, p := range members {
-		snapshot = append(snapshot, *p)
+		if p != nil {
+			snapshot = append(snapshot, p)
+		}
 	}
 	h.mu.RUnlock()
-	if len(snapshot) == 0 {
-		return
-	}
 
 	evictedAny := false
 	for _, p := range snapshot {
+		h.mu.Lock()
+		// Check the selected incarnation before consulting current ACL state.
+		// Keep the Hub lock until removal so a newer join cannot interleave.
+		if h.voiceDeviceRoom[p.DeviceID] != channelID || h.voiceRooms[channelID][p.DeviceID] != p {
+			h.mu.Unlock()
+			continue
+		}
 		role := "member"
 		if u, err := h.store.GetUserByID(p.UserID); err == nil {
 			role = u.Role
 		}
 		allowed, err := h.store.CanUserAccessChannel(channelID, p.UserID, role)
 		if err != nil || !allowed {
-			evictedAny = true
-			h.mu.Lock()
-			if m := h.voiceRooms[channelID]; m != nil {
-				delete(m, p.DeviceID)
-				if len(m) == 0 {
-					delete(h.voiceRooms, channelID)
-				}
-			}
-			if h.voiceDeviceRoom[p.DeviceID] == channelID {
-				delete(h.voiceDeviceRoom, p.DeviceID)
+			ev, removed := h.removeCapturedVoiceAdminLocked(channelID, p)
+			var peers []sfu.PeerRef
+			if removed && h.sfu != nil {
+				peers = h.sfu.CaptureRoomPeers("room_"+channelID, p.UserID)
 			}
 			h.mu.Unlock()
-			if h.sfu != nil {
-				h.sfu.EvictUserFromRoom("room_"+channelID, p.UserID)
+			if !removed {
+				continue
 			}
-			h.SendToDevice(p.DeviceID, "voice.evicted", map[string]any{
-				"channel_id": channelID,
-				"reason":     "access_revoked",
-			})
+			evictedAny = true
+			for _, peer := range peers {
+				h.sfu.EvictCapturedPeer(peer, "access_revoked")
+			}
+			h.queueVoiceAdminEviction(ev, channelID, "access_revoked")
+		} else {
+			h.mu.Unlock()
 		}
 	}
 	if evictedAny {

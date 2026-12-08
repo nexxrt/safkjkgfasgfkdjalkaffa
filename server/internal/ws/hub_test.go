@@ -44,7 +44,7 @@ func TestClientInboundRateLimitUsesBurstAndRefill(t *testing.T) {
 func TestHubSendPathsDoNotRaceWithChannelClose(t *testing.T) {
 	hub := NewHub(nil, slog.Default())
 	for i := 0; i < 500; i++ {
-		client := &Client{UserID: "user", DeviceID: "device", Send: make(chan []byte, 1)}
+		client := &Client{UserID: "user", DeviceID: "device", Send: make(chan outboundFrame, 1)}
 		hub.mu.Lock()
 		hub.clients[client.DeviceID] = client
 		hub.mu.Unlock()
@@ -275,7 +275,7 @@ func TestMessageRetryAcknowledgesExistingCommitWithoutDuplicateBroadcast(t *test
 	defer st.Close()
 
 	hub := NewHub(st, slog.Default())
-	client := &Client{UserID: "user-1", DeviceID: "device-1", Send: make(chan []byte, 8)}
+	client := &Client{UserID: "user-1", DeviceID: "device-1", Send: make(chan outboundFrame, 8)}
 	hub.mu.Lock()
 	hub.clients[client.DeviceID] = client
 	hub.mu.Unlock()
@@ -307,7 +307,7 @@ func TestMessageRetryAcknowledgesExistingCommitWithoutDuplicateBroadcast(t *test
 	}
 	select {
 	case extra := <-client.Send:
-		t.Fatalf("exact retry emitted unexpected duplicate event: %s", extra)
+		t.Fatalf("exact retry emitted unexpected duplicate event: %s", extra.payload)
 	default:
 	}
 
@@ -331,7 +331,7 @@ func TestMessageStorageFailureReturnsUncertainNotRejected(t *testing.T) {
 	}
 
 	hub := NewHub(st, slog.Default())
-	client := &Client{UserID: "user-1", DeviceID: "device-1", Send: make(chan []byte, 2)}
+	client := &Client{UserID: "user-1", DeviceID: "device-1", Send: make(chan outboundFrame, 2)}
 	hub.mu.Lock()
 	hub.clients[client.DeviceID] = client
 	hub.mu.Unlock()
@@ -350,12 +350,12 @@ func TestMessageStorageFailureReturnsUncertainNotRejected(t *testing.T) {
 	}
 }
 
-func readHubTestEnvelope(t *testing.T, events <-chan []byte) Envelope {
+func readHubTestEnvelope(t *testing.T, events <-chan outboundFrame) Envelope {
 	t.Helper()
 	select {
 	case raw := <-events:
 		var envelope Envelope
-		if err := json.Unmarshal(raw, &envelope); err != nil {
+		if err := json.Unmarshal(raw.payload, &envelope); err != nil {
 			t.Fatalf("decode Hub event: %v", err)
 		}
 		return envelope
@@ -410,9 +410,9 @@ func TestPrivateChannelWebSocketAccessAndBroadcastIsolation(t *testing.T) {
 
 	hub := NewHub(st, slog.Default())
 	RegisterWhiteboardWSModule(hub)
-	allowed := &Client{UserID: "allowed-user", DeviceID: "allowed-device", Role: "member", Send: make(chan []byte, 16)}
-	outsider := &Client{UserID: "outsider-user", DeviceID: "outsider-device", Role: "member", Send: make(chan []byte, 16)}
-	admin := &Client{UserID: "admin-user", DeviceID: "admin-device", Role: "admin", Send: make(chan []byte, 16)}
+	allowed := &Client{UserID: "allowed-user", DeviceID: "allowed-device", Role: "member", Send: make(chan outboundFrame, 16)}
+	outsider := &Client{UserID: "outsider-user", DeviceID: "outsider-device", Role: "member", Send: make(chan outboundFrame, 16)}
+	admin := &Client{UserID: "admin-user", DeviceID: "admin-device", Role: "admin", Send: make(chan outboundFrame, 16)}
 	hub.mu.Lock()
 	hub.clients[allowed.DeviceID] = allowed
 	hub.clients[outsider.DeviceID] = outsider
@@ -442,7 +442,7 @@ func TestPrivateChannelWebSocketAccessAndBroadcastIsolation(t *testing.T) {
 	}
 	select {
 	case leaked := <-outsider.Send:
-		t.Fatalf("private channel event leaked to outsider: %s", leaked)
+		t.Fatalf("private channel event leaked to outsider: %s", leaked.payload)
 	default:
 	}
 
@@ -479,7 +479,7 @@ func TestPrivateChannelWebSocketAccessAndBroadcastIsolation(t *testing.T) {
 	hub.handleMessage(outsider, Envelope{Type: "board.clear", Payload: json.RawMessage(`{"channel_id":"private-acl"}`)})
 	select {
 	case leaked := <-allowed.Send:
-		t.Fatalf("unauthorized channel event reached member: %s", leaked)
+		t.Fatalf("unauthorized channel event reached member: %s", leaked.payload)
 	default:
 	}
 	hub.handleMessage(allowed, Envelope{Type: "typing", Payload: json.RawMessage(`{"channel_id":"private-acl","active":true}`)})
@@ -517,7 +517,7 @@ func TestPrivateChannelWebSocketAccessAndBroadcastIsolation(t *testing.T) {
 	for _, recipient := range []*Client{allowed, admin} {
 		select {
 		case leaked := <-recipient.Send:
-			t.Fatalf("unauthorized event reached %s: %s", recipient.UserID, leaked)
+			t.Fatalf("unauthorized event reached %s: %s", recipient.UserID, leaked.payload)
 		default:
 		}
 	}
@@ -547,7 +547,7 @@ func TestPrivateChannelWebSocketAccessAndBroadcastIsolation(t *testing.T) {
 	for _, recipient := range []*Client{allowed, admin} {
 		select {
 		case leaked := <-recipient.Send:
-			t.Fatalf("invalid media/effect control reached %s: %s", recipient.UserID, leaked)
+			t.Fatalf("invalid media/effect control reached %s: %s", recipient.UserID, leaked.payload)
 		default:
 		}
 	}
@@ -559,7 +559,7 @@ func TestPrivateChannelWebSocketAccessAndBroadcastIsolation(t *testing.T) {
 	for _, recipient := range []*Client{allowed, admin} {
 		select {
 		case leaked := <-recipient.Send:
-			t.Fatalf("oversized channel/effect metadata reached %s: %s", recipient.UserID, leaked)
+			t.Fatalf("oversized channel/effect metadata reached %s: %s", recipient.UserID, leaked.payload)
 		default:
 		}
 	}
@@ -609,7 +609,7 @@ func TestPrivateChannelWebSocketAccessAndBroadcastIsolation(t *testing.T) {
 	for _, recipient := range []*Client{allowed, admin} {
 		select {
 		case leaked := <-recipient.Send:
-			t.Fatalf("cross-channel internal media reached %s: %s", recipient.UserID, leaked)
+			t.Fatalf("cross-channel internal media reached %s: %s", recipient.UserID, leaked.payload)
 		default:
 		}
 	}
@@ -626,7 +626,7 @@ func TestPrivateChannelWebSocketAccessAndBroadcastIsolation(t *testing.T) {
 	for _, recipient := range []*Client{allowed, admin} {
 		select {
 		case leaked := <-recipient.Send:
-			t.Fatalf("cross-channel media queue reached %s: %s", recipient.UserID, leaked)
+			t.Fatalf("cross-channel media queue reached %s: %s", recipient.UserID, leaked.payload)
 		default:
 		}
 	}
@@ -644,7 +644,7 @@ func TestPrivateChannelWebSocketAccessAndBroadcastIsolation(t *testing.T) {
 	for _, recipient := range []*Client{allowed, admin} {
 		select {
 		case leaked := <-recipient.Send:
-			t.Fatalf("oversized media queue reached %s: %s", recipient.UserID, leaked)
+			t.Fatalf("oversized media queue reached %s: %s", recipient.UserID, leaked.payload)
 		default:
 		}
 	}
@@ -669,7 +669,7 @@ func TestPrivateChannelWebSocketAccessAndBroadcastIsolation(t *testing.T) {
 	for _, recipient := range []*Client{allowed, outsider} {
 		select {
 		case leaked := <-recipient.Send:
-			t.Fatalf("admin-only key-needed event reached %s: %s", recipient.UserID, leaked)
+			t.Fatalf("admin-only key-needed event reached %s: %s", recipient.UserID, leaked.payload)
 		default:
 		}
 	}
@@ -794,7 +794,7 @@ func TestPendingSignalQueueIsBoundedDeduplicatedAndReclaimsCapacity(t *testing.T
 			t.Fatalf("expiry did not prune old entries: count=%d list=%d",
 				hub.pendingSignalCount, len(hub.pendingSignals["user-1"]))
 		}
-		client := &Client{UserID: "user-1", DeviceID: "device-1", Send: make(chan []byte, 4)}
+		client := &Client{UserID: "user-1", DeviceID: "device-1", Send: make(chan outboundFrame, 4)}
 		hub.mu.Lock()
 		hub.clients[client.DeviceID] = client
 		hub.mu.Unlock()
@@ -806,8 +806,8 @@ func TestPendingSignalQueueIsBoundedDeduplicatedAndReclaimsCapacity(t *testing.T
 		select {
 		case raw := <-client.Send:
 			var env Envelope
-			if err := json.Unmarshal(raw, &env); err != nil || env.Type != "signal" {
-				t.Fatalf("delivered pending signal envelope = %s, err=%v", raw, err)
+			if err := json.Unmarshal(raw.payload, &env); err != nil || env.Type != "signal" {
+				t.Fatalf("delivered pending signal envelope = %s, err=%v", raw.payload, err)
 			}
 		default:
 			t.Fatal("pending signal was not delivered")
@@ -836,7 +836,7 @@ func TestSignalCancelCannotRemoveAnotherDevicesPendingCall(t *testing.T) {
 	client := &Client{
 		UserID:   "550e8400-e29b-41d4-a716-446655440003",
 		DeviceID: secondSender,
-		Send:     make(chan []byte, 4),
+		Send:     make(chan outboundFrame, 4),
 	}
 	hub.handleMessage(client, Envelope{
 		Type:    "signal",

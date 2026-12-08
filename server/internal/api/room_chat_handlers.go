@@ -494,39 +494,25 @@ func (s *Server) handleAdminUpdateUserPermissions(w http.ResponseWriter, r *http
 			writeErr(w, http.StatusBadRequest, "role must be admin or member")
 			return
 		}
-		if err := s.store.UpdateUserRole(targetID, newRole); err != nil {
-			switch {
-			case errors.Is(err, store.ErrNotFound):
-				writeErr(w, http.StatusNotFound, "user not found")
-			case errors.Is(err, store.ErrConflict):
-				writeErr(w, http.StatusConflict, "cannot demote last admin or modify bot role")
-			default:
-				writeErr(w, http.StatusInternalServerError, "db error")
-			}
-			return
-		}
+		req.Role = &newRole
 	}
-	var updated store.User
-	var err error
-	if len(req.Permissions) > 0 {
-		updated, err = s.store.UpdateUserPermissions(targetID, req.Permissions)
-		if err != nil {
-			switch {
-			case errors.Is(err, store.ErrNotFound):
-				writeErr(w, http.StatusNotFound, "user not found")
-			case errors.Is(err, store.ErrConflict):
-				writeErr(w, http.StatusBadRequest, err.Error())
-			default:
-				writeErr(w, http.StatusInternalServerError, "db error")
-			}
-			return
-		}
-	} else {
-		updated, err = s.store.GetUserByID(targetID)
-		if err != nil {
+	if err := store.ValidatePermissionsMap(req.Permissions); err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("%v: %v", store.ErrConflict, err))
+		return
+	}
+	updated, err := s.store.UpdateUserAuthority(targetID, req.Role, req.Permissions)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
 			writeErr(w, http.StatusNotFound, "user not found")
-			return
+		case errors.Is(err, store.ErrLastAdmin) || (req.Role != nil && errors.Is(err, store.ErrConflict)):
+			writeErr(w, http.StatusConflict, "cannot demote last admin or modify bot role")
+		case errors.Is(err, store.ErrConflict):
+			writeErr(w, http.StatusBadRequest, err.Error())
+		default:
+			writeErr(w, http.StatusInternalServerError, "db error")
 		}
+		return
 	}
 	if !updated.Permissions.CanUseVoice && s.hub != nil {
 		s.hub.EvictVoiceUser(targetID)

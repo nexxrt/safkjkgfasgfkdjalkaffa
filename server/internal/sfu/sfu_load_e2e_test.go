@@ -28,21 +28,22 @@ type simulatedClient struct {
 	deviceID string
 	pc       *webrtc.PeerConnection
 
-	mu             sync.Mutex
-	audioTrack     *webrtc.TrackLocalStaticRTP
-	videoTrack     *webrtc.TrackLocalStaticRTP
-	receivedBytes  atomic.Uint64
-	receivedPkts   atomic.Uint64
-	opaqueMatches  atomic.Uint64
-	videoPkts      atomic.Uint64
-	remoteTrackCnt atomic.Int32
-	connectedCh    chan struct{}
-	connectedOnce  sync.Once
-	seenStreams    map[string]int
-	latenciesUs    []int64
-	interArrivalUs []int64
-	lastRxNs       int64
-	closed         bool
+	mu                 sync.Mutex
+	audioTrack         *webrtc.TrackLocalStaticRTP
+	videoTrack         *webrtc.TrackLocalStaticRTP
+	receivedBytes      atomic.Uint64
+	receivedPkts       atomic.Uint64
+	opaqueMatches      atomic.Uint64
+	replacementMatches atomic.Uint64
+	videoPkts          atomic.Uint64
+	remoteTrackCnt     atomic.Int32
+	connectedCh        chan struct{}
+	connectedOnce      sync.Once
+	seenStreams        map[string]int
+	latenciesUs        []int64
+	interArrivalUs     []int64
+	lastRxNs           int64
+	closed             bool
 }
 
 type signalBus struct {
@@ -140,6 +141,9 @@ func newSimulatedClient(t *testing.T, mgr *Manager, bus *signalBus, roomID, user
 				// Check our synthetic opaque E2EE v4 frame header: magic "HCE4" + 8-byte send UnixNano.
 				if bytes.Equal(pkt.Payload[:4], []byte("HCE4")) {
 					c.opaqueMatches.Add(1)
+					if bytes.Equal(pkt.Payload[12:], []byte("replacement-payload")) {
+						c.replacementMatches.Add(1)
+					}
 					sentNs := int64(binary.BigEndian.Uint64(pkt.Payload[4:12]))
 					latUs := (nowNs - sentNs) / 1000
 					if latUs >= 0 && latUs < 10_000_000 {
@@ -662,9 +666,19 @@ func TestSFUImpairedNetworkAndConcurrentDirectP2PCall(t *testing.T) {
 	}
 	defer p2pB.Close()
 
-	p2pTrack, _ := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2}, "p2p-a", "p2p-user-a")
-	_, _ = p2pA.AddTrack(p2pTrack)
-	dcA, _ := p2pA.CreateDataChannel("files", nil)
+	p2pTrack, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2}, "p2p-a", "p2p-user-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p2pA.AddTrack(p2pTrack); err != nil {
+		t.Fatal(err)
+	}
+	dcA, err := p2pA.CreateDataChannel("files", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dcOpenCh := make(chan struct{})
+	dcA.OnOpen(func() { close(dcOpenCh) })
 
 	var p2pAudioRx atomic.Uint64
 	p2pFileMsgCh := make(chan string, 1)
@@ -685,31 +699,54 @@ func TestSFUImpairedNetworkAndConcurrentDirectP2PCall(t *testing.T) {
 			}
 		})
 	})
-	p2pA.OnICECandidate(func(c *webrtc.ICECandidate) {
-		if c != nil {
-			_ = p2pB.AddICECandidate(c.ToJSON())
+	// Trickle ICE callbacks can run before the receiving peer has applied
+	// the offer or answer. Serialize candidate delivery with that transition.
+	toA, toB := &directP2PIceInbox{pc: p2pA}, &directP2PIceInbox{pc: p2pB}
+	signalErrors := make(chan error, 1)
+	forward := func(inbox *directP2PIceInbox, c *webrtc.ICECandidate) {
+		if c == nil {
+			return
 		}
-	})
-	p2pB.OnICECandidate(func(c *webrtc.ICECandidate) {
-		if c != nil {
-			_ = p2pA.AddICECandidate(c.ToJSON())
+		if err := inbox.add(c.ToJSON()); err != nil {
+			select {
+			case signalErrors <- err:
+			default:
+			}
 		}
-	})
-	offer, _ := p2pA.CreateOffer(nil)
-	_ = p2pA.SetLocalDescription(offer)
-	_ = p2pB.SetRemoteDescription(offer)
-	ans, _ := p2pB.CreateAnswer(nil)
-	_ = p2pB.SetLocalDescription(ans)
-	_ = p2pA.SetRemoteDescription(ans)
+	}
+	p2pA.OnICECandidate(func(c *webrtc.ICECandidate) { forward(toB, c) })
+	p2pB.OnICECandidate(func(c *webrtc.ICECandidate) { forward(toA, c) })
+	offer, err := p2pA.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p2pA.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	if err := toB.setRemote(offer); err != nil {
+		t.Fatal(err)
+	}
+	ans, err := p2pB.CreateAnswer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p2pB.SetLocalDescription(ans); err != nil {
+		t.Fatal(err)
+	}
+	if err := toA.setRemote(ans); err != nil {
+		t.Fatal(err)
+	}
 
-	dcOpenCh := make(chan struct{})
-	dcA.OnOpen(func() { close(dcOpenCh) })
 	select {
 	case <-dcOpenCh:
+	case err := <-signalErrors:
+		t.Fatalf("direct P2P ICE signaling: %v", err)
 	case <-time.After(8 * time.Second):
-		t.Fatalf("direct P2P DataChannel('files') failed to open while SFU room was active")
+		t.Fatalf("direct P2P DataChannel('files') failed to open while SFU room was active: A=%s/%s B=%s/%s", p2pA.ConnectionState(), p2pA.ICEConnectionState(), p2pB.ConnectionState(), p2pB.ICEConnectionState())
 	}
-	_ = dcA.SendText("e2ee-p2p-file-chunk-ok")
+	if err := dcA.SendText("e2ee-p2p-file-chunk-ok"); err != nil {
+		t.Fatal(err)
+	}
 
 	// Pump impaired SFU packets + direct P2P audio concurrently.
 	rng := mrand.New(mrand.NewSource(42))
@@ -747,5 +784,152 @@ func TestSFUImpairedNetworkAndConcurrentDirectP2PCall(t *testing.T) {
 			t.Fatalf("SFU peer %s received 0 packets under impaired network + concurrent P2P", c.deviceID)
 		}
 	}
+	select {
+	case err := <-signalErrors:
+		t.Fatalf("direct P2P ICE signaling: %v", err)
+	default:
+	}
 	t.Logf("[SFU + CONCURRENT P2P] sfu_sent_non_dropped=%d p2p_audio_rx=%d p2p_dc=OK", sentNonDropped, p2pAudioRx.Load())
+}
+
+// Exercise a real publisher departure paused after registry removal but
+// before transport teardown. A replacement publisher may reuse the track ID
+// while an independent subscriber negotiates and receives its actual RTP.
+func TestSFUStaleTrackTeardownPreservesReplacementRTP(t *testing.T) {
+	bus := newSignalBus()
+	mgr := NewManager(bus.dispatch, nil, []webrtc.ICEServer{})
+	defer mgr.CloseAll()
+	const roomID, sourceID, sourceUser = "room_track_teardown", "source", "publisher"
+	const trackID = "source-audio-source"
+	join := func(userID, deviceID string) *simulatedClient {
+		t.Helper()
+		c := newSimulatedClient(t, mgr, bus, roomID, userID, deviceID)
+		t.Cleanup(func() { _ = c.pc.Close() })
+		if err := c.join(); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.waitConnected(8 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	getTrack := func() *publishedTrack {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+		if rm := mgr.rooms[roomID]; rm != nil {
+			return rm.tracks[trackID]
+		}
+		return nil
+	}
+	wait := func(label string, condition func() bool) {
+		t.Helper()
+		deadline := time.NewTimer(8 * time.Second)
+		defer deadline.Stop()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for !condition() {
+			select {
+			case <-deadline.C:
+				t.Fatalf("timed out: %s", label)
+			case <-ticker.C:
+			}
+		}
+	}
+	pump := func(c *simulatedClient, seq *uint16, body, label string, condition func() bool) {
+		t.Helper()
+		wait(label, func() bool {
+			*seq++
+			if err := c.sendOpaqueAudioPacket(*seq, uint32(*seq)*960, []byte(body)); err != nil {
+				t.Fatal(err)
+			}
+			return condition()
+		})
+	}
+	oldSource := join(sourceUser, sourceID)
+	witness := join("witness", "witness")
+	var oldSeq uint16
+	pump(oldSource, &oldSeq, "original-payload", "original track and RTP", func() bool {
+		return getTrack() != nil && witness.opaqueMatches.Load() > 0
+	})
+	oldTrack := getTrack()
+	oldPeer := oldTrack.publisher
+	oldPeer.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mgr.Leave(roomID, sourceID)
+	}()
+	released := false
+	defer func() {
+		if !released {
+			oldPeer.mu.Unlock()
+			<-done
+		}
+	}()
+	wait("original peer removed before transport teardown", func() bool {
+		return !mgr.IsCurrentPeer(PeerRef{peer: oldPeer}, roomID, sourceUser, sourceID) && getTrack() == nil
+	})
+	witnessBefore := witness.replacementMatches.Load()
+	freshSource := join(sourceUser, sourceID)
+	var freshSeq uint16
+	pump(freshSource, &freshSeq, "replacement-payload", "replacement track published", func() bool {
+		pt := getTrack()
+		return pt != nil && pt != oldTrack && pt.publisher != oldPeer
+	})
+	freshTrack := getTrack()
+	freshSub := join("fresh-subscriber", "fresh-sub")
+	pump(freshSource, &freshSeq, "replacement-payload", "replacement RTP before stale teardown", func() bool {
+		return freshSub.replacementMatches.Load() > 0
+	})
+	mgr.mu.Lock()
+	sub := mgr.rooms[roomID].peers[freshSub.deviceID]
+	witnessPeer := mgr.rooms[roomID].peers[witness.deviceID]
+	mgr.mu.Unlock()
+	getSenderTrack := func(peer *peerSession) webrtc.TrackLocal {
+		peer.mu.Lock()
+		defer peer.mu.Unlock()
+		if sender := peer.senders[trackID]; sender != nil {
+			return sender.Track()
+		}
+		return nil
+	}
+	if getSenderTrack(sub) != freshTrack.track {
+		t.Fatal("fresh subscriber did not attach replacement publication")
+	}
+	if getSenderTrack(witnessPeer) != freshTrack.track {
+		t.Fatal("existing subscriber failed to replace obsolete sender")
+	}
+	pump(freshSource, &freshSeq, "replacement-payload", "existing subscriber RTP before old teardown", func() bool {
+		return witness.replacementMatches.Load() >= witnessBefore+5
+	})
+	oldPeer.mu.Unlock()
+	released = true
+	select {
+	case <-done:
+	case <-time.After(8 * time.Second):
+		t.Fatal("old departure did not finish")
+	}
+	// The old publisher's transport has closed and its cleanup ran. Neither
+	// the new registry entry nor its actual RTP sender may be removed.
+	if getTrack() != freshTrack || getSenderTrack(sub) != freshTrack.track {
+		t.Fatal("stale track teardown removed replacement publication or sender")
+	}
+	if getSenderTrack(witnessPeer) != freshTrack.track {
+		t.Fatal("old teardown removed the existing subscriber's replacement sender")
+	}
+	witnessBefore = witness.replacementMatches.Load()
+	pump(freshSource, &freshSeq, "replacement-payload", "existing subscriber RTP after old teardown", func() bool {
+		return witness.replacementMatches.Load() >= witnessBefore+5
+	})
+	before := freshSub.replacementMatches.Load()
+	pump(freshSource, &freshSeq, "replacement-payload", "replacement RTP after stale teardown", func() bool {
+		return freshSub.replacementMatches.Load() >= before+5
+	})
+	lateSub := join("late-subscriber", "late-sub")
+	pump(freshSource, &freshSeq, "replacement-payload", "late subscriber RTP from surviving registry", func() bool {
+		return lateSub.replacementMatches.Load() >= 5
+	})
+	if getTrack() != freshTrack {
+		t.Fatal("replacement publication disappeared after late subscriber admission")
+	}
 }

@@ -88,6 +88,48 @@ func TestAdminPerUserPermissionsAndEnforcement(t *testing.T) {
 	}
 }
 
+func TestCombinedAuthorityPatchRollsBackOnWriteFailure(t *testing.T) {
+	srv, h := newTestServer(t, 10)
+	adminToken := createTestSession(t, srv, "atomic-admin", "admin")
+	memberToken := createTestSession(t, srv, "atomic-member", "member")
+	member, err := srv.store.GetUserByUsername("atomic-member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fail the permission write in SQLite after the role update is attempted.
+	if _, err := srv.store.DB.Exec(`CREATE TRIGGER reject_test_permission_write BEFORE UPDATE OF permissions_json ON users BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/admin/users/" + member.UserID + "/permissions"
+	body := map[string]any{"role": "admin", "permissions": map[string]bool{"can_upload_files": false}}
+	if rec := doJSON(t, h, http.MethodPatch, path, adminToken, body); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("failed combined update returned %d", rec.Code)
+	}
+	after, err := srv.store.GetUserByID(member.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Role != member.Role || after.PermissionsJSON != member.PermissionsJSON {
+		t.Fatalf("failed update committed partial authority: role=%s", after.Role)
+	}
+	if rec := doJSON(t, h, http.MethodPost, "/api/channels", memberToken, map[string]any{"name": "blocked", "kind": "text"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("member unexpectedly authorized after rollback: %d", rec.Code)
+	}
+	if _, err := srv.store.DB.Exec("DROP TRIGGER reject_test_permission_write"); err != nil {
+		t.Fatal(err)
+	}
+	if rec := doJSON(t, h, http.MethodPatch, path, adminToken, body); rec.Code != http.StatusOK {
+		t.Fatalf("valid combined update returned %d", rec.Code)
+	}
+	after, err = srv.store.GetUserByID(member.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Role != "admin" || store.ResolveUserPermissions("member", after.PermissionsJSON).CanUploadFiles {
+		t.Fatalf("valid combined patch not committed")
+	}
+}
+
 func TestSystemCallEndedMessageIsImmutableAndSenderless(t *testing.T) {
 	srv, h := newTestServer(t, 10)
 	adminTok := createTestSession(t, srv, "sys-admin", "admin")

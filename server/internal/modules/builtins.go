@@ -1,6 +1,9 @@
 package modules
 
 const (
+	// Package metadata is independent of product release compatibility.
+	bundledModuleVersion = "2.0.0"
+
 	BuiltinWhiteboardID = "builtin.whiteboard"
 	BuiltinKanbanID     = "builtin.kanban"
 	BuiltinMCPID        = "builtin.mcp"
@@ -21,12 +24,12 @@ func BuiltinManifests() []Manifest {
 		{
 			ID:             BuiltinWhiteboardID,
 			Name:           "Доска (Whiteboard)",
-			Version:        CoreProductVersion,
+			Version:        bundledModuleVersion,
 			Description:    "Совместная бесконечная доска для схем, заметок и рисунков в реальном времени.",
 			Kind:           KindHybrid,
 			Builtin:        true,
 			APIVersion:     CoreAPIVersion,
-			MinCoreVersion: CoreProductVersion,
+			MinCoreVersion: bundledModuleVersion,
 			Author:         "HyperCord Core",
 			Icon:           "board",
 			Category:       "collaboration",
@@ -61,12 +64,12 @@ func BuiltinManifests() []Manifest {
 		{
 			ID:             BuiltinKanbanID,
 			Name:           "Задачи (Kanban)",
-			Version:        CoreProductVersion,
+			Version:        bundledModuleVersion,
 			Description:    "Командная Kanban-доска с комментариями, чек-листами, дедлайнами и E2EE-вложениями.",
 			Kind:           KindHybrid,
 			Builtin:        true,
 			APIVersion:     CoreAPIVersion,
-			MinCoreVersion: CoreProductVersion,
+			MinCoreVersion: bundledModuleVersion,
 			Author:         "HyperCord Core",
 			Icon:           "check",
 			Category:       "collaboration",
@@ -102,12 +105,12 @@ func BuiltinManifests() []Manifest {
 		{
 			ID:             BuiltinMCPID,
 			Name:           "MCP Server и боты",
-			Version:        CoreProductVersion,
+			Version:        bundledModuleVersion,
 			Description:    "Zero-Knowledge E2EE MCP-сервер (Streamable HTTP + stdio) и управление ботами.",
 			Kind:           KindHybrid,
 			Builtin:        true,
 			APIVersion:     CoreAPIVersion,
-			MinCoreVersion: CoreProductVersion,
+			MinCoreVersion: bundledModuleVersion,
 			Author:         "HyperCord Core",
 			Icon:           "puzzle",
 			Category:       "integration",
@@ -144,12 +147,12 @@ func BuiltinManifests() []Manifest {
 		{
 			ID:             BuiltinTamagotchiID,
 			Name:           "Тамагочи и монитор",
-			Version:        CoreProductVersion,
+			Version:        bundledModuleVersion,
 			Description:    "Живой питомец-монитор сервера: графики RTT, доступности, потерь пакетов, версии и SSH.",
 			Kind:           KindHybrid,
 			Builtin:        true,
 			APIVersion:     CoreAPIVersion,
-			MinCoreVersion: CoreProductVersion,
+			MinCoreVersion: bundledModuleVersion,
 			Author:         "HyperCord Core",
 			Icon:           "tune",
 			Category:       "monitoring",
@@ -184,12 +187,12 @@ func SoundpadManifest() Manifest {
 	return Manifest{
 		ID:             PluginSoundpadID,
 		Name:           "Soundpad (Звуки)",
-		Version:        CoreProductVersion,
+		Version:        bundledModuleVersion,
 		Description:    "Общие звуковые эффекты и загружаемые аудио-сэмплы для комнаты и звонков.",
 		Kind:           KindHybrid,
 		Builtin:        false,
 		APIVersion:     CoreAPIVersion,
-		MinCoreVersion: CoreProductVersion,
+		MinCoreVersion: bundledModuleVersion,
 		Author:         "HyperCord",
 		Icon:           "music",
 		Category:       "collaboration",

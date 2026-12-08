@@ -14,6 +14,7 @@ import type { ClientSettings } from "@/components/SettingsModal";
 import type { P2PTransferState } from "@/hooks/useP2PFileTransfer";
 import type { IncomingFileP2PConsent } from "@/lib/p2p-signal-guard";
 import { soundManager } from "@/lib/sound";
+import type { ModuleCallActionContribution } from "@/modules/contracts";
 import { TemplateAvatar, memberDisplayName } from "./TemplateAvatar";
 import { TIcon } from "./TemplateIcons";
 
@@ -198,7 +199,7 @@ export interface TemplateCallSurfaceProps {
   onToggleDeafen: () => void;
   onToggleCam: () => void;
   onToggleScreen: () => void;
-  onOpenSoundpad?: () => void;
+  moduleCallActions?: readonly ModuleCallActionContribution[];
   onOpenStreamSettings: () => void;
   onFinish: () => void;
   onFullscreenStream: (stream: MediaStream) => void;
@@ -273,7 +274,7 @@ export function TemplateCallSurface({
   onToggleDeafen,
   onToggleCam,
   onToggleScreen,
-  onOpenSoundpad,
+  moduleCallActions = [],
   onOpenStreamSettings,
   onFinish,
   onFullscreenStream,
@@ -1266,20 +1267,21 @@ export function TemplateCallSurface({
             <span>Файлы</span>
           </button>
 
-          {onOpenSoundpad && (
+          {moduleCallActions.map((action) => (
             <button
+              key={`${action.moduleId}:${action.id}`}
               type="button"
               className="call-action"
-              aria-label="Soundpad"
-              title="Soundpad"
-              onClick={onOpenSoundpad}
+              aria-label={action.title}
+              title={action.title}
+              onClick={action.onRun}
             >
               <span className="call-key">
-                <TIcon id="music" />
+                <TIcon id={action.icon} />
               </span>
-              <span>Звуки</span>
+              <span>{action.label}</span>
             </button>
-          )}
+          ))}
 
           <button
             type="button"

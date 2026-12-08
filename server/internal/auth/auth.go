@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,10 +44,11 @@ const (
 )
 
 var (
-	ErrChallengeCapacity   = errors.New("challenge capacity reached")
-	ErrCaptchaCapacity     = errors.New("captcha challenge capacity reached")
-	ErrWSTicketCapacity    = errors.New("websocket ticket capacity reached")
-	ErrWSTicketRateLimited = errors.New("websocket ticket rate limit exceeded")
+	ErrChallengeCapacity    = errors.New("challenge capacity reached")
+	ErrCaptchaCapacity      = errors.New("captcha challenge capacity reached")
+	ErrWSTicketCapacity     = errors.New("websocket ticket capacity reached")
+	ErrWSTicketRateLimited  = errors.New("websocket ticket rate limit exceeded")
+	ErrWSTicketUnauthorized = errors.New("websocket ticket authority invalid")
 )
 
 type Challenge struct {
@@ -72,9 +74,17 @@ type WebSocketTicket struct {
 	Role             string
 	SessionTokenHash string
 	MCPKeyID         string
-	AllowedChannels  []string
+	MCPKeyHash       string `json:"-"` // Internal binding; never serialized.
+	MCPBotID         string
+	AllowedChannels  []string // nil: unrestricted; non-nil empty: deny all.
 	Scopes           []string
 	ExpiresAt        time.Time
+}
+
+type wsTicketIssuance struct {
+	at               time.Time
+	userID           string
+	sessionTokenHash string
 }
 
 type Manager struct {
@@ -90,7 +100,7 @@ type Manager struct {
 	challengeRequests       map[string][]time.Time
 	globalChallengeRequests []time.Time
 	webSocketTickets        map[string]WebSocketTicket
-	wsTicketIssuedAt        map[string]time.Time
+	wsTicketIssuedAt        map[string]wsTicketIssuance
 	externalFetchRequests   map[string][]time.Time
 	globalExternalFetches   []time.Time
 	mcpRequests             map[string][]time.Time
@@ -109,7 +119,7 @@ func NewManager() *Manager {
 		captchaGrants:         make(map[string]string),
 		challengeRequests:     make(map[string][]time.Time),
 		webSocketTickets:      make(map[string]WebSocketTicket),
-		wsTicketIssuedAt:      make(map[string]time.Time),
+		wsTicketIssuedAt:      make(map[string]wsTicketIssuance),
 		externalFetchRequests: make(map[string][]time.Time),
 		mcpRequests:           make(map[string][]time.Time),
 		mcpAuthFailures:       make(map[string][]time.Time),
@@ -202,7 +212,7 @@ func (m *Manager) pruneLocked(now time.Time) {
 		}
 	}
 	for deviceID, issuedAt := range m.wsTicketIssuedAt {
-		if now.Sub(issuedAt) >= wsTicketDeviceRetention {
+		if now.Sub(issuedAt.at) >= wsTicketDeviceRetention {
 			delete(m.wsTicketIssuedAt, deviceID)
 		}
 	}
@@ -512,39 +522,53 @@ func (m *Manager) NewChallenge(username, deviceID string) (Challenge, error) {
 	return ch, nil
 }
 
-func (m *Manager) NewWebSocketTicket(userID, deviceID, role, sessionTokenHash string) (string, time.Time, error) {
+// NewWebSocketTicket validates user authority under the ticket manager lock
+// before publishing the ticket or its rate state. The callback must not
+// reenter Manager. Logout commits its store transaction before taking this
+// lock to purge tickets, so a late issuance cannot escape that purge.
+func (m *Manager) NewWebSocketTicket(userID, deviceID, role, sessionTokenHash string, validate func() error) (string, time.Time, error) {
+	if validate == nil || sessionTokenHash == "" {
+		return "", time.Time{}, ErrWSTicketUnauthorized
+	}
 	return m.newWebSocketTicket(WebSocketTicket{
 		UserID:           userID,
 		DeviceID:         deviceID,
 		Role:             role,
 		SessionTokenHash: sessionTokenHash,
-	})
+	}, validate)
 }
 
-func (m *Manager) NewMCPWebSocketTicket(userID, deviceID, role, mcpKeyID string, scopes, allowedChannels []string) (string, time.Time, error) {
+func (m *Manager) NewMCPWebSocketTicket(userID, deviceID, role, mcpKeyID, mcpKeyHash, mcpBotID string, scopes, allowedChannels []string) (string, time.Time, error) {
 	return m.newWebSocketTicket(WebSocketTicket{
 		UserID:          userID,
 		DeviceID:        deviceID,
 		Role:            role,
 		MCPKeyID:        mcpKeyID,
+		MCPKeyHash:      mcpKeyHash,
+		MCPBotID:        mcpBotID,
 		Scopes:          append([]string(nil), scopes...),
-		AllowedChannels: append([]string(nil), allowedChannels...),
-	})
+		AllowedChannels: slices.Clone(allowedChannels),
+	}, nil)
 }
 
-func (m *Manager) newWebSocketTicket(value WebSocketTicket) (string, time.Time, error) {
+func (m *Manager) newWebSocketTicket(value WebSocketTicket, validate func() error) (string, time.Time, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return "", time.Time{}, err
 	}
 	ticket := base64.RawURLEncoding.EncodeToString(b)
-	now := time.Now()
-	value.ExpiresAt = now.Add(WebSocketTicketTTL)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if validate != nil {
+		if err := validate(); err != nil {
+			return "", time.Time{}, err
+		}
+	}
+	now := time.Now()
+	value.ExpiresAt = now.Add(WebSocketTicketTTL)
 	m.pruneLocked(now)
 	deviceID := value.DeviceID
-	if last, ok := m.wsTicketIssuedAt[deviceID]; ok && now.Sub(last) < wsTicketDeviceInterval {
+	if last, ok := m.wsTicketIssuedAt[deviceID]; ok && now.Sub(last.at) < wsTicketDeviceInterval {
 		return "", time.Time{}, ErrWSTicketRateLimited
 	}
 	if _, exists := m.wsTicketIssuedAt[deviceID]; !exists && len(m.wsTicketIssuedAt) >= maxTrackedWSTicketDevices {
@@ -553,7 +577,7 @@ func (m *Manager) newWebSocketTicket(value WebSocketTicket) (string, time.Time, 
 	if len(m.webSocketTickets) >= maxOutstandingWSTickets {
 		return "", time.Time{}, ErrWSTicketCapacity
 	}
-	m.wsTicketIssuedAt[deviceID] = now
+	m.wsTicketIssuedAt[deviceID] = wsTicketIssuance{at: now, userID: value.UserID, sessionTokenHash: value.SessionTokenHash}
 	m.webSocketTickets[ticket] = value
 	return ticket, value.ExpiresAt, nil
 }
@@ -602,6 +626,28 @@ func (m *Manager) RevokeWebSocketTicketsForDevice(userID, deviceID string) {
 		}
 	}
 	delete(m.wsTicketIssuedAt, deviceID)
+}
+
+// RevokeWebSocketTicketsForSessions applies only a committed logout's
+// deleted session set. Never purge a replacement login's ticket or rate state.
+func (m *Manager) RevokeWebSocketTicketsForSessions(userID, deviceID string, revoked map[string]struct{}) {
+	if len(revoked) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for ticket, value := range m.webSocketTickets {
+		if value.UserID == userID && value.DeviceID == deviceID && value.SessionTokenHash != "" {
+			if _, ok := revoked[value.SessionTokenHash]; ok {
+				delete(m.webSocketTickets, ticket)
+			}
+		}
+	}
+	if last, ok := m.wsTicketIssuedAt[deviceID]; ok && last.userID == userID && last.sessionTokenHash != "" {
+		if _, ok := revoked[last.sessionTokenHash]; ok {
+			delete(m.wsTicketIssuedAt, deviceID)
+		}
+	}
 }
 
 func (m *Manager) ConsumeWebSocketTicket(ticket string) (WebSocketTicket, bool) {

@@ -530,9 +530,9 @@ func (s *Server) registerBotTools() {
 				Role:            "bot",
 				BotID:           bot.BotID,
 				Scopes:          newScopeMap(bot.Scopes),
-				AllowedChannels: newChannelMap(intersectStrings(sliceFromSet(actor.AllowedChannels), bot.AllowedChannels)),
+				AllowedChannels: intersectChannelGrants(actor.AllowedChannels, newChannelMap(bot.AllowedChannels)),
 			}
-			return s.sendMessageAs(botActor, bot.UserID, "bot-"+bot.BotID, "bot", args)
+			return s.sendMessageAs(actor, botActor, bot.UserID, "bot-"+bot.BotID, "bot", args)
 		},
 	})
 
@@ -605,15 +605,4 @@ func (s *Server) registerBotTools() {
 			return map[string]any{"ok": true, "bot_id": botID, "count": len(toSave)}, nil
 		},
 	})
-}
-
-func sliceFromSet(m map[string]struct{}) []string {
-	if len(m) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	return out
 }

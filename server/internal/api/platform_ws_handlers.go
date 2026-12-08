@@ -338,9 +338,27 @@ func (s *Server) handleCreateWebSocketTicket(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	sessionToken := strings.TrimSpace(strings.TrimPrefix(authorization, "Bearer "))
-	ticket, expiresAt, err := s.auth.NewWebSocketTicket(userID, deviceID, role, auth.HashString(sessionToken))
+	sessionHash := auth.HashString(sessionToken)
+	ticket, expiresAt, err := s.auth.NewWebSocketTicket(userID, deviceID, role, sessionHash, func() error {
+		if sessionToken == "" || userID == "" || deviceID == "" {
+			return auth.ErrWSTicketUnauthorized
+		}
+		actualUser, actualDevice, err := s.store.ValidateSession(sessionHash, time.Now().Unix())
+		if errors.Is(err, store.ErrNotFound) {
+			return auth.ErrWSTicketUnauthorized
+		}
+		if err != nil {
+			return err
+		}
+		if actualUser != userID || actualDevice != deviceID {
+			return auth.ErrWSTicketUnauthorized
+		}
+		return nil
+	})
 	if err != nil {
-		if errors.Is(err, auth.ErrWSTicketRateLimited) {
+		if errors.Is(err, auth.ErrWSTicketUnauthorized) {
+			writeErr(w, http.StatusUnauthorized, "unauthorized")
+		} else if errors.Is(err, auth.ErrWSTicketRateLimited) {
 			writeErr(w, http.StatusTooManyRequests, "websocket ticket requested too frequently")
 		} else {
 			s.log.Warn("create websocket ticket failed", "err", err)

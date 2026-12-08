@@ -1,0 +1,410 @@
+{
+  "cases": [
+    {
+      "name": "valid",
+      "manifest": {
+        "id": "community.shape-probe",
+        "name": "Shape fixture",
+        "version": "1.0.0",
+        "kind": "client",
+        "api_version": "2.0",
+        "permissions": [
+          "ui:rail"
+        ],
+        "entrypoints": {
+          "client": {
+            "slot": "modal",
+            "view_type": "declarative",
+            "actions": [
+              {
+                "id": "open",
+                "label": "Open"
+              }
+            ]
+          }
+        },
+        "settings_schema": [
+          {
+            "key": "enabled",
+            "type": "boolean",
+            "label": "Enabled",
+            "default": true
+          }
+        ]
+      },
+      "accepted": true
+    },
+    {
+      "name": "omitted-optional",
+      "manifest": {
+        "id": "community.shape-probe",
+        "name": "Shape fixture",
+        "version": "1.0.0",
+        "kind": "client",
+        "api_version": "2.0",
+        "entrypoints": {
+          "client": {
+            "slot": "modal",
+            "view_type": "declarative"
+          }
+        }
+      },
+      "accepted": true
+    },
+    {
+      "name": "entrypoints-array",
+      "manifest": {
+        "id": "community.shape-probe",
+        "name": "Shape fixture",
+        "version": "1.0.0",
+        "kind": "client",
+        "api_version": "2.0",
+        "permissions": [
+          "ui:rail"
+        ],
+        "entrypoints": [],
+        "settings_schema": [
+          {
+            "key": "enabled",
+            "type": "boolean",
+            "label": "Enabled",
+            "default": true
+          }
+        ]
+      },
+      "accepted": false
+    },
+    {
+      "name": "client-array",
+      "manifest": {
+        "id": "community.shape-probe",
+        "name": "Shape fixture",
+        "version": "1.0.0",
+        "kind": "client",
+        "api_version": "2.0",
+        "permissions": [
+          "ui:rail"
+        ],
+        "entrypoints": {
+          "client": []
+        },
+        "settings_schema": [
+          {
+            "key": "enabled",
+            "type": "boolean",
+            "label": "Enabled",
+            "default": true
+          }
+        ]
+      },
+      "accepted": false
+    },
+    {
+      "name": "client-string",
+      "manifest": {
+        "id": "community.shape-probe",
+        "name": "Shape fixture",
+        "version": "1.0.0",
+        "kind": "client",
+        "api_version": "2.0",
+        "permissions": [
+          "ui:rail"
+        ],
+        "entrypoints": {
+          "client": "declarative"
+        },
+        "settings_schema": [
+          {
+            "key": "enabled",
+            "type": "boolean",
+            "label": "Enabled",
+            "default": true
+          }
+        ]
+      },
+      "accepted": false
+    },
+    {
+      "name": "permissions-object",
+      "manifest": {
+        "id": "community.shape-probe",
+        "name": "Shape fixture",
+        "version": "1.0.0",
+        "kind": "client",
+        "api_version": "2.0",
+        "permissions": {},
+        "entrypoints": {
+          "client": {
+            "slot": "modal",
+            "view_type": "declarative",
+            "actions": [
+              {
+                "id": "open",
+                "label": "Open"
+              }
+            ]
+          }
+        },
+        "settings_schema": [
+          {
+            "key": "enabled",
+            "type": "boolean",
+            "label": "Enabled",
+            "default": true
+          }
+        ]
+      },
+      "accepted": false
+    },
+    {
+      "name": "permissions-string",
+      "manifest": {
+        "id": "community.shape-probe",
+        "name": "Shape fixture",
+        "version": "1.0.0",
+        "kind": "client",
+        "api_version": "2.0",
+        "permissions": "ui:rail",
+        "entrypoints": {
+          "client": {
+            "slot": "modal",
+            "view_type": "declarative",
+            "actions": [
+              {
+                "id": "open",
+                "label": "Open"
+              }
+            ]
+          }
+        },
+        "settings_schema": [
+          {
+            "key": "enabled",
+            "type": "boolean",
+            "label": "Enabled",
+            "default": true
+          }
+        ]
+      },
+      "accepted": false
+    },
+    {
+      "name": "actions-object",
+      "manifest": {
+        "id": "community.shape-probe",
+        "name": "Shape fixture",
+        "version": "1.0.0",
+        "kind": "client",
+        "api_version": "2.0",
+        "permissions": [
+          "ui:rail"
+        ],
+        "entrypoints": {
+          "client": {
+            "slot": "modal",
+            "view_type": "declarative",
+            "actions": {}
+          }
+        },
+        "settings_schema": [
+          {
+            "key": "enabled",
+            "type": "boolean",
+            "label": "Enabled",
+            "default": true
+          }
+        ]
+      },
+      "accepted": false
+    },
+    {
+      "name": "actions-string",
+      "manifest": {
+        "id": "community.shape-probe",
+        "name": "Shape fixture",
+        "version": "1.0.0",
+        "kind": "client",
+        "api_version": "2.0",
+        "permissions": [
+          "ui:rail"
+        ],
+        "entrypoints": {
+          "client": {
+            "slot": "modal",
+            "view_type": "declarative",
+            "actions": "open"
+          }
+        },
+        "settings_schema": [
+          {
+            "key": "enabled",
+            "type": "boolean",
+            "label": "Enabled",
+            "default": true
+          }
+        ]
+      },
+      "accepted": false
+    },
+    {
+      "name": "action-id-array",
+      "manifest": {
+        "id": "community.shape-probe",
+        "name": "Shape fixture",
+        "version": "1.0.0",
+        "kind": "client",
+        "api_version": "2.0",
+        "permissions": [
+          "ui:rail"
+        ],
+        "entrypoints": {
+          "client": {
+            "slot": "modal",
+            "view_type": "declarative",
+            "actions": [
+              {
+                "id": [
+                  "open"
+                ],
+                "label": "Open"
+              }
+            ]
+          }
+        },
+        "settings_schema": [
+          {
+            "key": "enabled",
+            "type": "boolean",
+            "label": "Enabled",
+            "default": true
+          }
+        ]
+      },
+      "accepted": false
+    },
+    {
+      "name": "action-id-number",
+      "manifest": {
+        "id": "community.shape-probe",
+        "name": "Shape fixture",
+        "version": "1.0.0",
+        "kind": "client",
+        "api_version": "2.0",
+        "permissions": [
+          "ui:rail"
+        ],
+        "entrypoints": {
+          "client": {
+            "slot": "modal",
+            "view_type": "declarative",
+            "actions": [
+              {
+                "id": 42,
+                "label": "Open"
+              }
+            ]
+          }
+        },
+        "settings_schema": [
+          {
+            "key": "enabled",
+            "type": "boolean",
+            "label": "Enabled",
+            "default": true
+          }
+        ]
+      },
+      "accepted": false
+    },
+    {
+      "name": "settings-object",
+      "manifest": {
+        "id": "community.shape-probe",
+        "name": "Shape fixture",
+        "version": "1.0.0",
+        "kind": "client",
+        "api_version": "2.0",
+        "permissions": [
+          "ui:rail"
+        ],
+        "entrypoints": {
+          "client": {
+            "slot": "modal",
+            "view_type": "declarative",
+            "actions": [
+              {
+                "id": "open",
+                "label": "Open"
+              }
+            ]
+          }
+        },
+        "settings_schema": {}
+      },
+      "accepted": false
+    },
+    {
+      "name": "settings-string",
+      "manifest": {
+        "id": "community.shape-probe",
+        "name": "Shape fixture",
+        "version": "1.0.0",
+        "kind": "client",
+        "api_version": "2.0",
+        "permissions": [
+          "ui:rail"
+        ],
+        "entrypoints": {
+          "client": {
+            "slot": "modal",
+            "view_type": "declarative",
+            "actions": [
+              {
+                "id": "open",
+                "label": "Open"
+              }
+            ]
+          }
+        },
+        "settings_schema": "enabled"
+      },
+      "accepted": false
+    },
+    {
+      "name": "setting-key-array",
+      "manifest": {
+        "id": "community.shape-probe",
+        "name": "Shape fixture",
+        "version": "1.0.0",
+        "kind": "client",
+        "api_version": "2.0",
+        "permissions": [
+          "ui:rail"
+        ],
+        "entrypoints": {
+          "client": {
+            "slot": "modal",
+            "view_type": "declarative",
+            "actions": [
+              {
+                "id": "open",
+                "label": "Open"
+              }
+            ]
+          }
+        },
+        "settings_schema": [
+          {
+            "key": [
+              "enabled"
+            ],
+            "type": "boolean",
+            "label": "Enabled",
+            "default": true
+          }
+        ]
+      },
+      "accepted": false
+    }
+  ]
+}

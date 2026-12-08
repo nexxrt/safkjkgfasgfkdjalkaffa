@@ -205,12 +205,12 @@ describe("PR 5: Graphite Modals, Settings Auto-Save & True Module Architecture",
   it("ModuleRuntimeController enforces per-client local disable independently of server state", async () => {
     const mods = makeBuiltinModules();
     const apiFetch = vi.fn(async () => ({ modules: mods }));
-    const ctrl = new ModuleRuntimeController(apiFetch, createBuiltinClientAdapters());
+    const ctrl = new ModuleRuntimeController(apiFetch, createBuiltinClientAdapters({openSoundpad: vi.fn()}));
     await ctrl.setToken("tok-pr5");
 
     expect(ctrl.isModuleEnabled(BUILTIN_MODULE_IDS.SOUNDPAD)).toBe(true);
     expect(
-      ctrl.resolveContributions({ isAdmin: false, openSoundpad: vi.fn() }).some((c) => c.moduleId === BUILTIN_MODULE_IDS.SOUNDPAD),
+      ctrl.resolveContributions({ isAdmin: false }).some((c) => c.moduleId === BUILTIN_MODULE_IDS.SOUNDPAD),
     ).toBe(true);
 
     // Disable locally on this client only — must NOT hit server PATCH endpoint!
@@ -218,7 +218,7 @@ describe("PR 5: Graphite Modals, Settings Auto-Save & True Module Architecture",
     expect(ctrl.isModuleLocallyDisabled(BUILTIN_MODULE_IDS.SOUNDPAD)).toBe(true);
     expect(ctrl.isModuleEnabled(BUILTIN_MODULE_IDS.SOUNDPAD)).toBe(false);
     expect(
-      ctrl.resolveContributions({ isAdmin: false, openSoundpad: vi.fn() }).some((c) => c.moduleId === BUILTIN_MODULE_IDS.SOUNDPAD),
+      ctrl.resolveContributions({ isAdmin: false }).some((c) => c.moduleId === BUILTIN_MODULE_IDS.SOUNDPAD),
     ).toBe(false);
     expect(apiFetch).toHaveBeenCalledTimes(1); // Only initial GET /api/modules!
 

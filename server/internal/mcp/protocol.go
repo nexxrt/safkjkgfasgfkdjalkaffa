@@ -175,12 +175,22 @@ func (s *Server) registerSelfTools() {
 				scopes = append(scopes, sc)
 			}
 			sortStrings(scopes)
-			allowedChans := sliceFromSet(actor.AllowedChannels)
+			allowedChans := actor.ChannelGrant()
+			channelAccess := "unrestricted"
+			if allowedChans != nil {
+				channelAccess = "restricted"
+				if len(allowedChans) == 0 {
+					channelAccess = "none"
+				}
+			}
 			sortStrings(allowedChans)
 			if allowedChans == nil {
 				allowedChans = []string{}
 			}
-			keys, keyScope, keyProvisioned := s.loadActorRoomKeys(actor)
+			keys, keyScope, keyProvisioned, err := s.loadActorRoomKeys(actor, false)
+			if err != nil {
+				return nil, err
+			}
 			epochs := make([]int, 0, len(keys))
 			latestEpoch := 0
 			for _, rk := range keys {
@@ -200,6 +210,7 @@ func (s *Server) registerSelfTools() {
 				"is_bootstrap":     actor.IsBootstrap,
 				"scopes":           scopes,
 				"allowed_channels": allowedChans,
+				"channel_access":   channelAccess,
 				"e2ee_ready":       keyProvisioned && len(epochs) > 0,
 				"e2ee_key_scope":   keyScope,
 				"e2ee_epochs":      epochs,
@@ -220,15 +231,10 @@ func (s *Server) registerSelfTools() {
 			if s.auth == nil {
 				return nil, fmt.Errorf("websocket auth unavailable")
 			}
-			if !actor.HasScope(ScopeChatRead) && !actor.HasScope(ScopeKanbanRead) && !actor.HasScope(ScopePlatformRead) && !actor.HasScope(ScopeWhiteboardRead) && !actor.HasScope(ScopeUsersRead) && !actor.HasScope(ScopeChannelsRead) {
+			if !actor.CanSubscribeWebSocket() {
 				return nil, fmt.Errorf("%w: at least one read scope is required for WebSocket subscription", errForbidden)
 			}
-			scopes := make([]string, 0, len(actor.Scopes))
-			for sc := range actor.Scopes {
-				scopes = append(scopes, sc)
-			}
-			allowedChans := sliceFromSet(actor.AllowedChannels)
-			ticket, expiresAt, err := s.auth.NewMCPWebSocketTicket(actor.UserID, actor.DeviceID, actor.Role, actor.KeyID, scopes, allowedChans)
+			ticket, expiresAt, err := actor.NewWebSocketTicket(s.auth)
 			if err != nil {
 				return nil, err
 			}
@@ -241,41 +247,23 @@ func (s *Server) registerSelfTools() {
 	})
 }
 
-func (s *Server) loadActorRoomKeys(actor *Actor) ([]store.RoomKey, string, bool) {
+func (s *Server) loadActorRoomKeys(actor *Actor, requireRead bool) ([]store.RoomKey, string, bool, error) {
 	if actor == nil || s.store == nil {
-		return nil, "none", false
+		return nil, "none", false, errForbidden
 	}
-	if actor.KeyID == "bootstrap" {
-		return nil, "none", false
+	if actor.IsBootstrap {
+		return nil, "none", false, nil
 	}
-	if actor.BotID != "" {
-		bot, err := s.store.GetBot(actor.BotID)
-		if err != nil || !bot.HasClientE2EEKey || len(bot.IdentityPubkey) != 32 {
-			return nil, "none", false
-		}
-		botRooms, err := s.store.GetRoomKeysForUser(actor.UserID)
-		if err != nil || len(botRooms) == 0 {
-			return nil, "none", false
-		}
-		return botRooms, "user", true
+	keys, scope, provisioned, err := s.store.LoadMCPRoomKeys(actor.UserID, actor.Role, store.MCPMessageAuthority{
+		KeyID: actor.KeyID, KeyHash: actor.keyHash, BotID: actor.BotID,
+	}, actor.HasScope(ScopeChatRead), requireRead)
+	if errors.Is(err, store.ErrMCPAuthorityDenied) {
+		return nil, "none", false, errForbidden
 	}
-	if actor.KeyID != "" {
-		k, err := s.store.GetMCPAPIKeyByID(actor.KeyID)
-		if err == nil && len(k.E2EEPubkey) == 32 {
-			// Key has its own client-generated 32-byte X25519 keypair: NEVER fall back to owner's user keys.
-			keyRooms, _ := s.store.GetMCPKeyRoomKeys(actor.KeyID)
-			return keyRooms, "mcp_key", true
-		}
-		// Non-E2EE MCP key has no key-scoped pubkey: never return orphan mcp_key_room_keys
-		// and never claim e2ee_ready=true; still return the human owner's own room_keys for
-		// explicit HYPERCORD_IDENTITY_SEED unsealing in room_keys_list.
-		if u, uErr := s.store.GetUserByID(actor.UserID); uErr == nil && !u.IsBot && len(u.IdentityPubkey) == 32 {
-			if userRooms, err := s.store.GetRoomKeysForUser(actor.UserID); err == nil && len(userRooms) > 0 {
-				return userRooms, "user", false
-			}
-		}
+	if err != nil {
+		return nil, "none", false, err
 	}
-	return nil, "none", false
+	return keys, scope, provisioned, nil
 }
 
 func sortStrings(items []string) {
@@ -626,4 +614,69 @@ func removeBlobFiles(dataDir, blobID string, log *slog.Logger) {
 	}
 	_ = os.RemoveAll(filepath.Join(dataDir, "uploads", blobID))
 	_ = os.Remove(filepath.Dir(blobPath))
+}
+
+// CanSubscribeWebSocket is the shared admission policy for both ticket routes
+// and redemption. A write-only grant cannot subscribe to events.
+func (a *Actor) CanSubscribeWebSocket() bool {
+	return a.HasScope(ScopeChatRead) || a.HasScope(ScopeKanbanRead) ||
+		a.HasScope(ScopePlatformRead) || a.HasScope(ScopeWhiteboardRead) ||
+		a.HasScope(ScopeUsersRead) || a.HasScope(ScopeChannelsRead)
+}
+
+// NewWebSocketTicket retains the private credential binding without exposing
+// it in an RPC or REST response.
+func (a *Actor) NewWebSocketTicket(am *auth.Manager) (string, time.Time, error) {
+	if a == nil || am == nil || !a.CanSubscribeWebSocket() {
+		return "", time.Time{}, auth.ErrWSTicketUnauthorized
+	}
+	if !a.IsBootstrap && a.keyHash == "" {
+		return "", time.Time{}, auth.ErrWSTicketUnauthorized
+	}
+	scopes := make([]string, 0, len(a.Scopes))
+	for sc := range a.Scopes {
+		scopes = append(scopes, sc)
+	}
+	return am.NewMCPWebSocketTicket(a.UserID, a.DeviceID, a.Role, a.KeyID, a.keyHash, a.BotID, scopes, a.ChannelGrant())
+}
+
+// RedeemWebSocketGrant validates stored credentials and narrows the issued
+// scopes and channel grant. It cannot broaden any issued grant.
+func (s *Server) RedeemWebSocketGrant(t auth.WebSocketTicket) ([]string, []string, error) {
+	scopes, channels, err := s.CurrentWebSocketGrant(t)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !t.ExpiresAt.After(time.Now()) {
+		return nil, nil, errForbidden
+	}
+	return scopes, channels, nil
+}
+
+// CurrentWebSocketGrant rechecks the credential ceiling of an established
+// connection. The single-use ticket deadline is not a connection lifetime.
+func (s *Server) CurrentWebSocketGrant(t auth.WebSocketTicket) ([]string, []string, error) {
+	k, bot, err := s.store.MCPWebSocketGrants(t.MCPKeyID, t.MCPKeyHash, t.MCPBotID, t.UserID, t.DeviceID, t.Role)
+	if err != nil {
+		return nil, nil, err
+	}
+	scopes := intersectScopes(t.Scopes, k.Scopes)
+	channels := newChannelMap(k.AllowedChannels)
+	if bot != nil {
+		scopes = intersectScopes(scopes, bot.Scopes)
+		channels = intersectChannelGrants(channels, newChannelMap(bot.AllowedChannels))
+	}
+	// Unlike persisted empty lists, an issued non-nil empty grant denies all.
+	var issued map[string]struct{}
+	if t.AllowedChannels != nil {
+		issued = make(map[string]struct{}, len(t.AllowedChannels))
+		for _, ch := range t.AllowedChannels {
+			issued[ch] = struct{}{}
+		}
+	}
+	actor := &Actor{Scopes: newScopeMap(scopes), AllowedChannels: intersectChannelGrants(issued, channels)}
+	if !actor.CanSubscribeWebSocket() {
+		return nil, nil, errForbidden
+	}
+	return scopes, actor.ChannelGrant(), nil
 }

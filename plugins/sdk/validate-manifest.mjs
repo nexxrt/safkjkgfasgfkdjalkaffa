@@ -16,7 +16,7 @@ const SETTING_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_.-]{0,47}$/;
 const ACTION_NAME_RE = /^[a-zA-Z0-9._-]{1,48}$/;
 const SEMVER_RE =
   /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
-const API_VER_RE = /^v?(\d+)\.(\d+)(?:\.(\d+))?$/;
+const API_VER_RE = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?$/;
 
 const MAX_MANIFEST_BYTES = 128 * 1024;
 const MAX_SETTINGS_FIELDS = 64;
@@ -65,6 +65,10 @@ const SERVER_ONLY_PERMS = new Set([
 const VALID_SLOTS = new Set(["", "rail", "modal", "panel", "widget", "settings_tab", "background"]);
 const VALID_CATEGORIES = new Set(["", "core_ext", "collaboration", "integration", "monitoring", "custom"]);
 
+function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function permissionAllowedForKind(kind, perm) {
   if (!VALID_PERMISSIONS.has(perm)) return false;
   if (CLIENT_ONLY_PERMS.has(perm)) return kind === "client" || kind === "hybrid";
@@ -90,7 +94,7 @@ function validateWebhookUrl(rawUrl) {
 
 export function validateManifestObject(m) {
   const errors = [];
-  if (!m || typeof m !== "object" || Array.isArray(m)) {
+  if (!isRecord(m)) {
     return ["manifest root must be a JSON object"];
   }
   if (Buffer.byteLength(JSON.stringify(m), "utf8") > MAX_MANIFEST_BYTES) {
@@ -113,9 +117,9 @@ export function validateManifestObject(m) {
   if (typeof m.version !== "string" || !SEMVER_RE.test(m.version)) {
     errors.push(`invalid SemVer version "${String(m.version ?? "")}"`);
   }
-  if (typeof m.api_version !== "string" || !API_VER_RE.test(m.api_version)) {
+  if (typeof m.api_version !== "string" || m.api_version.trim() !== m.api_version || !API_VER_RE.test(m.api_version)) {
     errors.push(`invalid api_version "${String(m.api_version ?? "")}"`);
-  } else if (Number(API_VER_RE.exec(m.api_version)[1]) !== 2) {
+  } else if (API_VER_RE.exec(m.api_version)[1] !== "2") {
     errors.push(`incompatible api_version "${m.api_version}" (HyperCord Core requires 2.x)`);
   }
   if (m.builtin === true) {
@@ -126,7 +130,10 @@ export function validateManifestObject(m) {
   }
 
   const kind = m.kind;
-  const ep = m.entrypoints && typeof m.entrypoints === "object" ? m.entrypoints : {};
+  const ep = isRecord(m.entrypoints) ? m.entrypoints : {};
+  if (!isRecord(m.entrypoints)) errors.push("entrypoints must be an object");
+  if (ep.client !== undefined && !isRecord(ep.client)) errors.push("entrypoints.client must be an object");
+  if (ep.server !== undefined && !isRecord(ep.server)) errors.push("entrypoints.server must be an object");
   if (kind === "client") {
     if (!ep.client) errors.push("client plugin must declare entrypoints.client");
     if (ep.server) errors.push("client plugin cannot declare entrypoints.server");
@@ -156,8 +163,10 @@ export function validateManifestObject(m) {
   }
 
   const declaredServerActions = new Set();
-  if (ep.server) {
-    if (Array.isArray(ep.server.actions)) {
+  if (isRecord(ep.server)) {
+    if (ep.server.actions !== undefined && !Array.isArray(ep.server.actions)) {
+      errors.push("entrypoints.server.actions must be an array");
+    } else if (Array.isArray(ep.server.actions)) {
       for (const act of ep.server.actions) {
         if (typeof act !== "string" || !ACTION_NAME_RE.test(act)) {
           errors.push(`invalid server action "${String(act)}"`);
@@ -175,7 +184,7 @@ export function validateManifestObject(m) {
     }
   }
 
-  if (ep.client) {
+  if (isRecord(ep.client)) {
     const ce = ep.client;
     if (!VALID_SLOTS.has(ce.slot ?? "")) {
       errors.push(`unsupported client slot "${String(ce.slot)}"`);
@@ -187,10 +196,12 @@ export function validateManifestObject(m) {
     if (typeof ce.declarative_markdown === "string" && ce.declarative_markdown.length > 8192) {
       errors.push("declarative_markdown exceeds 8192 characters");
     }
-    if (Array.isArray(ce.actions)) {
+    if (ce.actions !== undefined && !Array.isArray(ce.actions)) {
+      errors.push("entrypoints.client.actions must be an array");
+    } else if (Array.isArray(ce.actions)) {
       const seen = new Set();
       for (const ca of ce.actions) {
-        if (!ca || typeof ca !== "object" || !ACTION_NAME_RE.test(String(ca.id ?? "")) || seen.has(ca.id)) {
+        if (!isRecord(ca) || typeof ca.id !== "string" || !ACTION_NAME_RE.test(ca.id) || seen.has(ca.id)) {
           errors.push(`invalid or duplicate client action id "${String(ca?.id ?? "")}"`);
           continue;
         }
@@ -208,22 +219,26 @@ export function validateManifestObject(m) {
     }
   }
 
-  if (Array.isArray(m.dependencies)) {
+  if (m.dependencies !== undefined && !Array.isArray(m.dependencies)) {
+    errors.push("dependencies must be an array");
+  } else if (Array.isArray(m.dependencies)) {
     if (m.dependencies.length > MAX_DEPENDENCIES) errors.push("too many dependencies");
     const seen = new Set();
     for (const dep of m.dependencies) {
-      if (!dep || !MODULE_ID_RE.test(String(dep.id ?? "")) || dep.id === m.id || seen.has(dep.id)) {
+      if (!isRecord(dep) || typeof dep.id !== "string" || !MODULE_ID_RE.test(dep.id) || dep.id === m.id || seen.has(dep.id)) {
         errors.push(`invalid dependency "${String(dep?.id ?? "")}"`);
       }
       seen.add(dep?.id);
     }
   }
 
-  if (Array.isArray(m.settings_schema)) {
+  if (m.settings_schema !== undefined && !Array.isArray(m.settings_schema)) {
+    errors.push("settings_schema must be an array");
+  } else if (Array.isArray(m.settings_schema)) {
     if (m.settings_schema.length > MAX_SETTINGS_FIELDS) errors.push("too many settings_schema fields");
     const seen = new Set();
     for (const f of m.settings_schema) {
-      if (!f || !SETTING_KEY_RE.test(String(f.key ?? "")) || seen.has(f.key)) {
+      if (!isRecord(f) || typeof f.key !== "string" || !SETTING_KEY_RE.test(f.key) || seen.has(f.key)) {
         errors.push(`invalid or duplicate setting key "${String(f?.key ?? "")}"`);
         continue;
       }

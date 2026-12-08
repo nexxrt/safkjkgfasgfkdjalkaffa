@@ -54,9 +54,9 @@ function makeStatefulBuiltinAdapter(
   };
 }
 
-export function createWhiteboardAdapter() {
-  return makeStatefulBuiltinAdapter(BUILTIN_MODULE_IDS.WHITEBOARD, (state, ctx) => {
-    const open = () => ctx.openWhiteboard?.();
+export function createWhiteboardAdapter(openWhiteboard?: () => void) {
+  return makeStatefulBuiltinAdapter(BUILTIN_MODULE_IDS.WHITEBOARD, (state) => {
+    const open = () => openWhiteboard?.();
     const title = state.manifest.entrypoints.client?.title || state.manifest.name;
     const icon = state.manifest.icon || "board";
     return {
@@ -84,9 +84,12 @@ export function createWhiteboardAdapter() {
   });
 }
 
-export function createKanbanAdapter() {
-  return makeStatefulBuiltinAdapter(BUILTIN_MODULE_IDS.KANBAN, (state, ctx) => {
-    const open = () => ctx.openKanban?.();
+export function createKanbanAdapter(
+  openKanban?: () => void,
+  createKanbanFromMessage?: (draft: { title: string; description: string }) => void,
+) {
+  return makeStatefulBuiltinAdapter(BUILTIN_MODULE_IDS.KANBAN, (state) => {
+    const open = () => openKanban?.();
     const title = state.manifest.entrypoints.client?.title || state.manifest.name;
     const icon = state.manifest.icon || "check";
     return {
@@ -109,7 +112,7 @@ export function createKanbanAdapter() {
           onRun: open,
         },
       ],
-      messageActions: ctx.createKanbanFromMessage
+      messageActions: createKanbanFromMessage
         ? [
             {
               id: `msg-act-${state.module_id}`,
@@ -117,7 +120,7 @@ export function createKanbanAdapter() {
               label: "Создать задачу в Kanban",
               icon: "check",
               onRun: (payload) => {
-                ctx.createKanbanFromMessage?.({
+                createKanbanFromMessage?.({
                   title: payload.previewText.slice(0, 140),
                   description: `Из сообщения ${payload.authorName} (#${payload.channelTitle}):\n\n${payload.previewText}`,
                 });
@@ -130,9 +133,9 @@ export function createKanbanAdapter() {
   });
 }
 
-export function createSoundpadAdapter() {
-  return makeStatefulBuiltinAdapter(BUILTIN_MODULE_IDS.SOUNDPAD, (state, ctx) => {
-    const open = () => ctx.openSoundpad?.();
+export function createSoundpadAdapter(openSoundpad?: () => void) {
+  return makeStatefulBuiltinAdapter(BUILTIN_MODULE_IDS.SOUNDPAD, (state) => {
+    const open = () => openSoundpad?.();
     const title = state.manifest.entrypoints.client?.title || state.manifest.name;
     const icon = state.manifest.icon || "music";
     return {
@@ -155,6 +158,10 @@ export function createSoundpadAdapter() {
           onRun: open,
         },
       ],
+      callActions: openSoundpad ? [{
+        id: "soundpad-open", moduleId: state.module_id,
+        label: "Звуки", title: "Soundpad", icon: "music", onRun: open,
+      }] : [],
       open,
     };
   });
@@ -163,7 +170,7 @@ export function createSoundpadAdapter() {
 export function createMcpAdapter() {
   return makeStatefulBuiltinAdapter(BUILTIN_MODULE_IDS.MCP, (state, ctx) => {
     const open = () => {
-      if (ctx.isAdmin) ctx.openSettingsMcp?.();
+      if (ctx.isAdmin) ctx.openSettingsTab?.("mcp");
       else ctx.notify?.("Управление MCP доступно только администраторам");
     };
     const icon = "tiles";
@@ -191,6 +198,18 @@ export function createMcpAdapter() {
  * Returns HyperCord's built-in client module adapters registered at the composition root.
  * Note: builtin.tamagotchi is intentionally omitted from client UI surfaces per design.md §9 (A3).
  */
-export function createBuiltinClientAdapters(): ClientModuleAdapter[] {
-  return [createWhiteboardAdapter(), createKanbanAdapter(), createSoundpadAdapter(), createMcpAdapter()];
+export interface BuiltinClientBindings {
+  openWhiteboard?: () => void;
+  openKanban?: () => void;
+  openSoundpad?: () => void;
+  createKanbanFromMessage?: (draft: { title: string; description: string }) => void;
+}
+
+export function createBuiltinClientAdapters(bindings: BuiltinClientBindings = {}): ClientModuleAdapter[] {
+  return [
+    createWhiteboardAdapter(bindings.openWhiteboard),
+    createKanbanAdapter(bindings.openKanban, bindings.createKanbanFromMessage),
+    createSoundpadAdapter(bindings.openSoundpad),
+    createMcpAdapter(),
+  ];
 }

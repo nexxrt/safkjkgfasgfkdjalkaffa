@@ -10,7 +10,7 @@ import type { UserPermissions } from "@/lib/chat-types";
 import { fetchActiveDevices, type ActiveDevice } from "@/lib/device-sessions";
 import { logger, type LogLevel } from "@/lib/logger";
 import { formatPttKeyLabel } from "@/lib/push-to-talk";
-import { formatBytes } from "@/lib/app-types";
+import { formatBytes, type UnifiedSettingsTab } from "@/lib/app-types";
 import { StudioDialog, type TemplateUIPrefs } from "./TemplateDialogs";
 import { TIcon } from "./TemplateIcons";
 
@@ -27,14 +27,7 @@ const AdminBotsTab = dynamic(
   { ssr: false },
 );
 
-export type UnifiedSettingsTab =
-  | "appearance"
-  | "messages"
-  | "notifications"
-  | "media"
-  | "security"
-  | "monitor"
-  | "mcp";
+export type { UnifiedSettingsTab } from "@/lib/app-types";
 
 export interface TemplateSettingsDialogProps {
   open: boolean;

@@ -25,13 +25,17 @@ class ReleaseAutomationConfigTests(unittest.TestCase):
         self.assertEqual(package['release-type'], 'simple')
         self.assertEqual(package['version-file'], 'VERSION')
         self.assertEqual(
-            {(entry['path'], entry['jsonpath']) for entry in package['extra-files']},
+            {(entry['path'], entry['jsonpath']) for entry in package['extra-files'] if entry['type'] == 'json'},
             {
                 ('web/package.json', '$.version'),
                 ('web/package-lock.json', '$.version'),
                 ('web/package-lock.json', "$.packages[''].version"),
                 ('linux/tauri.conf.json', '$.version'),
             },
+        )
+        self.assertEqual(
+            [entry for entry in package['extra-files'] if entry['type'] != 'json'],
+            [{'type': 'generic', 'path': 'server/internal/modules/product_version.go'}],
         )
         self.assertTrue(self.config['draft'])
         self.assertTrue(self.config['force-tag-creation'])

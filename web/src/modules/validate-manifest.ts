@@ -1,5 +1,4 @@
 import {
-  CORE_API_VERSION,
   type ModuleManifest,
   type ModulePermission,
   type ModuleSettingField,
@@ -34,7 +33,7 @@ export function validateClientPluginManifest(raw: unknown): ModuleManifest {
     throw new Error("Манифест должен быть JSON-объектом");
   }
   const serialized = JSON.stringify(raw);
-  if (serialized.length > MAX_CLIENT_MANIFEST_BYTES) {
+  if (new TextEncoder().encode(serialized).length > MAX_CLIENT_MANIFEST_BYTES) {
     throw new Error("Манифест превышает лимит 128 КБ");
   }
 
@@ -62,9 +61,8 @@ export function validateClientPluginManifest(raw: unknown): ModuleManifest {
     throw new Error(`Некорректная SemVer-версия "${version}"`);
   }
 
-  const apiVersion = typeof m.api_version === "string" ? m.api_version.trim() : CORE_API_VERSION;
-  const apiMatch = /^v?(\d+)\.(\d+)/.exec(apiVersion);
-  if (!apiMatch || Number(apiMatch[1]) !== 2) {
+  const apiVersion = typeof m.api_version === "string" ? m.api_version : "";
+  if (apiVersion.trim() !== apiVersion || !/^v?2\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?$/.test(apiVersion)) {
     throw new Error(`Несовместимая api_version "${apiVersion}" (требуется 2.x)`);
   }
 
@@ -72,14 +70,14 @@ export function validateClientPluginManifest(raw: unknown): ModuleManifest {
     throw new Error('Локально на клиенте можно устанавливать только плагины с kind: "client"');
   }
 
-  if (!m.entrypoints || typeof m.entrypoints !== "object") {
+  if (!m.entrypoints || typeof m.entrypoints !== "object" || Array.isArray(m.entrypoints)) {
     throw new Error("Манифест client-плагина обязан содержать entrypoints.client");
   }
   if (m.entrypoints.server != null) {
     throw new Error("Локальный client-плагин не может объявлять entrypoints.server");
   }
   const ce = m.entrypoints.client;
-  if (!ce || typeof ce !== "object") {
+  if (!ce || typeof ce !== "object" || Array.isArray(ce)) {
     throw new Error("Манифест client-плагина обязан содержать entrypoints.client");
   }
   const slot = ce.slot ?? "modal";
@@ -92,6 +90,16 @@ export function validateClientPluginManifest(raw: unknown): ModuleManifest {
   }
   if (typeof ce.declarative_markdown === "string" && ce.declarative_markdown.length > 8192) {
     throw new Error("declarative_markdown превышает лимит 8192 символов");
+  }
+
+  if (m.permissions !== undefined && !Array.isArray(m.permissions)) {
+    throw new Error("permissions должен быть массивом");
+  }
+  if (ce.actions !== undefined && !Array.isArray(ce.actions)) {
+    throw new Error("entrypoints.client.actions должен быть массивом");
+  }
+  if (m.settings_schema !== undefined && !Array.isArray(m.settings_schema)) {
+    throw new Error("settings_schema должен быть массивом");
   }
 
   const perms: ModulePermission[] = [];
@@ -111,7 +119,7 @@ export function validateClientPluginManifest(raw: unknown): ModuleManifest {
   const seenActions = new Set<string>();
   const cleanActions = Array.isArray(ce.actions)
     ? ce.actions.map((act) => {
-        if (!act || typeof act !== "object") {
+        if (!act || typeof act !== "object" || Array.isArray(act)) {
           throw new Error("Некорректное описание client action");
         }
         const actId = typeof act.id === "string" ? act.id.trim() : "";
@@ -145,10 +153,10 @@ export function validateClientPluginManifest(raw: unknown): ModuleManifest {
     }
     const seenKeys = new Set<string>();
     for (const field of m.settings_schema) {
-      if (!field || typeof field !== "object") {
+      if (!field || typeof field !== "object" || Array.isArray(field)) {
         throw new Error("Некорректное поле settings_schema");
       }
-      if (!SETTING_KEY_RE.test(field.key) || seenKeys.has(field.key)) {
+      if (typeof field.key !== "string" || !SETTING_KEY_RE.test(field.key) || seenKeys.has(field.key)) {
         throw new Error(`Некорректный или дублирующийся ключ настройки "${field.key}"`);
       }
       seenKeys.add(field.key);
@@ -165,7 +173,7 @@ export function validateClientPluginManifest(raw: unknown): ModuleManifest {
     }
   }
 
-  return {
+  const clean: ModuleManifest = {
     id,
     name,
     version,
@@ -192,6 +200,11 @@ export function validateClientPluginManifest(raw: unknown): ModuleManifest {
     },
     ...(cleanSchema.length > 0 ? { settings_schema: cleanSchema } : {}),
   };
+  // Persisted canonical manifests must also fit the admission limit on restore.
+  if (new TextEncoder().encode(JSON.stringify(clean)).length > MAX_CLIENT_MANIFEST_BYTES) {
+    throw new Error("Нормализованный манифест превышает лимит 128 КБ");
+  }
+  return clean;
 }
 
 export function buildLocalDefaultSettings(

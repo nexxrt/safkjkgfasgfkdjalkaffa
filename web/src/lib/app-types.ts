@@ -57,6 +57,15 @@ export interface PendingTotpState {
   kekB64: string;
 }
 
+export type UnifiedSettingsTab =
+  | "appearance"
+  | "messages"
+  | "notifications"
+  | "media"
+  | "security"
+  | "monitor"
+  | "mcp";
+
 export const QUICK_REACTIONS = ["👍", "❤️", "😂", "🔥", "💩"];
 
 export const SLASH_COMMANDS = [

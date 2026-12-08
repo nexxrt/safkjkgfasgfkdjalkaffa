@@ -1,6 +1,6 @@
 ![HyperCord](hypercord_banner.png)
 
-HyperCord is a private, self-hosted, invite-only **end-to-end encrypted (E2EE)** messenger for a trusted crew of 2–10+. Built on a **v2.0 modular Core + Modules architecture**, it combines text channels & private 2-party DMs, Discord-style multi-user Go-SFU voice channels alongside direct 1-on-1 P2P calls, screen sharing, resumable encrypted file transfers, and toggleable built-in/third-party modules (Kanban v2, Whiteboard, Zero-Knowledge MCP, Tamagotchi) in one self-hosted stack.
+HyperCord is a private, self-hosted, invite-only **end-to-end encrypted (E2EE)** messenger for a trusted crew of 2–10+. Built on an evolving **v2.0 Core + Modules architecture**, it combines text channels & private 2-party DMs, Discord-style multi-user Go-SFU voice channels alongside direct 1-on-1 P2P calls, screen sharing, resumable encrypted file transfers, and toggleable built-in/third-party modules (Kanban v2, Whiteboard, Zero-Knowledge MCP, Tamagotchi) in one self-hosted stack.
 
 ## Table of Contents
 
@@ -78,6 +78,9 @@ irm https://raw.githubusercontent.com/nexxrt/safkjkgfasgfkdjalkaffa/main/scripts
 - **Tamagotchi Server Monitor:** Live Ping RTT, Availability %, and Packet Loss % sparklines; version hard-hat update notifier (yellow → white after update); read-only SSH failed-attempt counter (since boot / total); admin Prometheus `/api/admin/metrics/prometheus`.
 
 ### Modular Architecture v2.0 (Core + Built-in & Installable Modules)
+
+The [Stage 0 architecture boundary specification](docs/ARCHITECTURE_BOUNDARIES.md) defines the target ownership and eight acceptance invariants. The current built-ins still have compiled dependencies on Core; the import guard prevents new classified cross-boundary imports while extraction and runtime isolation remain pending.
+
 - **Core:** Text channels, strict 2-party private DMs (`POST /api/channels/dm`), direct 1-on-1 P2P calls, multi-user Go-SFU voice channels, and E2EE file exchange (Server v2/v3 + P2P DataChannel v2).
 - **Built-in Modules (toggleable, protected from deletion):** `builtin.whiteboard`, `builtin.kanban`, `builtin.mcp`, and `builtin.tamagotchi`. Disabling a built-in module fail-closes its backend endpoints (`503`) and hides its client surface cleanly.
 - **Installable Third-Party Modules (`client` / `server` / `hybrid`):** Versioned manifests (`api_version: "2.0"`), SemVer dependency validation, explicit permission allowlists, isolated server KV (`module_kv`) & client storage, centralized EventBus, and synchronized lifecycle via `/api/modules*` and the in-app **Модули и плагины** dialog.

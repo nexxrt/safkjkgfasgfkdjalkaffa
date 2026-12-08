@@ -28,14 +28,30 @@ const (
 )
 
 var (
-	ErrRoomFull    = errors.New("sfu room participant limit reached")
-	ErrTooManyRoom = errors.New("sfu maximum rooms reached")
-	ErrPeerMissing = errors.New("sfu peer not found in room")
-	ErrInvalidRoom = errors.New("invalid sfu room id")
+	ErrRoomFull       = errors.New("sfu room participant limit reached")
+	ErrTooManyRoom    = errors.New("sfu maximum rooms reached")
+	ErrPeerMissing    = errors.New("sfu peer not found in room")
+	ErrInvalidRoom    = errors.New("invalid sfu room id")
+	ErrJoinSuperseded = errors.New("sfu join superseded")
 )
 
 // SignalFunc sends an SFU signaling message back to a connected device over WebSocket.
 type SignalFunc func(deviceID, eventType string, payload map[string]any)
+
+// PeerICEFunc carries the producer's exact peer identity outside the wire payload.
+type PeerICEFunc func(roomID, deviceID string, ref PeerRef, candidate webrtc.ICECandidateInit)
+
+// PeerOfferFunc carries the peer incarnation that produced the server offer.
+type PeerOfferFunc func(roomID, deviceID string, ref PeerRef, offer webrtc.SessionDescription)
+
+// PeerTelemetryFunc binds a captured telemetry snapshot to its producing peer.
+type PeerTelemetryFunc func(roomID, deviceID string, ref PeerRef, payload map[string]any)
+
+// PeerTrackMetaFunc binds metadata to the original subscriber and published track.
+type PeerTrackMetaFunc func(roomID, deviceID string, ref PeerRef, source TrackRef, payload map[string]any)
+
+// PeerLeftFunc carries the remaining recipient's incarnation at peer removal.
+type PeerLeftFunc func(roomID, deviceID string, ref PeerRef, payload map[string]any)
 
 // MetricsSnapshot captures live SFU operational telemetry.
 type MetricsSnapshot struct {
@@ -47,7 +63,77 @@ type MetricsSnapshot struct {
 	PLIsForwarded    uint64 `json:"plis_forwarded"`
 }
 
+// PeerRef identifies the exact peer incarnation admitted by the Manager.
+// The zero value is invalid. No peer state is exposed to the caller.
+type PeerRef struct {
+	peer *peerSession
+}
+
+// IsCurrentPeer checks the captured incarnation, not merely a reused room
+// or device ID. It does not hold a lock across the caller's delivery.
+func (m *Manager) IsCurrentPeer(ref PeerRef, roomID, userID, deviceID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rm := m.rooms[roomID]
+	return ref.peer != nil && rm != nil && m.byDevice[deviceID] == roomID &&
+		rm.peers[deviceID] == ref.peer && ref.peer.userID == userID
+}
+
+// IsCurrentPeerForSession additionally binds delivery to the immutable
+// admitting credential of the captured peer. An empty hash is not a wildcard.
+func (m *Manager) IsCurrentPeerForSession(ref PeerRef, roomID, userID, deviceID, sessionHash string) bool {
+	return ref.peer != nil && m.peerForSignal(roomID, deviceID, &peerSignalAuthority{userID: userID, sessionHash: sessionHash}) == ref.peer
+}
+
+// IsRemovedPeerForSession checks the immutable admitting principal and
+// absence of a currently indexed peer for the device. Callers must supply
+// a ref captured by a successful removal, not a newly negotiated ref.
+func (m *Manager) IsRemovedPeerForSession(ref PeerRef, roomID, userID, deviceID, sessionHash string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := ref.peer
+	return p != nil && p.roomID == roomID && p.userID == userID && p.deviceID == deviceID &&
+		p.sessionHash == sessionHash && m.byDevice[deviceID] == ""
+}
+
+// TrackRef identifies one published track incarnation, not a reused wire ID.
+// The zero value is invalid. Track and publisher state remain internal.
+type TrackRef struct {
+	track *publishedTrack
+}
+
+// IsCurrentTrack checks publication and publisher membership in one Manager
+// snapshot. It does not hold a lock across the caller's network write.
+func (m *Manager) IsCurrentTrack(ref TrackRef, roomID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.isCurrentTrackLocked(ref.track, roomID)
+}
+
+// Caller holds m.mu.
+func (m *Manager) isCurrentTrackLocked(pt *publishedTrack, roomID string) bool {
+	rm := m.rooms[roomID]
+	return rm != nil && pt != nil && pt.track != nil && pt.publisher != nil &&
+		rm.tracks[pt.track.ID()] == pt &&
+		m.byDevice[pt.ownerDeviceID] == roomID &&
+		rm.peers[pt.ownerDeviceID] == pt.publisher &&
+		pt.publisher.userID == pt.ownerUserID
+}
+
+// CurrentTrackSource returns the immutable authority of the exact publisher.
+// The session hash is internal server state, never part of signaling payloads.
+func (m *Manager) CurrentTrackSource(ref TrackRef, roomID string) (userID, deviceID, sessionHash string, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.isCurrentTrackLocked(ref.track, roomID) {
+		return "", "", "", false
+	}
+	p := ref.track.publisher
+	return p.userID, p.deviceID, p.sessionHash, true
+}
+
 type peerSession struct {
+	sessionHash        string
 	userID             string
 	deviceID           string
 	roomID             string
@@ -58,6 +144,9 @@ type peerSession struct {
 	pendingICE         []webrtc.ICECandidateInit
 	needsRenegotiation bool
 	failTimer          *time.Timer
+	failGeneration     uint64
+	iceFailureEpoch    uint64
+	failICEEpoch       uint64
 	iceState           string
 	connState          string
 	selectedPair       string
@@ -102,7 +191,14 @@ type Manager struct {
 	rooms          map[string]*room
 	byDevice       map[string]string // deviceID -> roomID
 	signal         SignalFunc
+	peerICE        PeerICEFunc
+	peerOffer      PeerOfferFunc
+	peerTelemetry  PeerTelemetryFunc
+	peerTrackMeta  PeerTrackMetaFunc
+	peerLeft       PeerLeftFunc
 	onPeerRemoved  func(roomID, deviceID, reason string)
+	peerTransfer   func(roomID, deviceID string, ref PeerRef, payload map[string]any)
+	peerFailure    func(roomID, deviceID string, ref PeerRef, reason string)
 	log            *slog.Logger
 	ice            []webrtc.ICEServer
 	iceProvider    func() []webrtc.ICEServer
@@ -130,7 +226,51 @@ func (m *Manager) SetOnPeerRemoved(fn func(roomID, deviceID, reason string)) {
 	m.onPeerRemoved = fn
 }
 
+// SetPeerFailureSignaling delivers transport-failure cleanup and recovery
+// together, with the exact removed peer. A configured callback replaces
+// both legacy failure notifications; it runs outside Manager locks.
+func (m *Manager) SetPeerFailureSignaling(fn func(roomID, deviceID string, ref PeerRef, reason string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.peerFailure = fn
+}
+
+// SetPeerTransferSignaling scopes eviction controls to the removed peer.
+// A nil callback preserves the legacy signaling contract.
+func (m *Manager) SetPeerTransferSignaling(fn func(roomID, deviceID string, ref PeerRef, payload map[string]any)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.peerTransfer = fn
+}
+
+func (m *Manager) emitPeerTransfer(p *peerSession) {
+	m.emitPeerEviction(p, "connected_elsewhere")
+}
+
+func (m *Manager) emitPeerEviction(p *peerSession, reason string) {
+	payload := map[string]any{"room_id": p.roomID, "reason": reason}
+	m.mu.Lock()
+	cb := m.peerTransfer
+	m.mu.Unlock()
+	if cb != nil {
+		cb(p.roomID, p.deviceID, PeerRef{peer: p}, payload)
+	} else if m.signal != nil {
+		m.signal(p.deviceID, "sfu.evicted", payload)
+	}
+}
+
 func NewManager(signal SignalFunc, log *slog.Logger, iceServers []webrtc.ICEServer) *Manager {
+	return NewManagerWithPeerICE(signal, nil, log, iceServers)
+}
+
+// NewManagerWithPeerICE sets the ICE-specific delivery callback before any peer
+// can be admitted. Existing Manager callers retain the legacy signal contract.
+func NewManagerWithPeerICE(signal SignalFunc, peerICE PeerICEFunc, log *slog.Logger, iceServers []webrtc.ICEServer) *Manager {
+	return NewManagerWithPeerSignaling(signal, peerICE, nil, nil, nil, nil, log, iceServers)
+}
+
+// NewManagerWithPeerSignaling sets scoped delivery callbacks before admission.
+func NewManagerWithPeerSignaling(signal SignalFunc, peerICE PeerICEFunc, peerOffer PeerOfferFunc, peerTelemetry PeerTelemetryFunc, peerTrackMeta PeerTrackMetaFunc, peerLeft PeerLeftFunc, log *slog.Logger, iceServers []webrtc.ICEServer) *Manager {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -144,6 +284,11 @@ func NewManager(signal SignalFunc, log *slog.Logger, iceServers []webrtc.ICEServ
 		rooms:          make(map[string]*room),
 		byDevice:       make(map[string]string),
 		signal:         signal,
+		peerICE:        peerICE,
+		peerOffer:      peerOffer,
+		peerTelemetry:  peerTelemetry,
+		peerTrackMeta:  peerTrackMeta,
+		peerLeft:       peerLeft,
 		log:            log,
 		ice:            iceServers,
 		api:            api,
@@ -332,17 +477,63 @@ func (m *Manager) Join(roomID, userID, deviceID, offerSDP string) (string, int, 
 // Callers must send sfu.answer to the client and then invoke OnJoinAnswerSent so trickle ICE
 // candidates and follow-up renegotiation offers for existing room tracks arrive strictly after sfu.answer.
 func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPeers int) (string, int, error) {
+	answer, count, _, err := m.JoinWithLimitRef(roomID, userID, deviceID, offerSDP, maxPeers)
+	return answer, count, err
+}
+
+// JoinWithLimitRef returns the peer incarnation associated with the answer.
+func (m *Manager) JoinWithLimitRef(roomID, userID, deviceID, offerSDP string, maxPeers int) (string, int, PeerRef, error) {
+	return m.JoinWithLimitRefForSession(roomID, userID, deviceID, offerSDP, maxPeers, "")
+}
+
+// JoinWithLimitRefForSession captures the admitting credential before any
+// publication is possible. Empty hash preserves trusted in-process callers.
+func (m *Manager) JoinWithLimitRefForSession(roomID, userID, deviceID, offerSDP string, maxPeers int, sessionHash string) (string, int, PeerRef, error) {
+	return m.JoinWithLimitRefForSessionGuarded(roomID, userID, deviceID, offerSDP, maxPeers, sessionHash, nil, nil)
+}
+
+// JoinWithLimitRefForSessionGuarded lets the caller authorize registry
+// snapshots and publication under its own current-connection lock.
+// A non-nil guard must run the supplied closure synchronously exactly once
+// while authorized and return true, or return false without running it.
+// No teardown, SDP work or external signaling callbacks run inside the closure.
+// onPublished, if non-nil, performs only synchronous caller bookkeeping
+// after successful publication under the guard and Manager lock. It must not
+// block or reenter the Manager.
+func (m *Manager) JoinWithLimitRefForSessionGuarded(roomID, userID, deviceID, offerSDP string, maxPeers int, sessionHash string, guard func(func()) bool, onPublished func()) (string, int, PeerRef, error) {
+	if guard == nil {
+		guard = func(fn func()) bool { fn(); return true }
+	}
 	if !validRoomID(roomID) || deviceID == "" || offerSDP == "" {
-		return "", 0, ErrInvalidRoom
+		return "", 0, PeerRef{}, ErrInvalidRoom
 	}
 	if maxPeers <= 0 || maxPeers > MaxParticipantsPerRoom {
 		maxPeers = MaxParticipantsPerRoom
 	}
 
-	// Clean up any prior room session for this device, and evict any other device of the same user in this room.
-	m.RemoveDevice(deviceID)
-	if userID != "" {
-		m.RemoveUserInRoomExcept(roomID, userID, deviceID)
+	// Capture prior peers while the initiating connection is current.
+	// Exact-reference teardown outside both locks cannot select a successor.
+	var prior *peerSession
+	var others []*peerSession
+	if !guard(func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		prior = m.peerForSignalLocked(m.byDevice[deviceID], deviceID, nil)
+		if rm := m.rooms[roomID]; rm != nil && userID != "" {
+			for devID, p := range rm.peers {
+				if devID != deviceID && p.userID == userID {
+					others = append(others, p)
+				}
+			}
+		}
+	}) {
+		return "", 0, PeerRef{}, ErrJoinSuperseded
+	}
+	m.RemoveCapturedPeer(PeerRef{peer: prior})
+	for _, p := range others {
+		if m.leaveIfSame(roomID, p.deviceID, p) {
+			m.emitPeerTransfer(p)
+		}
 	}
 
 	// Pre-check room & participant capacity BEFORE allocating WebRTC resources.
@@ -354,21 +545,22 @@ func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPe
 		}
 		if len(rm.peers) >= limit {
 			m.mu.Unlock()
-			return "", 0, ErrRoomFull
+			return "", 0, PeerRef{}, ErrRoomFull
 		}
 	} else if len(m.rooms) >= MaxRooms {
 		m.mu.Unlock()
-		return "", 0, ErrTooManyRoom
+		return "", 0, PeerRef{}, ErrTooManyRoom
 	}
 	m.mu.Unlock()
 
 	ice := m.resolveICEServers()
 	pc, err := m.newPeerConnection(ice)
 	if err != nil {
-		return "", 0, err
+		return "", 0, PeerRef{}, err
 	}
 
 	peer := &peerSession{
+		sessionHash: sessionHash,
 		userID:      userID,
 		deviceID:    deviceID,
 		roomID:      roomID,
@@ -381,7 +573,7 @@ func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPe
 	}
 
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
-		if c == nil || m.signal == nil {
+		if c == nil || (m.signal == nil && m.peerICE == nil) {
 			return
 		}
 		m.log.Debug("sfu ice candidate gathered", "room_id", roomID, "device_id", deviceID, "type", c.Typ.String(), "protocol", c.Protocol.String())
@@ -397,10 +589,7 @@ func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPe
 			return
 		}
 		peer.mu.Unlock()
-		m.signal(deviceID, "sfu.ice", map[string]any{
-			"room_id":   roomID,
-			"candidate": init,
-		})
+		m.emitPeerICE(roomID, peer, init)
 	})
 
 	pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
@@ -419,7 +608,30 @@ func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPe
 			}
 		}
 		peer.mu.Lock()
+		if peer.closed || peer.pc != pc {
+			peer.mu.Unlock()
+			return
+		}
+		// Pion's ICE notifier delivers transitions in order, before its
+		// asynchronous aggregate PeerConnection notifications. A new ICE
+		// failure must not inherit the deadline of an earlier failure.
+		if state == webrtc.ICEConnectionStateFailed &&
+			peer.iceState != webrtc.ICEConnectionStateFailed.String() {
+			peer.iceFailureEpoch++
+		}
 		peer.iceState = state.String()
+		if state == webrtc.ICEConnectionStateFailed && peer.failTimer != nil &&
+			peer.failICEEpoch != 0 && peer.failICEEpoch != peer.iceFailureEpoch {
+			// Do not extend a deadline for a concurrently failed DTLS
+			// transport. Only a surviving DTLS connection permits ICE retry.
+			if sctp := pc.SCTP(); sctp != nil {
+				if dtls := sctp.Transport(); dtls != nil && dtls.State() == webrtc.DTLSTransportStateConnected {
+					peer.failTimer.Stop()
+					peer.failTimer = nil
+					m.armTransportFailureLocked(peer, iceFailEvictionGrace)
+				}
+			}
+		}
 		if pairStr != "" {
 			peer.selectedPair = pairStr
 		}
@@ -433,29 +645,7 @@ func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPe
 	})
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		m.log.Info("sfu peer connection state", "room_id", roomID, "device_id", deviceID, "state", state.String())
-		peer.mu.Lock()
-		peer.connState = state.String()
-		switch state {
-		case webrtc.PeerConnectionStateConnected, webrtc.PeerConnectionStateConnecting:
-			if peer.failTimer != nil {
-				peer.failTimer.Stop()
-				peer.failTimer = nil
-			}
-		case webrtc.PeerConnectionStateFailed:
-			// Give client ICE restart a bounded grace window before evicting so sfu.offer restart succeeds cleanly.
-			if !peer.closed && peer.failTimer == nil {
-				peer.failTimer = time.AfterFunc(iceFailEvictionGrace, func() {
-					m.evictTransportFailure(roomID, deviceID, peer, "ice_failed")
-				})
-			}
-		case webrtc.PeerConnectionStateClosed:
-			peer.mu.Unlock()
-			go m.evictTransportFailure(roomID, deviceID, peer, "connection_closed")
-			return
-		}
-		peer.mu.Unlock()
-		m.sendPeerTelemetry(roomID, peer)
+		m.handlePeerConnectionState(peer, pc, state)
 	})
 
 	pc.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
@@ -473,7 +663,7 @@ func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPe
 		peer.pc = nil
 		peer.mu.Unlock()
 		_ = pc.Close()
-		return "", 0, err
+		return "", 0, PeerRef{}, err
 	}
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
@@ -481,62 +671,133 @@ func (m *Manager) JoinWithLimit(roomID, userID, deviceID, offerSDP string, maxPe
 		peer.pc = nil
 		peer.mu.Unlock()
 		_ = pc.Close()
-		return "", 0, err
+		return "", 0, PeerRef{}, err
 	}
 	if err := pc.SetLocalDescription(answer); err != nil {
 		peer.closed = true
 		peer.pc = nil
 		peer.mu.Unlock()
 		_ = pc.Close()
-		return "", 0, err
+		return "", 0, PeerRef{}, err
 	}
 	peer.mu.Unlock()
 
-	m.mu.Lock()
-	rm, exists := m.rooms[roomID]
-	if !exists {
-		if len(m.rooms) >= MaxRooms {
-			m.mu.Unlock()
-			peer.mu.Lock()
-			peer.closed = true
-			peer.pc = nil
-			peer.mu.Unlock()
-			_ = pc.Close()
-			return "", 0, ErrTooManyRoom
+	// Recheck the caller and registry at publication, after negotiation.
+	// Never overwrite a peer installed by a concurrent join.
+	var peerCount int
+	var publishErr error
+	if !guard(func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if _, exists := m.byDevice[deviceID]; exists {
+			publishErr = ErrJoinSuperseded
+			return
 		}
-		rm = &room{
-			id:       roomID,
-			maxPeers: maxPeers,
-			peers:    make(map[string]*peerSession),
-			tracks:   make(map[string]*publishedTrack),
+		rm := m.rooms[roomID]
+		if rm != nil {
+			for _, p := range rm.peers {
+				if userID != "" && p.userID == userID {
+					publishErr = ErrJoinSuperseded
+					return
+				}
+			}
+			limit := rm.maxPeers
+			if limit <= 0 || limit > MaxParticipantsPerRoom {
+				limit = maxPeers
+			}
+			if len(rm.peers) >= limit {
+				publishErr = ErrRoomFull
+				return
+			}
+		} else {
+			if len(m.rooms) >= MaxRooms {
+				publishErr = ErrTooManyRoom
+				return
+			}
+			rm = &room{
+				id:       roomID,
+				maxPeers: maxPeers,
+				peers:    make(map[string]*peerSession),
+				tracks:   make(map[string]*publishedTrack),
+			}
+			m.rooms[roomID] = rm
 		}
-		m.rooms[roomID] = rm
+		rm.peers[deviceID] = peer
+		m.byDevice[deviceID] = roomID
+		peerCount = len(rm.peers)
+		if onPublished != nil {
+			onPublished()
+		}
+	}) {
+		publishErr = ErrJoinSuperseded
 	}
-	limit := rm.maxPeers
-	if limit <= 0 || limit > MaxParticipantsPerRoom {
-		limit = maxPeers
-	}
-	if len(rm.peers) >= limit {
-		m.mu.Unlock()
+	if publishErr != nil {
 		peer.mu.Lock()
 		peer.closed = true
+		peer.closeDoneLocked()
+		if peer.failTimer != nil {
+			peer.failTimer.Stop()
+			peer.failTimer = nil
+		}
 		peer.pc = nil
+		peer.pendingICE = nil
 		peer.mu.Unlock()
 		_ = pc.Close()
-		return "", 0, ErrRoomFull
+		return "", 0, PeerRef{}, publishErr
 	}
-	rm.peers[deviceID] = peer
-	m.byDevice[deviceID] = roomID
-	peerCount := len(rm.peers)
-	m.mu.Unlock()
 
 	go m.peerTelemetryLoop(roomID, peer)
 
-	return answer.SDP, peerCount, nil
+	return answer.SDP, peerCount, PeerRef{peer: peer}, nil
+}
+
+func (m *Manager) emitPeerICE(roomID string, peer *peerSession, candidate webrtc.ICECandidateInit) {
+	if m.peerICE != nil {
+		m.peerICE(roomID, peer.deviceID, PeerRef{peer: peer}, candidate)
+	} else if m.signal != nil {
+		m.signal(peer.deviceID, "sfu.ice", map[string]any{
+			"room_id":   roomID,
+			"candidate": candidate,
+		})
+	}
+}
+
+func (m *Manager) emitPeerOffer(roomID string, peer *peerSession, offer *webrtc.SessionDescription) {
+	if offer == nil {
+		return
+	}
+	if m.peerOffer != nil {
+		m.peerOffer(roomID, peer.deviceID, PeerRef{peer: peer}, *offer)
+	} else if m.signal != nil {
+		m.signal(peer.deviceID, "sfu.offer", map[string]any{
+			"room_id": roomID,
+			"sdp":     offer.SDP,
+			"type":    offer.Type.String(),
+		})
+	}
+}
+
+func (m *Manager) emitPeerTrackMeta(roomID string, sub *peerSession, pt *publishedTrack) {
+	if m.peerTrackMeta == nil && m.signal == nil {
+		return
+	}
+	payload := map[string]any{
+		"room_id":   roomID,
+		"track_id":  pt.track.ID(),
+		"stream_id": pt.track.StreamID(),
+		"user_id":   pt.ownerUserID,
+		"device_id": pt.ownerDeviceID,
+		"kind":      pt.kind,
+	}
+	if m.peerTrackMeta != nil {
+		m.peerTrackMeta(roomID, sub.deviceID, PeerRef{peer: sub}, TrackRef{track: pt}, payload)
+	} else {
+		m.signal(sub.deviceID, "sfu.track_meta", payload)
+	}
 }
 
 func (m *Manager) sendPeerTelemetry(roomID string, peer *peerSession) {
-	if m.signal == nil || peer == nil {
+	if (m.signal == nil && m.peerTelemetry == nil) || peer == nil {
 		return
 	}
 	peer.mu.Lock()
@@ -561,7 +822,7 @@ func (m *Manager) sendPeerTelemetry(roomID string, peer *peerSession) {
 	directMux := m.directMux
 	m.mu.Unlock()
 
-	m.signal(devID, "sfu.telemetry", map[string]any{
+	payload := map[string]any{
 		"room_id":           roomID,
 		"ice_state":         iceState,
 		"conn_state":        connState,
@@ -573,7 +834,12 @@ func (m *Manager) sendPeerTelemetry(roomID string, peer *peerSession) {
 		"senders_count":     sendersCount,
 		"active_peers":      activePeers,
 		"active_tracks":     activeTracks,
-	})
+	}
+	if m.peerTelemetry != nil {
+		m.peerTelemetry(roomID, devID, PeerRef{peer: peer}, payload)
+	} else if m.signal != nil {
+		m.signal(devID, "sfu.telemetry", payload)
+	}
 }
 
 func (m *Manager) peerTelemetryLoop(roomID string, peer *peerSession) {
@@ -592,27 +858,43 @@ func (m *Manager) peerTelemetryLoop(roomID string, peer *peerSession) {
 // OnJoinAnswerSent flushes any buffered server ICE candidates and triggers a single
 // renegotiation offer containing all currently active tracks from other room participants.
 func (m *Manager) OnJoinAnswerSent(roomID, deviceID string) {
+	m.onJoinAnswerSent(roomID, deviceID, nil)
+}
+
+// OnJoinAnswerSentForPeer never flushes the buffers of a replacement peer.
+func (m *Manager) OnJoinAnswerSentForPeer(roomID, deviceID string, ref PeerRef) {
+	if ref.peer != nil {
+		m.onJoinAnswerSent(roomID, deviceID, ref.peer)
+	}
+}
+
+func (m *Manager) onJoinAnswerSent(roomID, deviceID string, expected *peerSession) {
 	m.mu.Lock()
 	rm, ok := m.rooms[roomID]
 	var peer *peerSession
 	var existingTracks []*publishedTrack
 	if ok {
 		peer = rm.peers[deviceID]
+		if expected != nil && (peer != expected || m.byDevice[deviceID] != roomID) {
+			peer = nil
+		}
 		if peer != nil {
 			existingTracks = make([]*publishedTrack, 0, len(rm.tracks))
 			for _, pt := range rm.tracks {
-				if pt.ownerDeviceID != deviceID {
+				if pt.ownerDeviceID != deviceID && m.isCurrentTrackLocked(pt, roomID) {
 					existingTracks = append(existingTracks, pt)
 				}
 			}
 		}
 	}
-	m.mu.Unlock()
 	if peer == nil {
+		m.mu.Unlock()
 		return
 	}
-
+	// Acquire the subscriber lock before releasing the registry snapshot.
+	// Cleanup and subsequent attachment serialize on this same lock.
 	peer.mu.Lock()
+	m.mu.Unlock()
 	if peer.closed || peer.pc == nil {
 		peer.mu.Unlock()
 		return
@@ -623,14 +905,8 @@ func (m *Manager) OnJoinAnswerSent(roomID, deviceID string) {
 
 	addedTracks := make([]*publishedTrack, 0, len(existingTracks))
 	for _, pt := range existingTracks {
-		if _, already := peer.senders[pt.track.ID()]; already {
-			continue
-		}
-		if sender, addErr := peer.pc.AddTrack(pt.track); addErr == nil {
-			peer.senders[pt.track.ID()] = sender
+		if m.attachTrackLocked(peer, pt) {
 			addedTracks = append(addedTracks, pt)
-			go m.forwardSubscriberRTCP(sender, pt)
-			m.requestPLI(pt)
 		}
 	}
 	if len(addedTracks) > 0 {
@@ -639,66 +915,90 @@ func (m *Manager) OnJoinAnswerSent(roomID, deviceID string) {
 	offer := m.prepareOfferLocked(peer)
 	peer.mu.Unlock()
 
-	if m.signal != nil {
-		for _, cand := range buffered {
-			m.signal(deviceID, "sfu.ice", map[string]any{
-				"room_id":   roomID,
-				"candidate": cand,
-			})
-		}
-		for _, pt := range addedTracks {
-			m.signal(deviceID, "sfu.track_meta", map[string]any{
-				"room_id":   roomID,
-				"track_id":  pt.track.ID(),
-				"stream_id": pt.track.StreamID(),
-				"user_id":   pt.ownerUserID,
-				"device_id": pt.ownerDeviceID,
-				"kind":      pt.kind,
-			})
-		}
-		if offer != nil {
-			m.signal(deviceID, "sfu.offer", map[string]any{
-				"room_id": roomID,
-				"sdp":     offer.SDP,
-				"type":    offer.Type.String(),
-			})
-		}
+	for _, cand := range buffered {
+		m.emitPeerICE(roomID, peer, cand)
 	}
+	for _, pt := range addedTracks {
+		m.requestPLI(pt)
+		m.emitPeerTrackMeta(roomID, peer, pt)
+	}
+	m.emitPeerOffer(roomID, peer, offer)
 }
 
 // HandleOffer processes a client-initiated SDP renegotiation offer (e.g., adding/removing camera,
 // screen share, or ICE restart) with rollback handling for SDP glare.
 // Callers should send sfu.answer to the client and then invoke FlushPendingRenegotiation.
 func (m *Manager) HandleOffer(roomID, deviceID, offerSDP string) (string, error) {
-	if offerSDP == "" {
-		return "", ErrInvalidRoom
-	}
+	answer, _, err := m.HandleOfferRef(roomID, deviceID, offerSDP)
+	return answer, err
+}
+
+// HandleOfferRef returns the exact peer that processed the renegotiation offer.
+func (m *Manager) HandleOfferRef(roomID, deviceID, offerSDP string) (string, PeerRef, error) {
+	return m.handleOfferRef(roomID, deviceID, offerSDP, nil)
+}
+
+type peerSignalAuthority struct {
+	userID, sessionHash string
+}
+
+// HandleOfferRefForSession resolves the peer and its immutable admitting
+// credential together. A different session must establish its own peer.
+// The trusted Manager-only wrapper retains its original behavior.
+func (m *Manager) HandleOfferRefForSession(roomID, userID, deviceID, sessionHash, offerSDP string) (string, PeerRef, error) {
+	return m.handleOfferRef(roomID, deviceID, offerSDP, &peerSignalAuthority{userID: userID, sessionHash: sessionHash})
+}
+
+// peerForSignal resolves the exact peer and its admitting credential in
+// one registry lookup. Callers operate on this captured pointer only.
+func (m *Manager) peerForSignal(roomID, deviceID string, authority *peerSignalAuthority) *peerSession {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.peerForSignalLocked(roomID, deviceID, authority)
+}
+
+// peerForSignalLocked requires m.mu.
+func (m *Manager) peerForSignalLocked(roomID, deviceID string, authority *peerSignalAuthority) *peerSession {
 	rm, ok := m.rooms[roomID]
 	var peer *peerSession
-	if ok {
+	if ok && m.byDevice[deviceID] == roomID {
 		peer = rm.peers[deviceID]
 	}
-	m.mu.Unlock()
+	if peer != nil && authority != nil &&
+		(peer.userID != authority.userID || peer.sessionHash != authority.sessionHash) {
+		peer = nil
+	}
+	return peer
+}
+
+func (m *Manager) handleOfferRef(roomID, deviceID, offerSDP string, authority *peerSignalAuthority) (string, PeerRef, error) {
+	if offerSDP == "" {
+		return "", PeerRef{}, ErrInvalidRoom
+	}
+	return m.HandleCapturedOffer(PeerRef{peer: m.peerForSignal(roomID, deviceID, authority)}, offerSDP)
+}
+
+// HandleCapturedOffer renegotiates only the peer captured by the caller.
+// A zero or closed reference cannot select a replacement peer.
+func (m *Manager) HandleCapturedOffer(ref PeerRef, offerSDP string) (string, PeerRef, error) {
+	if offerSDP == "" {
+		return "", PeerRef{}, ErrInvalidRoom
+	}
+	peer := ref.peer
 	if peer == nil {
-		return "", ErrPeerMissing
+		return "", PeerRef{}, ErrPeerMissing
 	}
 
 	peer.mu.Lock()
 	defer peer.mu.Unlock()
 	if peer.closed || peer.pc == nil {
-		return "", ErrPeerMissing
-	}
-	// Cancel any pending ICE failure eviction while the client is actively renegotiating / restarting ICE.
-	if peer.failTimer != nil {
-		peer.failTimer.Stop()
-		peer.failTimer = nil
+		return "", PeerRef{}, ErrPeerMissing
 	}
 	if peer.pc.SignalingState() == webrtc.SignalingStateHaveLocalOffer {
 		// Client offer takes precedence during glare; mark renegotiation needed so any
 		// server-side tracks added in the rolled-back offer are re-offered cleanly after answer.
 		if err := peer.pc.SetLocalDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeRollback}); err != nil {
-			return "", err
+			return "", PeerRef{}, err
 		}
 		peer.needsRenegotiation = true
 	}
@@ -706,25 +1006,48 @@ func (m *Manager) HandleOffer(roomID, deviceID, offerSDP string) (string, error)
 		Type: webrtc.SDPTypeOffer,
 		SDP:  offerSDP,
 	}); err != nil {
-		return "", err
+		return "", PeerRef{}, err
 	}
 	answer, err := peer.pc.CreateAnswer(nil)
 	if err != nil {
-		return "", err
+		return "", PeerRef{}, err
 	}
 	if err := peer.pc.SetLocalDescription(answer); err != nil {
-		return "", err
+		return "", PeerRef{}, err
 	}
-	return answer.SDP, nil
+	// Completing SDP alone does not recover ICE. Preserve the existing
+	// failure deadline unless the live transport is recovering or connected.
+	if peer.failTimer != nil {
+		switch peer.pc.ConnectionState() {
+		case webrtc.PeerConnectionStateConnecting, webrtc.PeerConnectionStateConnected:
+			peer.failTimer.Stop()
+			peer.failTimer = nil
+		}
+	}
+	return answer.SDP, PeerRef{peer: peer}, nil
 }
 
 // FlushPendingRenegotiation sends a queued server-initiated SDP offer if tracks changed during glare.
 func (m *Manager) FlushPendingRenegotiation(roomID, deviceID string) {
+	m.flushPendingRenegotiation(roomID, deviceID, nil)
+}
+
+// FlushPendingRenegotiationForPeer does not negotiate a replacement peer.
+func (m *Manager) FlushPendingRenegotiationForPeer(roomID, deviceID string, ref PeerRef) {
+	if ref.peer != nil {
+		m.flushPendingRenegotiation(roomID, deviceID, ref.peer)
+	}
+}
+
+func (m *Manager) flushPendingRenegotiation(roomID, deviceID string, expected *peerSession) {
 	m.mu.Lock()
 	rm, ok := m.rooms[roomID]
 	var peer *peerSession
 	if ok {
 		peer = rm.peers[deviceID]
+		if expected != nil && (peer != expected || m.byDevice[deviceID] != roomID) {
+			peer = nil
+		}
 	}
 	m.mu.Unlock()
 	if peer == nil {
@@ -733,13 +1056,7 @@ func (m *Manager) FlushPendingRenegotiation(roomID, deviceID string) {
 	peer.mu.Lock()
 	offer := m.prepareOfferLocked(peer)
 	peer.mu.Unlock()
-	if offer != nil && m.signal != nil {
-		m.signal(deviceID, "sfu.offer", map[string]any{
-			"room_id": roomID,
-			"sdp":     offer.SDP,
-			"type":    offer.Type.String(),
-		})
-	}
+	m.emitPeerOffer(roomID, peer, offer)
 }
 
 func (m *Manager) requestPLI(pt *publishedTrack) {
@@ -856,7 +1173,7 @@ func (m *Manager) handleRemoteTrack(roomID string, publisher *peerSession, remot
 		m.forwardedBytes.Add(uint64(n))
 	}
 
-	m.removePublishedTrack(roomID, trackID)
+	m.removePublishedTrack(roomID, localTrack)
 }
 
 // prepareOfferLocked creates and sets a local SDP offer if renegotiation is needed and the peer is stable.
@@ -879,67 +1196,71 @@ func (m *Manager) prepareOfferLocked(peer *peerSession) *webrtc.SessionDescripti
 	return &offer
 }
 
-func (m *Manager) attachTrackAndRenegotiate(roomID string, sub *peerSession, track *webrtc.TrackLocalStaticRTP) {
-	m.attachPublishedTrackAndRenegotiate(roomID, sub, &publishedTrack{
-		track: track,
-		kind:  "video",
-	})
-}
-
-func (m *Manager) attachPublishedTrackAndRenegotiate(roomID string, sub *peerSession, pt *publishedTrack) {
-	if pt == nil || pt.track == nil {
-		return
-	}
-	sub.mu.Lock()
+// attachTrackLocked installs the captured forwarding track. Caller holds
+// sub.mu and has validated the publication and recipient registry snapshot.
+func (m *Manager) attachTrackLocked(sub *peerSession, pt *publishedTrack) bool {
 	if sub.closed || sub.pc == nil {
-		sub.mu.Unlock()
-		return
+		return false
 	}
-	if _, already := sub.senders[pt.track.ID()]; already {
-		sub.mu.Unlock()
-		return
+	tid := pt.track.ID()
+	if sender := sub.senders[tid]; sender != nil {
+		if sender.Track() == pt.track {
+			return false
+		}
+		// Stop the old sender (and its RTCP reader) before adding the new
+		// publication. Reusing the sender would retain the old RTCP source.
+		if err := sub.pc.RemoveTrack(sender); err != nil {
+			return false
+		}
+		delete(sub.senders, tid)
+		sub.needsRenegotiation = true
 	}
 	sender, err := sub.pc.AddTrack(pt.track)
 	if err != nil {
-		sub.mu.Unlock()
-		return
+		return false
 	}
-	sub.senders[pt.track.ID()] = sender
+	sub.senders[tid] = sender
 	go m.forwardSubscriberRTCP(sender, pt)
 	sub.needsRenegotiation = true
-	offer := m.prepareOfferLocked(sub)
-	devID := sub.deviceID
-	sub.mu.Unlock()
-
-	if m.signal != nil {
-		if pt.ownerDeviceID != "" {
-			m.signal(devID, "sfu.track_meta", map[string]any{
-				"room_id":   roomID,
-				"track_id":  pt.track.ID(),
-				"stream_id": pt.track.StreamID(),
-				"user_id":   pt.ownerUserID,
-				"device_id": pt.ownerDeviceID,
-				"kind":      pt.kind,
-			})
-		}
-		if offer != nil {
-			m.signal(devID, "sfu.offer", map[string]any{
-				"room_id": roomID,
-				"sdp":     offer.SDP,
-				"type":    offer.Type.String(),
-			})
-		}
-	}
+	return true
 }
 
-func (m *Manager) removePublishedTrack(roomID, trackID string) {
+func (m *Manager) attachPublishedTrackAndRenegotiate(roomID string, sub *peerSession, pt *publishedTrack) {
+	m.mu.Lock()
+	rm := m.rooms[roomID]
+	if sub == nil || !m.isCurrentTrackLocked(pt, roomID) ||
+		rm.peers[sub.deviceID] != sub || m.byDevice[sub.deviceID] != roomID ||
+		pt.ownerDeviceID == sub.deviceID {
+		m.mu.Unlock()
+		return
+	}
+	sub.mu.Lock()
+	m.mu.Unlock()
+	added := m.attachTrackLocked(sub, pt)
+	offer := m.prepareOfferLocked(sub)
+	sub.mu.Unlock()
+	if added {
+		m.emitPeerTrackMeta(roomID, sub, pt)
+	}
+	m.emitPeerOffer(roomID, sub, offer)
+}
+
+// removePublishedTrack removes only the captured forwarding track. An old
+// reader or departure may finish after a replacement reuses the wire ID.
+func (m *Manager) removePublishedTrack(roomID string, track *webrtc.TrackLocalStaticRTP) {
+	if track == nil {
+		return
+	}
+	trackID := track.ID()
 	m.mu.Lock()
 	rm, ok := m.rooms[roomID]
 	if !ok {
 		m.mu.Unlock()
 		return
 	}
-	delete(rm.tracks, trackID)
+	if pt := rm.tracks[trackID]; pt != nil && pt.track == track {
+		delete(rm.tracks, trackID)
+	}
 	peers := make([]*peerSession, 0, len(rm.peers))
 	for _, p := range rm.peers {
 		peers = append(peers, p)
@@ -949,35 +1270,38 @@ func (m *Manager) removePublishedTrack(roomID, trackID string) {
 	for _, p := range peers {
 		p.mu.Lock()
 		var offer *webrtc.SessionDescription
-		if sender, exists := p.senders[trackID]; exists && !p.closed && p.pc != nil {
+		if sender, exists := p.senders[trackID]; exists && !p.closed && p.pc != nil && sender.Track() == track {
 			_ = p.pc.RemoveTrack(sender)
 			delete(p.senders, trackID)
 			p.needsRenegotiation = true
 			offer = m.prepareOfferLocked(p)
 		}
-		devID := p.deviceID
 		p.mu.Unlock()
 
-		if offer != nil && m.signal != nil {
-			m.signal(devID, "sfu.offer", map[string]any{
-				"room_id": roomID,
-				"sdp":     offer.SDP,
-				"type":    offer.Type.String(),
-			})
-		}
+		m.emitPeerOffer(roomID, p, offer)
 	}
 }
 
 // HandleAnswer applies a subscriber's SDP answer after server-initiated renegotiation
 // and immediately dispatches any queued follow-up renegotiation offer.
 func (m *Manager) HandleAnswer(roomID, deviceID, answerSDP string) error {
-	m.mu.Lock()
-	rm, ok := m.rooms[roomID]
-	var peer *peerSession
-	if ok {
-		peer = rm.peers[deviceID]
-	}
-	m.mu.Unlock()
+	return m.handleAnswer(roomID, deviceID, answerSDP, nil)
+}
+
+// HandleAnswerForSession accepts an answer only for the peer admitted by
+// this user and session. Trusted Manager-only callers use HandleAnswer.
+func (m *Manager) HandleAnswerForSession(roomID, userID, deviceID, sessionHash, answerSDP string) error {
+	return m.handleAnswer(roomID, deviceID, answerSDP, &peerSignalAuthority{userID: userID, sessionHash: sessionHash})
+}
+
+func (m *Manager) handleAnswer(roomID, deviceID, answerSDP string, authority *peerSignalAuthority) error {
+	return m.HandleCapturedAnswer(PeerRef{peer: m.peerForSignal(roomID, deviceID, authority)}, answerSDP)
+}
+
+// HandleCapturedAnswer applies SDP only to the exact captured peer and
+// emits any follow-up offer for that same incarnation.
+func (m *Manager) HandleCapturedAnswer(ref PeerRef, answerSDP string) error {
+	peer := ref.peer
 	if peer == nil {
 		return ErrPeerMissing
 	}
@@ -996,25 +1320,29 @@ func (m *Manager) HandleAnswer(roomID, deviceID, answerSDP string) error {
 	}
 	peer.mu.Unlock()
 
-	if nextOffer != nil && m.signal != nil {
-		m.signal(deviceID, "sfu.offer", map[string]any{
-			"room_id": roomID,
-			"sdp":     nextOffer.SDP,
-			"type":    nextOffer.Type.String(),
-		})
-	}
+	m.emitPeerOffer(peer.roomID, peer, nextOffer)
 	return err
 }
 
 // AddICECandidate delivers a trickle ICE candidate from a client to its SFU PeerConnection.
 func (m *Manager) AddICECandidate(roomID, deviceID string, cand webrtc.ICECandidateInit) error {
-	m.mu.Lock()
-	rm, ok := m.rooms[roomID]
-	var peer *peerSession
-	if ok {
-		peer = rm.peers[deviceID]
-	}
-	m.mu.Unlock()
+	return m.addICECandidate(roomID, deviceID, cand, nil)
+}
+
+// AddICECandidateForSession applies trickle ICE only to the peer admitted
+// by this user and session. The trusted Manager-only wrapper is unchanged.
+func (m *Manager) AddICECandidateForSession(roomID, userID, deviceID, sessionHash string, cand webrtc.ICECandidateInit) error {
+	return m.addICECandidate(roomID, deviceID, cand, &peerSignalAuthority{userID: userID, sessionHash: sessionHash})
+}
+
+func (m *Manager) addICECandidate(roomID, deviceID string, cand webrtc.ICECandidateInit, authority *peerSignalAuthority) error {
+	return m.AddCapturedICECandidate(PeerRef{peer: m.peerForSignal(roomID, deviceID, authority)}, cand)
+}
+
+// AddCapturedICECandidate applies trickle ICE to the exact captured peer,
+// without selecting a successor by device ID.
+func (m *Manager) AddCapturedICECandidate(ref PeerRef, cand webrtc.ICECandidateInit) error {
+	peer := ref.peer
 	if peer == nil {
 		return ErrPeerMissing
 	}
@@ -1031,13 +1359,89 @@ func (m *Manager) Leave(roomID, deviceID string) {
 	m.leaveIfSame(roomID, deviceID, nil)
 }
 
+// LeaveForSession relinquishes only the peer admitted by the caller's
+// credential. An empty room selects its current room for legacy clients.
+// Room access is deliberately not required to relinquish an existing peer.
+func (m *Manager) LeaveForSession(roomID, userID, deviceID, sessionHash string) {
+	m.RemoveCapturedPeer(m.CapturePeerForSession(roomID, userID, deviceID, sessionHash))
+}
+
+// CapturePeerForSession selects the exact authorized peer without teardown
+// or callbacks. An empty room selects the current room.
+func (m *Manager) CapturePeerForSession(roomID, userID, deviceID, sessionHash string) PeerRef {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if roomID == "" {
+		roomID = m.byDevice[deviceID]
+	}
+	return PeerRef{peer: m.peerForSignalLocked(roomID, deviceID, &peerSignalAuthority{userID: userID, sessionHash: sessionHash})}
+}
+
+func (m *Manager) handlePeerConnectionState(peer *peerSession, pc *webrtc.PeerConnection, state webrtc.PeerConnectionState) {
+	roomID, deviceID := peer.roomID, peer.deviceID
+	peer.mu.Lock()
+	// Pion dispatches callbacks asynchronously. An older notification must
+	// not overwrite current state or cancel/arm a different failure timer.
+	if peer.closed || peer.pc != pc || pc.ConnectionState() != state {
+		peer.mu.Unlock()
+		return
+	}
+	peer.connState = state.String()
+	m.log.Info("sfu peer connection state", "room_id", roomID, "device_id", deviceID, "state", state.String())
+	switch state {
+	case webrtc.PeerConnectionStateConnected, webrtc.PeerConnectionStateConnecting:
+		if peer.failTimer != nil {
+			peer.failTimer.Stop()
+			peer.failTimer = nil
+		}
+	case webrtc.PeerConnectionStateFailed:
+		// Give client ICE restart a bounded grace window before evicting so sfu.offer restart succeeds cleanly.
+		m.armTransportFailureLocked(peer, iceFailEvictionGrace)
+	case webrtc.PeerConnectionStateClosed:
+		peer.mu.Unlock()
+		go m.evictTransportFailure(roomID, deviceID, peer, "connection_closed")
+		return
+	}
+	peer.mu.Unlock()
+	m.sendPeerTelemetry(roomID, peer)
+}
+
+// Caller holds peer.mu.
+func (m *Manager) armTransportFailureLocked(peer *peerSession, grace time.Duration) {
+	if peer.closed || peer.failTimer != nil {
+		return
+	}
+	peer.failGeneration++
+	peer.failICEEpoch = 0
+	if peer.iceState == webrtc.ICEConnectionStateFailed.String() {
+		peer.failICEEpoch = peer.iceFailureEpoch
+	}
+	generation := peer.failGeneration
+	peer.failTimer = time.AfterFunc(grace, func() {
+		m.evictExpiredTransportFailure(peer, generation)
+	})
+}
+
+func (m *Manager) evictExpiredTransportFailure(peer *peerSession, generation uint64) {
+	m.evictTransportFailureWithGeneration(peer.roomID, peer.deviceID, peer, "ice_failed", &generation)
+}
+
 func (m *Manager) evictTransportFailure(roomID, deviceID string, expected *peerSession, reason string) {
-	if !m.leaveIfSame(roomID, deviceID, expected) {
+	m.evictTransportFailureWithGeneration(roomID, deviceID, expected, reason, nil)
+}
+
+func (m *Manager) evictTransportFailureWithGeneration(roomID, deviceID string, expected *peerSession, reason string, generation *uint64) {
+	if expected == nil || !m.leaveIfSameWithGeneration(roomID, deviceID, expected, generation) {
 		return
 	}
 	m.mu.Lock()
+	scoped := m.peerFailure
 	cb := m.onPeerRemoved
 	m.mu.Unlock()
+	if scoped != nil {
+		scoped(roomID, deviceID, PeerRef{peer: expected}, reason)
+		return
+	}
 	if cb != nil {
 		cb(roomID, deviceID, reason)
 	}
@@ -1050,6 +1454,12 @@ func (m *Manager) evictTransportFailure(roomID, deviceID string, expected *peerS
 }
 
 func (m *Manager) leaveIfSame(roomID, deviceID string, expected *peerSession) bool {
+	return m.leaveIfSameWithGeneration(roomID, deviceID, expected, nil)
+}
+
+// Timer expiry must claim the current generation and remove the peer under
+// the same registry/peer locks; a check before acquiring the registry is stale.
+func (m *Manager) leaveIfSameWithGeneration(roomID, deviceID string, expected *peerSession, generation *uint64) bool {
 	m.mu.Lock()
 	rm, ok := m.rooms[roomID]
 	if !ok {
@@ -1061,27 +1471,47 @@ func (m *Manager) leaveIfSame(roomID, deviceID string, expected *peerSession) bo
 		m.mu.Unlock()
 		return false
 	}
+	if generation != nil {
+		peer.mu.Lock()
+		if peer.closed || peer.pc == nil || peer.failTimer == nil || peer.failGeneration != *generation {
+			peer.mu.Unlock()
+			m.mu.Unlock()
+			return false
+		}
+		// A recovery notification can still be queued when the timer fires.
+		// Consult the live PC before claiming removal of this generation.
+		switch peer.pc.ConnectionState() {
+		case webrtc.PeerConnectionStateConnected, webrtc.PeerConnectionStateConnecting:
+			peer.failTimer.Stop()
+			peer.failTimer = nil
+			peer.mu.Unlock()
+			m.mu.Unlock()
+			return false
+		}
+	}
 	delete(rm.peers, deviceID)
 	if m.byDevice[deviceID] == roomID {
 		delete(m.byDevice, deviceID)
 	}
-	var ownedTracks []string
+	var ownedTracks []*webrtc.TrackLocalStaticRTP
 	for tid, pt := range rm.tracks {
 		if pt.ownerDeviceID == deviceID {
-			ownedTracks = append(ownedTracks, tid)
+			ownedTracks = append(ownedTracks, pt.track)
 			delete(rm.tracks, tid)
 		}
 	}
-	remaining := make([]string, 0, len(rm.peers))
-	for devID := range rm.peers {
-		remaining = append(remaining, devID)
+	remaining := make([]*peerSession, 0, len(rm.peers))
+	for _, recipient := range rm.peers {
+		remaining = append(remaining, recipient)
 	}
 	if len(rm.peers) == 0 {
 		delete(m.rooms, roomID)
 	}
 	m.mu.Unlock()
 
-	peer.mu.Lock()
+	if generation == nil {
+		peer.mu.Lock()
+	}
 	peer.closed = true
 	peer.closeDoneLocked()
 	if peer.failTimer != nil {
@@ -1096,20 +1526,47 @@ func (m *Manager) leaveIfSame(roomID, deviceID string, expected *peerSession) bo
 		_ = pc.Close()
 	}
 
-	for _, tid := range ownedTracks {
-		m.removePublishedTrack(roomID, tid)
+	for _, track := range ownedTracks {
+		m.removePublishedTrack(roomID, track)
 	}
-	if m.signal != nil {
-		for _, devID := range remaining {
-			m.signal(devID, "sfu.peer_left", map[string]any{
+	if m.peerLeft != nil || m.signal != nil {
+		for _, recipient := range remaining {
+			payload := map[string]any{
 				"room_id":    roomID,
 				"user_id":    peer.userID,
 				"device_id":  deviceID,
 				"peer_count": len(remaining),
-			})
+			}
+			if m.peerLeft != nil {
+				m.peerLeft(roomID, recipient.deviceID, PeerRef{peer: recipient}, payload)
+			} else {
+				m.signal(recipient.deviceID, "sfu.peer_left", payload)
+			}
 		}
 	}
 	return true
+}
+
+// CaptureDevicePeer snapshots the current peer without performing teardown.
+// Callers may hold their own registry lock; no callbacks run here.
+func (m *Manager) CaptureDevicePeer(deviceID string) PeerRef {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return PeerRef{peer: m.peerForSignalLocked(m.byDevice[deviceID], deviceID, nil)}
+}
+
+// CaptureRoomPeer snapshots the exact peer in a specified room for
+// server-authorized deferred voice cleanup. It performs no teardown.
+func (m *Manager) CaptureRoomPeer(roomID, deviceID string) PeerRef {
+	return PeerRef{peer: m.peerForSignal(roomID, deviceID, nil)}
+}
+
+// RemoveCapturedPeer removes only the captured incarnation, even if the
+// device has since joined again. A zero reference never removes anything.
+func (m *Manager) RemoveCapturedPeer(ref PeerRef) {
+	if ref.peer != nil {
+		m.leaveIfSame(ref.peer.roomID, ref.peer.deviceID, ref.peer)
+	}
 }
 
 // RemoveDevice cleans up any SFU room membership when a client disconnects from WebSocket.
@@ -1122,55 +1579,47 @@ func (m *Manager) RemoveDevice(deviceID string) {
 	}
 }
 
-// EvictRoom forcefully disconnects all participants in an SFU room (e.g., when a voice channel is deleted).
+// EvictRoom forcefully disconnects all participants captured in an SFU room
+// (e.g., when a voice channel is deleted).
 func (m *Manager) EvictRoom(roomID string) {
-	m.mu.Lock()
-	rm, ok := m.rooms[roomID]
-	if !ok {
-		m.mu.Unlock()
+	m.evictRoomPeers(roomID, "", "channel_closed")
+}
+
+// EvictUserFromRoom disconnects captured devices of a specific user from an
+// SFU room (e.g., on ACL revocation).
+func (m *Manager) EvictUserFromRoom(roomID, userID string) {
+	if userID == "" {
 		return
 	}
-	devIDs := make([]string, 0, len(rm.peers))
-	for devID := range rm.peers {
-		devIDs = append(devIDs, devID)
-	}
-	m.mu.Unlock()
+	m.evictRoomPeers(roomID, userID, "access_revoked")
+}
 
-	for _, devID := range devIDs {
-		m.Leave(roomID, devID)
-		if m.signal != nil {
-			m.signal(devID, "sfu.evicted", map[string]any{
-				"room_id": roomID,
-				"reason":  "channel_closed",
-			})
-		}
+func (m *Manager) evictRoomPeers(roomID, userID, reason string) {
+	for _, ref := range m.CaptureRoomPeers(roomID, userID) {
+		m.EvictCapturedPeer(ref, reason)
 	}
 }
 
-// EvictUserFromRoom disconnects all devices of a specific user from an SFU room (e.g., on ACL revocation).
-func (m *Manager) EvictUserFromRoom(roomID, userID string) {
+// CaptureRoomPeers snapshots exact peers for trusted administrative cleanup.
+// An empty user ID selects all peers in the room. No callbacks run here.
+func (m *Manager) CaptureRoomPeers(roomID, userID string) []PeerRef {
 	m.mu.Lock()
-	rm, ok := m.rooms[roomID]
-	if !ok {
-		m.mu.Unlock()
-		return
-	}
-	var devIDs []string
-	for devID, p := range rm.peers {
-		if p.userID == userID {
-			devIDs = append(devIDs, devID)
+	defer m.mu.Unlock()
+	var peers []PeerRef
+	if rm := m.rooms[roomID]; rm != nil {
+		for _, p := range rm.peers {
+			if userID == "" || p.userID == userID {
+				peers = append(peers, PeerRef{peer: p})
+			}
 		}
 	}
-	m.mu.Unlock()
+	return peers
+}
 
-	for _, devID := range devIDs {
-		m.Leave(roomID, devID)
-		if m.signal != nil {
-			m.signal(devID, "sfu.evicted", map[string]any{
-				"room_id": roomID,
-				"reason":  "access_revoked",
-			})
-		}
+// EvictCapturedPeer emits a control only after exact-reference removal.
+func (m *Manager) EvictCapturedPeer(ref PeerRef, reason string) {
+	if p := ref.peer; p != nil && m.leaveIfSame(p.roomID, p.deviceID, p) {
+		m.emitPeerEviction(p, reason)
 	}
 }
 

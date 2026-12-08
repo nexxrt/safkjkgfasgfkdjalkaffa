@@ -14,7 +14,6 @@ const (
 	// CoreAPIVersion is the canonical module API contract version supported by HyperCord v2.0.
 	CoreAPIVersion      = "2.0"
 	CoreAPIMajor        = 2
-	CoreProductVersion  = "2.0.0"
 	MaxManifestBytes    = 128 * 1024
 	MaxModuleKVValue    = 64 * 1024
 	MaxModuleKVKeys     = 256
@@ -207,6 +206,7 @@ var (
 	settingKeyPattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]{0,47}$`)
 	actionNamePattern = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,48}$`)
 	prereleasePattern = regexp.MustCompile(`^[0-9A-Za-z-]+$`)
+	apiVersionPattern = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?$`)
 )
 
 // SemVer represents a parsed MAJOR.MINOR.PATCH[-PRERELEASE] version per SemVer 2.0.0.
@@ -443,11 +443,13 @@ func SatisfiesVersionRange(version, expr string) (bool, error) {
 
 // CheckAPICompatible enforces major-version API compatibility (`2.x`).
 func CheckAPICompatible(apiVersion string) error {
-	sv, err := ParseSemVer(apiVersion)
-	if err != nil {
+	// API compatibility uses the canonical major-only contract, not package
+	// SemVer ordering. Minor and patch are syntax-checked, not machine integers.
+	match := apiVersionPattern.FindStringSubmatch(apiVersion)
+	if match == nil {
 		return fmt.Errorf("%w: invalid api_version %q", ErrIncompatibleAPI, apiVersion)
 	}
-	if sv.Major != CoreAPIMajor {
+	if match[1] != strconv.Itoa(CoreAPIMajor) {
 		return fmt.Errorf("%w: module requires API %s, core provides %s", ErrIncompatibleAPI, apiVersion, CoreAPIVersion)
 	}
 	return nil
@@ -482,11 +484,15 @@ func ValidateManifest(m Manifest) error {
 		return err
 	}
 	if strings.TrimSpace(m.MinCoreVersion) != "" {
-		ok, err := SatisfiesVersionRange(CoreProductVersion, ">="+strings.TrimSpace(m.MinCoreVersion))
+		minimum, err := ParseSemVer(m.MinCoreVersion)
 		if err != nil {
 			return fmt.Errorf("%w: invalid min_core_version: %v", ErrInvalidManifest, err)
 		}
-		if !ok {
+		current, err := ParseSemVer(CoreProductVersion)
+		if err != nil {
+			return fmt.Errorf("%w: invalid compiled product version", ErrIncompatibleAPI)
+		}
+		if current.Compare(minimum) < 0 {
 			return fmt.Errorf("%w: requires HyperCord >= %s (current %s)", ErrIncompatibleAPI, m.MinCoreVersion, CoreProductVersion)
 		}
 	}

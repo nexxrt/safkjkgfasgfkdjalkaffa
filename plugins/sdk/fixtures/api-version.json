@@ -1,0 +1,125 @@
+{
+  "manifest": {
+    "id": "community.api-version",
+    "name": "API compatibility fixture",
+    "version": "1.0.0",
+    "kind": "client",
+    "permissions": [
+      "ui:rail"
+    ],
+    "entrypoints": {
+      "client": {
+        "slot": "modal",
+        "view_type": "declarative"
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "major-minor",
+      "api_version": "2.0",
+      "accepted": true
+    },
+    {
+      "name": "optional-v",
+      "api_version": "v2.0",
+      "accepted": true
+    },
+    {
+      "name": "patch",
+      "api_version": "2.12.3",
+      "accepted": true
+    },
+    {
+      "name": "large-minor",
+      "api_version": "2.9999999999999999999999999999999999999999",
+      "accepted": true
+    },
+    {
+      "name": "leading-minor-zero",
+      "api_version": "2.01",
+      "accepted": false
+    },
+    {
+      "name": "leading-patch-zero",
+      "api_version": "2.0.01",
+      "accepted": false
+    },
+    {
+      "name": "leading-major-zero",
+      "api_version": "v02.0",
+      "accepted": false
+    },
+    {
+      "name": "prerelease",
+      "api_version": "2.0-rc.1",
+      "accepted": false
+    },
+    {
+      "name": "full-prerelease",
+      "api_version": "2.0.0-rc.1",
+      "accepted": false
+    },
+    {
+      "name": "build",
+      "api_version": "2.0+build",
+      "accepted": false
+    },
+    {
+      "name": "suffix",
+      "api_version": "2.0suffix",
+      "accepted": false
+    },
+    {
+      "name": "four-components",
+      "api_version": "2.0.0.1",
+      "accepted": false
+    },
+    {
+      "name": "surrounding-space",
+      "api_version": " 2.0 ",
+      "accepted": false
+    },
+    {
+      "name": "trailing-newline",
+      "api_version": "2.0\n",
+      "accepted": false
+    },
+    {
+      "name": "plus-minor",
+      "api_version": "2.+1",
+      "accepted": false
+    },
+    {
+      "name": "different-major",
+      "api_version": "3.0",
+      "accepted": false
+    },
+    {
+      "name": "empty",
+      "api_version": "",
+      "accepted": false
+    },
+    {
+      "name": "null",
+      "api_version": null,
+      "accepted": false
+    },
+    {
+      "name": "number",
+      "api_version": 2,
+      "accepted": false
+    },
+    {
+      "name": "array",
+      "api_version": [
+        "2.0"
+      ],
+      "accepted": false
+    },
+    {
+      "name": "missing",
+      "accepted": false
+    }
+  ]
+}

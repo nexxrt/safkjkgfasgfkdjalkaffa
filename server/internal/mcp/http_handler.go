@@ -204,7 +204,7 @@ func (s *Server) authenticateKey(rawKey string) (*Actor, error) {
 	}
 
 	effectiveScopes := k.Scopes
-	allowedChannels := k.AllowedChannels
+	allowedChannels := newChannelMap(k.AllowedChannels)
 	deviceID := "mcp-" + k.KeyID
 
 	if k.BotID != "" {
@@ -212,18 +212,16 @@ func (s *Server) authenticateKey(rawKey string) (*Actor, error) {
 		if err != nil || !bot.Enabled || bot.UserID != u.UserID {
 			return nil, errors.New("bot disabled or missing")
 		}
-		if len(bot.Scopes) > 0 {
-			effectiveScopes = intersectScopes(effectiveScopes, bot.Scopes)
-		}
-		if len(bot.AllowedChannels) > 0 {
-			allowedChannels = intersectStrings(allowedChannels, bot.AllowedChannels)
-		}
+		// An empty bot operation grant confers no scopes.
+		effectiveScopes = intersectScopes(effectiveScopes, bot.Scopes)
+		allowedChannels = intersectChannelGrants(allowedChannels, newChannelMap(bot.AllowedChannels))
 		deviceID = "bot-" + bot.BotID
 	}
 
 	_ = s.store.TouchMCPAPIKey(k.KeyID, now)
 
 	return &Actor{
+		keyHash:         keyHash,
 		KeyID:           k.KeyID,
 		KeyPrefix:       k.KeyPrefix,
 		UserID:          u.UserID,
@@ -232,7 +230,7 @@ func (s *Server) authenticateKey(rawKey string) (*Actor, error) {
 		Role:            u.Role,
 		BotID:           k.BotID,
 		Scopes:          newScopeMap(effectiveScopes),
-		AllowedChannels: newChannelMap(allowedChannels),
+		AllowedChannels: allowedChannels,
 	}, nil
 }
 
@@ -266,27 +264,6 @@ func intersectScopes(keyScopes, botScopes []string) []string {
 		if _, ok := allowed[s]; ok {
 			out = append(out, s)
 		}
-	}
-	return out
-}
-
-func intersectStrings(a, b []string) []string {
-	if len(a) == 0 {
-		return b
-	}
-	if len(b) == 0 {
-		return a
-	}
-	setB := newChannelMap(b)
-	out := make([]string, 0, len(a))
-	for _, v := range a {
-		if _, ok := setB[v]; ok {
-			out = append(out, v)
-		}
-	}
-	if len(out) == 0 {
-		// Empty intersection when both lists were non-empty means no channel is permitted.
-		return []string{"__none__"}
 	}
 	return out
 }

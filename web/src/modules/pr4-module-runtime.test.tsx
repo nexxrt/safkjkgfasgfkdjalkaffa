@@ -283,8 +283,17 @@ describe("PR 4 Modular Runtime, Lifecycle, Storage, EventBus, and Architecture B
     await ctrl.dispose();
   });
 
-  it("HC-15 & ARCH-01: built-in adapters supply UI contributions and TemplateWorkspace has zero direct feature imports", () => {
-    const adapters = createBuiltinClientAdapters();
+  it("HC-15 & ARCH-01: built-in adapters supply UI contributions without feature-specific Shell callbacks", () => {
+    const openWb = vi.fn();
+    const openKb = vi.fn();
+    const createKb = vi.fn();
+    const openSp = vi.fn();
+    const adapters = createBuiltinClientAdapters({
+      openWhiteboard: openWb,
+      openKanban: openKb,
+      openSoundpad: openSp,
+      createKanbanFromMessage: createKb,
+    });
     expect(adapters.map((a) => a.id)).toEqual([
       BUILTIN_MODULE_IDS.WHITEBOARD,
       BUILTIN_MODULE_IDS.KANBAN,
@@ -292,26 +301,18 @@ describe("PR 4 Modular Runtime, Lifecycle, Storage, EventBus, and Architecture B
       BUILTIN_MODULE_IDS.MCP,
     ]);
 
-    const openWb = vi.fn();
-    const openKb = vi.fn();
-    const openSp = vi.fn();
     const openMcp = vi.fn();
-    const createKb = vi.fn();
 
     const wbState = makeModule(BUILTIN_MODULE_IDS.WHITEBOARD);
     const kbState = makeModule(BUILTIN_MODULE_IDS.KANBAN);
     const spState = makeModule(BUILTIN_MODULE_IDS.SOUNDPAD);
     const mcpState = makeModule(BUILTIN_MODULE_IDS.MCP);
 
-    const wbContrib = adapters[0].getContributions!(wbState, { isAdmin: true, openWhiteboard: openWb });
-    const kbContrib = adapters[1].getContributions!(kbState, {
-      isAdmin: true,
-      openKanban: openKb,
-      createKanbanFromMessage: createKb,
-    });
-    const spContrib = adapters[2].getContributions!(spState, { isAdmin: true, openSoundpad: openSp });
-    const mcpAdminContrib = adapters[3].getContributions!(mcpState, { isAdmin: true, openSettingsMcp: openMcp });
-    const mcpMemberContrib = adapters[3].getContributions!(mcpState, { isAdmin: false, openSettingsMcp: openMcp });
+    const wbContrib = adapters[0].getContributions!(wbState, { isAdmin: true });
+    const kbContrib = adapters[1].getContributions!(kbState, { isAdmin: true });
+    const spContrib = adapters[2].getContributions!(spState, { isAdmin: true });
+    const mcpAdminContrib = adapters[3].getContributions!(mcpState, { isAdmin: true, openSettingsTab: openMcp });
+    const mcpMemberContrib = adapters[3].getContributions!(mcpState, { isAdmin: false, openSettingsTab: openMcp });
 
     expect(wbContrib.rail?.moduleId).toBe(BUILTIN_MODULE_IDS.WHITEBOARD);
     wbContrib.rail?.onOpen();
@@ -319,7 +320,12 @@ describe("PR 4 Modular Runtime, Lifecycle, Storage, EventBus, and Architecture B
     expect(spContrib.rail?.moduleId).toBe(BUILTIN_MODULE_IDS.SOUNDPAD);
     spContrib.rail?.onOpen();
     expect(openSp).toHaveBeenCalledTimes(1);
+    expect(spContrib.callActions).toHaveLength(1);
+    spContrib.callActions![0].onRun();
+    expect(openSp).toHaveBeenCalledTimes(2);
 
+    kbContrib.open?.();
+    expect(openKb).toHaveBeenCalledTimes(1);
     expect(kbContrib.messageActions).toHaveLength(1);
     kbContrib.messageActions![0].onRun({
       messageId: "m-1",
@@ -334,6 +340,10 @@ describe("PR 4 Modular Runtime, Lifecycle, Storage, EventBus, and Architecture B
 
     expect(mcpAdminContrib.spotlight).toHaveLength(1);
     expect(mcpMemberContrib.spotlight).toHaveLength(0);
+    mcpAdminContrib.open?.();
+    expect(openMcp).toHaveBeenCalledWith("mcp");
+    mcpMemberContrib.open?.();
+    expect(openMcp).toHaveBeenCalledTimes(1);
 
     // ARCH-01 static import-boundary assertion: TemplateWorkspace must remain decoupled from feature modals/IDs!
     const workspaceSrc = fs.readFileSync(
@@ -344,6 +354,11 @@ describe("PR 4 Modular Runtime, Lifecycle, Storage, EventBus, and Architecture B
     expect(workspaceSrc).not.toContain("KanbanBoardModal");
     expect(workspaceSrc).not.toContain("AdminMcpKeysTab");
     expect(workspaceSrc).not.toContain("BUILTIN_MODULE_IDS");
+    expect(workspaceSrc).not.toContain("onOpenWhiteboard");
+    expect(workspaceSrc).not.toMatch(/\bonOpenKanban\b/);
+    expect(workspaceSrc).not.toContain("onCreateKanbanFromMessage");
+    expect(workspaceSrc).not.toContain("onOpenSoundpad");
+    expect(workspaceSrc).not.toContain("openSettingsMcp");
   });
 
   it("ARCH-04 & ARCH-05: declarative ClientAction inputs, unsupported view_type notice, package update, and registry error banner", () => {

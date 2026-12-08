@@ -84,7 +84,7 @@ const BASE_PROPS = {
   onToggleDeafen: vi.fn(),
   onToggleCam: vi.fn(),
   onToggleScreen: vi.fn(),
-  onOpenSoundpad: vi.fn(),
+  moduleCallActions: [{id: "soundpad-open", moduleId: "plugin.soundpad", label: "Звуки", title: "Soundpad", icon: "music", onRun: vi.fn()}],
   onOpenStreamSettings: vi.fn(),
   onFinish: vi.fn(),
   onFullscreenStream: vi.fn(),
