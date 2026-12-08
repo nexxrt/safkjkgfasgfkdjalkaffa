@@ -31,7 +31,7 @@ func BenchmarkHubFanOut(b *testing.B) {
 				clients := make([]*Client, 0, clientCount)
 				done := make(chan struct{})
 				for i := 0; i < clientCount; i++ {
-					send := make(chan []byte, 1)
+					send := make(chan outboundFrame, 1)
 					client := &Client{
 						UserID:   fmt.Sprintf("user-%d", i),
 						DeviceID: fmt.Sprintf("device-%d", i),
@@ -74,7 +74,7 @@ func BenchmarkHubFanOut(b *testing.B) {
 			done := make(chan struct{})
 			clients := make([]*Client, 0, roomSize)
 			for i := 0; i < roomSize; i++ {
-				send := make(chan []byte, 1)
+				send := make(chan outboundFrame, 1)
 				client := &Client{
 					UserID:   "room-user",
 					DeviceID: fmt.Sprintf("room-device-%d", i),

@@ -372,3 +372,110 @@ test('rejects an invalid key request id and zeroes the rejected key bytes', asyn
     message.kind === 'transformError' && message.code === 'key_import_failed' && message.fatal === true,
   ));
 });
+
+test('supports bounded overlap grace on member-join key rotation and immediate revocation on leave', async () => {
+  const senderOld = createWorker();
+  const receiver = createWorker();
+  const nextKey = Uint8Array.from({ length: 32 }, (_, i) => 100 + i);
+  await setKey(senderOld, 'join-epoch-1', roomKey);
+  await setKey(receiver, 'join-epoch-1', roomKey);
+
+  // Encrypt an in-flight frame under epoch 1 before receiver rotates with grace window.
+  const [inFlightOld] = await transform(senderOld, 'encode', [frame(undefined, 91)]);
+
+  // Rotate receiver with 5000ms overlap grace (member join) -> in-flight epoch 1 frame STILL decrypts!
+  const nextKeyCopy1 = Array.from(nextKey);
+  await receiver.send({ kind: 'setKey', keyBytes: nextKeyCopy1, requestId: 'join-epoch-2', graceMs: 5000 });
+  const decGrace = await transform(receiver, 'decode', [{ ...inFlightOld, data: inFlightOld.data.slice(0) }]);
+  assert.equal(decGrace.length, 1);
+
+  // Rotate receiver with revokeOldKeys: true (member leave) -> epoch 1 frame MUST fail closed immediately!
+  const keyEpoch3 = Uint8Array.from({ length: 32 }, (_, i) => 200 - i);
+  const keyEpoch3Copy = Array.from(keyEpoch3);
+  await receiver.send({ kind: 'setKey', keyBytes: keyEpoch3Copy, requestId: 'leave-epoch-3', revokeOldKeys: true });
+  const decRevoked = await transform(receiver, 'decode', [{ ...inFlightOld, data: inFlightOld.data.slice(0) }]);
+  assert.equal(decRevoked.length, 0);
+
+  // Also verify firstFrameTransformed re-emits for the new requestId after rotation!
+  const senderNew = createWorker();
+  await setKey(senderNew, 'leave-epoch-3', keyEpoch3);
+  const [freshFrame] = await transform(senderNew, 'encode', [frame(undefined, 92)]);
+  const decFresh = await transform(receiver, 'decode', [freshFrame]);
+  assert.equal(decFresh.length, 1);
+  assert.ok(receiver.messages.some((m) => m.kind === 'firstFrameTransformed' && m.requestId === 'leave-epoch-3'));
+});
+
+test('multi-key overlap ring decrypts frames across rapid consecutive join rotations and revokes all on leave', async () => {
+  const s1 = createWorker();
+  const s2 = createWorker();
+  const rx = createWorker();
+  const k1 = Uint8Array.from({ length: 32 }, (_, i) => i + 10);
+  const k2 = Uint8Array.from({ length: 32 }, (_, i) => i + 40);
+  const k3 = Uint8Array.from({ length: 32 }, (_, i) => i + 80);
+  const k4 = Uint8Array.from({ length: 32 }, (_, i) => i + 120);
+
+  await setKey(s1, 'r-1', k1);
+  await setKey(s2, 'r-2', k2);
+  await setKey(rx, 'r-1', k1);
+
+  const [f1] = await transform(s1, 'encode', [frame(undefined, 11)]);
+  const [f2] = await transform(s2, 'encode', [frame(undefined, 12)]);
+
+  await rx.send({ kind: 'setKey', keyBytes: Array.from(k2), requestId: 'r-2', graceMs: 10000 });
+  await rx.send({ kind: 'setKey', keyBytes: Array.from(k3), requestId: 'r-3', graceMs: 10000 });
+
+  // Both k1 and k2 frames still decrypt while inside the overlap ring!
+  const dec1 = await transform(rx, 'decode', [{ ...f1, data: f1.data.slice(0) }]);
+  const dec2 = await transform(rx, 'decode', [{ ...f2, data: f2.data.slice(0) }]);
+  assert.equal(dec1.length, 1);
+  assert.equal(dec2.length, 1);
+
+  // Member leave revokes ALL prior keys in the ring immediately.
+  await rx.send({ kind: 'setKey', keyBytes: Array.from(k4), requestId: 'r-4', revokeOldKeys: true });
+  const dec1After = await transform(rx, 'decode', [{ ...f1, data: f1.data.slice(0) }]);
+  const dec2After = await transform(rx, 'decode', [{ ...f2, data: f2.data.slice(0) }]);
+  assert.equal(dec1After.length, 0);
+  assert.equal(dec2After.length, 0);
+});
+
+test('handles audio frames with missing mimeType and 0-byte DTX frames safely while failing closed on video without mimeType', async () => {
+  const sender = createWorker();
+  const receiver = createWorker();
+  await setKey(sender, 'no-mime-1');
+  await setKey(receiver, 'no-mime-1');
+
+  // Chromium/WebView2 audio frame omitting getMetadata().mimeType
+  const rawAudio = new Uint8Array(32);
+  for (let i = 0; i < rawAudio.length; i++) rawAudio[i] = i + 5;
+  const audioNoMime = { type: undefined, data: rawAudio.slice().buffer, getMetadata: () => ({}) };
+  const [enc] = await transform(sender, 'encode', [audioNoMime]);
+  assert.ok(enc && enc.data.byteLength > 32);
+  const [dec] = await transform(receiver, 'decode', [{ type: undefined, data: enc.data.slice(0), getMetadata: () => ({}) }]);
+  assert.deepEqual(new Uint8Array(dec.data), rawAudio);
+
+  // 0-byte DTX audio frame passes through cleanly without tripping decrypt failures
+  const dtx = { type: undefined, data: new ArrayBuffer(0), getMetadata: () => ({ mimeType: 'audio/opus' }) };
+  const [dtxEnc] = await transform(sender, 'encode', [dtx]);
+  assert.equal(dtxEnc.data.byteLength, 0);
+  const [dtxDec] = await transform(receiver, 'decode', [{ type: undefined, data: new ArrayBuffer(0), getMetadata: () => ({ mimeType: 'audio/opus' }) }]);
+  assert.equal(dtxDec.data.byteLength, 0);
+
+  // Video frame missing mimeType MUST still fail closed!
+  const videoNoMime = { type: 'key', data: new Uint8Array(64).buffer, getMetadata: () => ({}) };
+  const vidRes = await transform(sender, 'encode', [videoNoMime]);
+  assert.equal(vidRes.length, 0);
+  assert.ok(sender.messages.some((m) => m.code === 'missing_media_codec_metadata' && m.fatal === true));
+});
+
+test('emits keySyncNeeded at 5 consecutive decrypt failures before fatal 30-frame termination', async () => {
+  const sender = createWorker();
+  const receiver = createWorker();
+  await setKey(sender, 'sync-s', roomKey);
+  await setKey(receiver, 'sync-r', Uint8Array.from({ length: 32 }, (_, i) => 199 - i));
+  const frames = Array.from({ length: 8 }, (_, i) => frame(undefined, i + 1));
+  const enc = await transform(sender, 'encode', frames);
+  const out = await transform(receiver, 'decode', enc);
+  assert.equal(out.length, 0);
+  assert.ok(receiver.messages.some((m) => m.kind === 'keySyncNeeded' && m.consecutiveFailures === 5));
+  assert.ok(!receiver.messages.some((m) => m.fatal === true));
+});

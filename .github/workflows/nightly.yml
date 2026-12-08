@@ -16,7 +16,7 @@ jobs:
   go-fuzz:
     name: Go / Extended fuzzing
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,8 +38,12 @@ jobs:
         working-directory: server
         run: go test -run=^$ -fuzz=FuzzCodeAtRejectsMalformedSecretsWithoutPanicking -fuzztime=5m ./internal/totp
 
-  web-regression:
-    name: Web / Nightly regression
+      - name: Fuzz MCP JSON-RPC parser for five minutes
+        working-directory: server
+        run: go test -run=^$ -fuzz=FuzzParseRPCRequest -fuzztime=5m ./internal/mcp
+
+  web-browser-e2e:
+    name: Web / Firefox browser E2E
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -59,14 +63,6 @@ jobs:
         working-directory: web
         run: npm ci
 
-      - name: Run Web tests and typecheck
-        working-directory: web
-        run: npm test && npm run typecheck
-
-      - name: Run full dependency audit
-        working-directory: web
-        run: npm audit --audit-level=high
-
       - name: Verify Firefox E2E prerequisites
         run: |
           firefox --version
@@ -74,44 +70,17 @@ jobs:
 
       - name: Run Firefox browser E2E scenarios
         working-directory: web
-        timeout-minutes: 20
+        timeout-minutes: 25
         run: |
           npm run test:e2e:p2p
           npm run test:e2e:media
           npm run test:e2e:file
           npm run test:e2e:chat-virtualization
+          npm run test:e2e:client-flows
 
-  android-regression:
-    name: Android / Nightly regression
+  linux-rust-audit:
+    name: Linux / Rust Clippy and strict checks
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Validate Gradle Wrapper
-        uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
-        with:
-          dependency-graph: disabled
-
-      - name: Run Android lint, unit tests and debug build with strict dependency verification
-        working-directory: android
-        run: ./gradlew --dependency-verification=strict :app:lintDebug :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
-
-  windows-regression:
-    name: Windows / Nightly regression
-    runs-on: windows-latest
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -119,13 +88,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up .NET 10
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: 10.0.x
-
-      - name: Restore locked test dependencies
-        run: dotnet restore windows/HyperCord.Tests/HyperCord.Tests.csproj --locked-mode
-
-      - name: Run Windows security regression tests
-        run: dotnet test windows/HyperCord.Tests/HyperCord.Tests.csproj --configuration Release --no-restore
+      - name: Run Rust Clippy and locked tests
+        working-directory: linux
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked

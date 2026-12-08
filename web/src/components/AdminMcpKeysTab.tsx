@@ -19,13 +19,16 @@ import {
   MCP_PRESET_META,
   MCP_PRESET_SCOPES,
   MCP_SCOPE_GROUPS,
+  buildCompositeMcpKey,
   buildCreateMCPKeyPayload,
   buildMcpConnectionSnippets,
   filterAssignableScopes,
   formatUnixTimestamp,
+  generateLocalMcpE2EEKeypair,
   getPresetsForRole,
   isAdminOnlyScope,
   resolveKeyStatus,
+  scopesIncludeChat,
   type AdminChannelOption,
   type AdminMemberOption,
   type MCPAPIKeyRecord,
@@ -36,6 +39,8 @@ import {
 interface CreatedKeyReveal {
   key: MCPAPIKeyRecord;
   apiKey: string;
+  compositeE2EEKey?: string;
+  e2eeEpochsGranted?: number;
 }
 
 export function AdminMcpKeysTab({
@@ -44,12 +49,14 @@ export function AdminMcpKeysTab({
   members,
   channels,
   isOpen,
+  onGrantMcpKeyRoomKeys,
 }: {
   token?: string;
   currentUserId: string;
   members: AdminMemberOption[];
   channels: AdminChannelOption[];
   isOpen: boolean;
+  onGrantMcpKeyRoomKeys?: (keyId: string, e2eePubkeyB64: string) => Promise<number>;
 }) {
   const [keys, setKeys] = useState<MCPAPIKeyRecord[]>([]);
   const [loading, setLoading] = useState(false);
@@ -69,8 +76,11 @@ export function AdminMcpKeysTab({
 
   // One-time secret reveal stays purely in React memory
   const [createdSecret, setCreatedSecret] = useState<CreatedKeyReveal | null>(null);
-  const [showSnippets, setShowSnippets] = useState(false);
+  const [showSnippets, setShowSnippets] = useState(true);
+  const [snippetTab, setSnippetTab] = useState<"http" | "stdio" | "bot" | "cli">("http");
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [testingConn, setTestingConn] = useState(false);
 
   // Revoke confirmation
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
@@ -179,6 +189,9 @@ export function AdminMcpKeysTab({
       expiresInHours = Number.parseInt(expiryMode, 10);
     }
 
+    const wantsE2EE = Boolean(onGrantMcpKeyRoomKeys) && scopesIncludeChat(selectedScopes);
+    const localPair = wantsE2EE ? generateLocalMcpE2EEKeypair() : null;
+
     const built = buildCreateMCPKeyPayload({
       name: keyName,
       ownerUserId,
@@ -186,6 +199,7 @@ export function AdminMcpKeysTab({
       scopes: selectedScopes,
       allowedChannels,
       expiresInHours,
+      e2eePubkey: localPair?.pubkeyB64,
     });
     if (!built.ok) {
       setError(built.error);
@@ -193,6 +207,7 @@ export function AdminMcpKeysTab({
     }
 
     setCreating(true);
+    setTestResult(null);
     try {
       const res = await fetch("/api/admin/mcp-keys", {
         method: "POST",
@@ -207,8 +222,28 @@ export function AdminMcpKeysTab({
         throw new Error(data?.error || data?.message || `Ошибка создания ключа (${res.status})`);
       }
       if (data?.key && typeof data?.api_key === "string") {
-        setCreatedSecret({ key: data.key, apiKey: data.api_key });
-        setShowSnippets(false);
+        let compositeE2EEKey: string | undefined;
+        let e2eeEpochsGranted: number | undefined;
+        if (localPair && onGrantMcpKeyRoomKeys) {
+          try {
+            e2eeEpochsGranted = await onGrantMcpKeyRoomKeys(data.key.key_id, localPair.pubkeyB64);
+            compositeE2EEKey = buildCompositeMcpKey(data.api_key, localPair.seedB64);
+          } catch (grantErr: unknown) {
+            setError(
+              `Ключ создан, но не удалось автоматически выдать E2EE-ключи комнаты: ${
+                grantErr instanceof Error ? grantErr.message : String(grantErr)
+              }`,
+            );
+          }
+        }
+        setCreatedSecret({
+          e2eeEpochsGranted,
+          key: data.key,
+          apiKey: data.api_key,
+          compositeE2EEKey,
+        });
+        setShowSnippets(true);
+        setSnippetTab(compositeE2EEKey ? "stdio" : "http");
       }
       setKeyName("");
       setAllowedChannels([]);
@@ -217,6 +252,46 @@ export function AdminMcpKeysTab({
       setError(e instanceof Error ? e.message : "Не удалось создать MCP-ключ");
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleTestConnection = async () => {
+    if (!createdSecret || testingConn) return;
+    setTestingConn(true);
+    setTestResult(null);
+    try {
+      const res = await fetch("/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${createdSecret.apiKey}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "mcp_whoami", arguments: {} },
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.error) {
+        throw new Error(data?.error?.message || data?.error || `HTTP ${res.status}`);
+      }
+      const rawText = data?.result?.content?.[0]?.text;
+      const parsed = rawText ? JSON.parse(rawText) : {};
+      const epochs: number[] = Array.isArray(parsed.e2ee_epochs) ? parsed.e2ee_epochs : [];
+      const scopesCount = Array.isArray(parsed.scopes) ? parsed.scopes.length : 0;
+      setTestResult({
+        ok: true,
+        text: `Подключение успешно: @${parsed.username || "?"} • прав: ${scopesCount} • E2EE эпох: ${epochs.length > 0 ? epochs.join(", ") : "нет"}`,
+      });
+    } catch (e: unknown) {
+      setTestResult({
+        ok: false,
+        text: `Ошибка проверки: ${e instanceof Error ? e.message : String(e)}`,
+      });
+    } finally {
+      setTestingConn(false);
     }
   };
 
@@ -253,14 +328,17 @@ export function AdminMcpKeysTab({
 
   const origin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8080";
   const snippets = useMemo(
-    () => (createdSecret ? buildMcpConnectionSnippets(origin, createdSecret.apiKey) : null),
+    () =>
+      createdSecret
+        ? buildMcpConnectionSnippets(origin, createdSecret.apiKey, createdSecret.compositeE2EEKey)
+        : null,
     [createdSecret, origin],
   );
 
   return (
     <div className="space-y-5" data-testid="admin-mcp-keys-panel">
       {/* Summary & refresh bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-700/80 bg-[#1e1f22] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-700/80 bg-[#1a1a1f] px-4 py-3">
         <div className="flex flex-wrap items-center gap-4 text-xs">
           <div>
             <span className="text-zinc-400">Всего ключей: </span>
@@ -281,7 +359,7 @@ export function AdminMcpKeysTab({
               type="checkbox"
               checked={showRevoked}
               onChange={(e) => setShowRevoked(e.target.checked)}
-              className="rounded border-zinc-600 bg-zinc-800 accent-indigo-500"
+              className="rounded border-zinc-600 bg-zinc-800 accent-[#6986a8]"
             />
             Показать отозванные
           </label>
@@ -331,21 +409,72 @@ export function AdminMcpKeysTab({
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-[#1e1f22] px-3 py-2">
-            <code
-              data-testid="mcp-created-secret-value"
-              className="flex-1 break-all font-mono text-xs text-emerald-300 select-all"
-            >
-              {createdSecret.apiKey}
-            </code>
-            <button
-              type="button"
-              onClick={() => markCopied("secret", createdSecret.apiKey)}
-              className="flex shrink-0 items-center gap-1 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
-            >
-              {copiedId === "secret" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              {copiedId === "secret" ? "Скопировано" : "Копировать"}
-            </button>
+          <div className="space-y-2">
+            {createdSecret.compositeE2EEKey && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-300">
+                  <span>Единый Zero-Knowledge ключ для E2EE-чата (только для локального hypercord-mcp / ботов — эпох выдано: {createdSecret.e2eeEpochsGranted ?? 0})</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/40 bg-[#1a1a1f] px-3 py-2">
+                  <code
+                    data-testid="mcp-created-e2ee-secret-value"
+                    className="flex-1 break-all font-mono text-xs text-emerald-300 select-all"
+                  >
+                    {createdSecret.compositeE2EEKey}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => markCopied("secret-e2ee", createdSecret.compositeE2EEKey!)}
+                    className="flex shrink-0 items-center gap-1 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                  >
+                    {copiedId === "secret-e2ee" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedId === "secret-e2ee" ? "Скопировано" : "Копировать E2EE"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-1">
+              <div className="text-[11px] font-semibold text-zinc-400">
+                {createdSecret.compositeE2EEKey
+                  ? "Стандартный HTTP API-ключ (для прямого HTTP MCP без E2EE-чата: Kanban, каналы, FX, метрики)"
+                  : "API-ключ (только URL + этот ключ)"}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-[#1a1a1f] px-3 py-2">
+                <code
+                  data-testid="mcp-created-secret-value"
+                  className="flex-1 break-all font-mono text-xs text-emerald-300 select-all"
+                >
+                  {createdSecret.apiKey}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => markCopied("secret", createdSecret.apiKey)}
+                  className="flex shrink-0 items-center gap-1 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                >
+                  {copiedId === "secret" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedId === "secret" ? "Скопировано" : "Копировать"}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                data-testid="mcp-test-connection-btn"
+                onClick={handleTestConnection}
+                disabled={testingConn}
+                className="flex items-center gap-1.5 rounded-lg bg-[#6986a8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#7b97b8] disabled:opacity-50"
+              >
+                <Shield className="h-3.5 w-3.5" />
+                {testingConn ? "Проверка..." : "Проверить подключение (mcp_whoami)"}
+              </button>
+              {testResult && (
+                <span className={`text-xs ${testResult.ok ? "text-emerald-300" : "text-rose-300"}`}>
+                  {testResult.text}
+                </span>
+              )}
+            </div>
           </div>
 
           <div>
@@ -355,34 +484,116 @@ export function AdminMcpKeysTab({
               className="flex items-center gap-1.5 text-xs font-medium text-emerald-300 hover:text-emerald-200"
             >
               <Terminal className="h-3.5 w-3.5" />
-              Как подключить (curl / PowerShell / MCP config)
+              Мастер подключения (Прямой HTTP / Локальный E2EE / Bot / cURL)
               {showSnippets ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
             </button>
 
             {showSnippets && snippets && (
-              <div className="mt-2.5 space-y-2.5 text-xs">
-                {[
-                  { id: "curl", label: "curl (Streamable HTTP POST /mcp)", value: snippets.curlCmd },
-                  { id: "ps", label: "PowerShell", value: snippets.powershellCmd },
-                  { id: "stdio", label: "stdio config (hypercord-mcp)", value: snippets.stdioConfigJson },
-                ].map((item) => (
-                  <div key={item.id} className="rounded-lg border border-zinc-700/80 bg-[#1e1f22] p-2.5">
+              <div className="mt-2.5 space-y-2 text-xs">
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { id: "http" as const, label: "Прямой HTTP (Antigravity / Cursor)" },
+                    { id: "stdio" as const, label: "Локальный E2EE (hypercord-mcp)" },
+                    { id: "bot" as const, label: "Kanban Bot (.env)" },
+                    { id: "cli" as const, label: "cURL / PowerShell" },
+                  ].map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setSnippetTab(tab.id)}
+                      className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                        snippetTab === tab.id
+                          ? "bg-[#6986a8] text-white"
+                          : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {snippetTab === "http" && (
+                  <div className="rounded-lg border border-zinc-700/80 bg-[#1a1a1f] p-2.5">
                     <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-zinc-400">
-                      <span>{item.label}</span>
+                      <span>Streamable HTTP MCP JSON (только URL + API-ключ)</span>
                       <button
                         type="button"
-                        onClick={() => markCopied(item.id, item.value)}
-                        className="flex items-center gap-1 text-indigo-400 hover:text-indigo-300"
+                        onClick={() => markCopied("http", snippets.httpConfigJson)}
+                        className="flex items-center gap-1 text-[#89acd7] hover:text-[#a4c3e8]"
                       >
-                        {copiedId === item.id ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                        {copiedId === item.id ? "Скопировано" : "Копировать"}
+                        {copiedId === "http" ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                        {copiedId === "http" ? "Скопировано" : "Копировать"}
                       </button>
                     </div>
                     <pre className="overflow-x-auto font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-all">
-                      {item.value}
+                      {snippets.httpConfigJson}
                     </pre>
                   </div>
-                ))}
+                )}
+
+                {snippetTab === "stdio" && (
+                  <div className="rounded-lg border border-zinc-700/80 bg-[#1a1a1f] p-2.5">
+                    <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-zinc-400">
+                      <span>hypercord-mcp stdio (URL + 1 ключ, авто-E2EE всех эпох)</span>
+                      <button
+                        type="button"
+                        onClick={() => markCopied("stdio", snippets.stdioConfigJson)}
+                        className="flex items-center gap-1 text-[#89acd7] hover:text-[#a4c3e8]"
+                      >
+                        {copiedId === "stdio" ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                        {copiedId === "stdio" ? "Скопировано" : "Копировать"}
+                      </button>
+                    </div>
+                    <pre className="overflow-x-auto font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-all">
+                      {snippets.stdioConfigJson}
+                    </pre>
+                  </div>
+                )}
+
+                {snippetTab === "bot" && (
+                  <div className="rounded-lg border border-zinc-700/80 bg-[#1a1a1f] p-2.5">
+                    <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-zinc-400">
+                      <span>hypercord-kanban-bot .env (2 строки, без ROOM_KEY и EPOCH)</span>
+                      <button
+                        type="button"
+                        onClick={() => markCopied("bot-env", snippets.kanbanBotEnv)}
+                        className="flex items-center gap-1 text-[#89acd7] hover:text-[#a4c3e8]"
+                      >
+                        {copiedId === "bot-env" ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                        {copiedId === "bot-env" ? "Скопировано" : "Копировать"}
+                      </button>
+                    </div>
+                    <pre className="overflow-x-auto font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-all">
+                      {snippets.kanbanBotEnv}
+                    </pre>
+                  </div>
+                )}
+
+                {snippetTab === "cli" && (
+                  <div className="space-y-2">
+                    {[
+                      { id: "curl", label: "curl (POST /mcp)", value: snippets.curlCmd },
+                      { id: "ps", label: "PowerShell", value: snippets.powershellCmd },
+                    ].map((item) => (
+                      <div key={item.id} className="rounded-lg border border-zinc-700/80 bg-[#1a1a1f] p-2.5">
+                        <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-zinc-400">
+                          <span>{item.label}</span>
+                          <button
+                            type="button"
+                            onClick={() => markCopied(item.id, item.value)}
+                            className="flex items-center gap-1 text-[#89acd7] hover:text-[#a4c3e8]"
+                          >
+                            {copiedId === item.id ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                            {copiedId === item.id ? "Скопировано" : "Копировать"}
+                          </button>
+                        </div>
+                        <pre className="overflow-x-auto font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-all">
+                          {item.value}
+                        </pre>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -392,11 +603,11 @@ export function AdminMcpKeysTab({
       {/* Create Key Form */}
       <form
         onSubmit={handleCreateKey}
-        className="rounded-xl border border-zinc-700/80 bg-[#1e1f22] p-4 space-y-4"
+        className="rounded-xl border border-zinc-700/80 bg-[#1a1a1f] p-4 space-y-4"
       >
         <div className="flex items-center justify-between">
           <h3 className="flex items-center gap-2 text-sm font-bold text-white">
-            <Plus className="h-4 w-4 text-indigo-400" />
+            <Plus className="h-4 w-4 text-[#89acd7]" />
             Выпустить новый MCP-ключ
           </h3>
           <span className="text-[11px] text-zinc-400">SHA-256 на сервере • Заголовок Authorization: Bearer</span>
@@ -412,7 +623,7 @@ export function AdminMcpKeysTab({
               onChange={(e) => setKeyName(e.target.value)}
               placeholder="Например: cursor-kanban"
               maxLength={80}
-              className="w-full rounded-lg border border-zinc-700 bg-[#2b2d31] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+              className="w-full rounded-lg border border-zinc-700 bg-[#242429] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-[#6986a8] focus:outline-none"
             />
           </div>
 
@@ -422,7 +633,7 @@ export function AdminMcpKeysTab({
               data-testid="mcp-key-owner-select"
               value={ownerUserId}
               onChange={(e) => setOwnerUserId(e.target.value)}
-              className="w-full rounded-lg border border-zinc-700 bg-[#2b2d31] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+              className="w-full rounded-lg border border-zinc-700 bg-[#242429] px-3 py-2 text-sm text-white focus:border-[#6986a8] focus:outline-none"
             >
               {members.map((m) => (
                 <option key={m.user_id} value={m.user_id}>
@@ -438,7 +649,7 @@ export function AdminMcpKeysTab({
               <select
                 value={expiryMode}
                 onChange={(e) => setExpiryMode(e.target.value as typeof expiryMode)}
-                className="w-full rounded-lg border border-zinc-700 bg-[#2b2d31] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-zinc-700 bg-[#242429] px-3 py-2 text-sm text-white focus:border-[#6986a8] focus:outline-none"
               >
                 <option value="24">24 часа</option>
                 <option value="168">7 дней</option>
@@ -454,7 +665,7 @@ export function AdminMcpKeysTab({
                   max={87600}
                   value={customExpiryHours}
                   onChange={(e) => setCustomExpiryHours(e.target.value)}
-                  className="w-24 rounded-lg border border-zinc-700 bg-[#2b2d31] px-2.5 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                  className="w-24 rounded-lg border border-zinc-700 bg-[#242429] px-2.5 py-2 text-sm text-white focus:border-[#6986a8] focus:outline-none"
                 />
               )}
             </div>
@@ -478,8 +689,8 @@ export function AdminMcpKeysTab({
                   title={MCP_PRESET_META[preset].description}
                   className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
                     active
-                      ? "border-indigo-500 bg-indigo-600/25 text-indigo-200"
-                      : "border-zinc-700 bg-[#2b2d31] text-zinc-300 hover:border-zinc-500"
+                      ? "border-[#6986a8] bg-[#6986a8]/25 text-[#cfe0f5]"
+                      : "border-zinc-700 bg-[#242429] text-zinc-300 hover:border-zinc-500"
                   }`}
                 >
                   {MCP_PRESET_META[preset].label}
@@ -489,7 +700,7 @@ export function AdminMcpKeysTab({
             <button
               type="button"
               onClick={() => setShowCustomScopes((v) => !v)}
-              className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-[#2b2d31] px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-500"
+              className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-[#242429] px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:border-zinc-500"
             >
               Настроить права вручную
               {showCustomScopes ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
@@ -505,7 +716,7 @@ export function AdminMcpKeysTab({
 
         {/* Granular scopes grid */}
         {showCustomScopes && (
-          <div className="grid gap-3 rounded-lg border border-zinc-700/70 bg-[#2b2d31]/70 p-3 md:grid-cols-2">
+          <div className="grid gap-3 rounded-lg border border-zinc-700/70 bg-[#242429]/70 p-3 md:grid-cols-2">
             {MCP_SCOPE_GROUPS.map((group) => (
               <div key={group.id} className="space-y-1.5">
                 <div className="text-[11px] font-bold uppercase text-zinc-400">{group.label}</div>
@@ -529,7 +740,7 @@ export function AdminMcpKeysTab({
                             disabled={disabled}
                             checked={checked}
                             onChange={() => toggleScope(scope)}
-                            className="rounded border-zinc-600 bg-zinc-800 accent-indigo-500"
+                            className="rounded border-zinc-600 bg-zinc-800 accent-[#6986a8]"
                           />
                           <span className="truncate text-zinc-200">{label}</span>
                         </span>
@@ -565,7 +776,7 @@ export function AdminMcpKeysTab({
                     className={`rounded-md border px-2 py-1 text-xs transition ${
                       selected
                         ? "border-emerald-500 bg-emerald-600/20 text-emerald-200"
-                        : "border-zinc-700 bg-[#2b2d31] text-zinc-300 hover:border-zinc-500"
+                        : "border-zinc-700 bg-[#242429] text-zinc-300 hover:border-zinc-500"
                     }`}
                   >
                     #{ch.name}
@@ -581,7 +792,7 @@ export function AdminMcpKeysTab({
             data-testid="mcp-key-create-btn"
             type="submit"
             disabled={creating}
-            className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+            className="flex items-center gap-1.5 rounded-lg bg-[#6986a8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#7b97b8] disabled:opacity-50"
           >
             <Key className="h-3.5 w-3.5" />
             {creating ? "Создание..." : "Создать MCP-ключ"}
@@ -596,11 +807,11 @@ export function AdminMcpKeysTab({
         </h3>
 
         {loading && keys.length === 0 ? (
-          <div className="rounded-xl border border-zinc-700/80 bg-[#1e1f22] p-6 text-center text-xs text-zinc-400">
+          <div className="rounded-xl border border-zinc-700/80 bg-[#1a1a1f] p-6 text-center text-xs text-zinc-400">
             Загрузка MCP-ключей...
           </div>
         ) : visibleKeys.length === 0 ? (
-          <div className="rounded-xl border border-zinc-700/80 bg-[#1e1f22] p-6 text-center text-xs text-zinc-400">
+          <div className="rounded-xl border border-zinc-700/80 bg-[#1a1a1f] p-6 text-center text-xs text-zinc-400">
             {showRevoked ? "MCP-ключи ещё не создавались." : "Нет активных MCP-ключей."}
           </div>
         ) : (
@@ -612,13 +823,13 @@ export function AdminMcpKeysTab({
                 <div
                   key={k.key_id}
                   data-testid={`mcp-key-row-${k.key_id}`}
-                  className="rounded-xl border border-zinc-700/80 bg-[#1e1f22] p-3.5 space-y-2.5"
+                  className="rounded-xl border border-zinc-700/80 bg-[#1a1a1f] p-3.5 space-y-2.5"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-semibold text-sm text-white">{k.name}</span>
-                        <code className="rounded bg-[#2b2d31] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                        <code className="rounded bg-[#242429] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
                           {k.key_prefix}...
                         </code>
                         <span
@@ -694,7 +905,7 @@ export function AdminMcpKeysTab({
                     {k.scopes.map((s) => (
                       <code
                         key={s}
-                        className="rounded bg-[#2b2d31] px-1.5 py-0.5 font-mono text-[10px] text-indigo-300"
+                        className="rounded bg-[#242429] px-1.5 py-0.5 font-mono text-[10px] text-[#a4c3e8]"
                       >
                         {s}
                       </code>
@@ -709,7 +920,7 @@ export function AdminMcpKeysTab({
                       k.allowed_channels.map((chId) => (
                         <span
                           key={chId}
-                          className="rounded bg-[#2b2d31] px-1.5 py-0.5 text-[10px] text-emerald-300"
+                          className="rounded bg-[#242429] px-1.5 py-0.5 text-[10px] text-emerald-300"
                         >
                           #{channelMap.get(chId)?.name || chId}
                         </span>

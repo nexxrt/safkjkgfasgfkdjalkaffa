@@ -65,4 +65,19 @@ class AndroidUrlPolicyTest {
         rejected.forEach { assertFalse("unexpected external URL: $it", AndroidUrlPolicy.isSafeExternalUrl(it)) }
         assertFalse(AndroidUrlPolicy.isSafeExternalUrl(null))
     }
+
+    @Test
+    fun supportsConfigurableHttpsServerUrlStrictly() {
+        assertTrue(AndroidUrlPolicy.normalizeServerUrl("https://gazenwagen.nexxrt.com/") == "https://gazenwagen.nexxrt.com")
+        assertTrue(AndroidUrlPolicy.normalizeServerUrl("https://custom.example:8443/chat") == "https://custom.example:8443")
+        assertTrue(AndroidUrlPolicy.isTrustedAppPage("https://gazenwagen.nexxrt.com/app", AndroidUrlPolicy.STAGING_SERVER_URL))
+        assertFalse(AndroidUrlPolicy.isTrustedAppPage("https://hc.nexxrt.com/app", AndroidUrlPolicy.STAGING_SERVER_URL))
+        assertTrue(AndroidUrlPolicy.normalizeServerUrl("http://insecure.example") == null)
+        assertTrue(AndroidUrlPolicy.normalizeServerUrl("https://user:pass@custom.example") == null)
+        assertTrue(AndroidUrlPolicy.normalizeServerUrl("https://custom.example.") == null)
+        // WebRTC PermissionRequest origin verification for custom servers
+        assertTrue(AndroidUrlPolicy.isTrustedAppPage("https://custom.example:8443", "https://custom.example:8443"))
+        assertFalse(AndroidUrlPolicy.isTrustedAppPage("https://custom.example:8444", "https://custom.example:8443"))
+        assertFalse(AndroidUrlPolicy.isTrustedAppPage("https://evil.example", "https://custom.example:8443"))
+    }
 }

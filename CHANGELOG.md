@@ -1,5 +1,92 @@
 # Changelog
 
+Architecture maintenance: [Stage 0 boundary specification and import guard](changelogs/2026-12-07-architecture-boundaries-stage0.md) (no product release).
+
+## [2.3.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v2.2.1...v2.3.0) (2026-12-07)
+
+
+### Features
+
+* **core:** harden E2EE/P2P CVEs, granular permissions, removable Soundpad & local plugins, and UX fixes ([#68](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/68)) ([48b8976](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/48b8976ffe941268c190606c892c427c047afb81))
+
+## [2.2.1](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v2.2.0...v2.2.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **voice:** direct SFU UDP/TCP mux, Media E2EE sync and 4 Kanban UI fixes ([#66](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/66)) ([cbb1cfc](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/cbb1cfca52d49db8659706f8f52000cd5dabe3e6))
+
+## [2.2.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v2.1.0...v2.2.0) (2026-12-07)
+
+
+### Features
+
+* **calls:** add uncropped video, telemetry HUD, in-call settings, P2P speaking, and hideable PiP ([#63](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/63)) ([4be4e60](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/4be4e6002d7a2bfbc6835fd067d3a48f429e0025))
+* **chat:** instant scroll restore, cross-channel files, presence dots and strict DND ([#64](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/64)) ([d8f241c](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/d8f241c27ad2b6e545b7a4465f36c54a3e04938e))
+* **modules:** dynamic server/WS module bindings, builtin.soundpad, Graphite modals and auto-save Settings ([#65](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/65)) ([9ed7c5a](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/9ed7c5adc66bf358c4da5ea9fe323ecbd763ef90))
+
+
+### Bug Fixes
+
+* **calls:** fix P2P call-waiting, DM logs, auto-E2EE accept, and duplicate-device eviction ([#62](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/62)) ([cf4efdb](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/cf4efdb72e9bb0bc58470294063bca86efb0f7d9))
+* **voice:** fix Go-SFU voice transport, TURN failover, and Media E2EE watchdog ([#60](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/60)) ([407cb5e](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/407cb5eb2852809eebaba4b3543af381896793f6))
+
+## [2.1.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v2.0.0...v2.1.0) (2026-12-07)
+
+
+### Features
+
+* **modules:** harden module runtime, built-in adapters, shared Kanban slice, and events API ([#59](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/59)) ([7188fcf](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/7188fcf3dbc324782f5fd39ba72010748a54bc3e))
+* **ui:** achieve v14 resizable layout, unified Graphite dialogs, and full context menus ([#58](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/58)) ([861d12f](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/861d12f5c2aedb0bb0d85f9df2d304882283f07d))
+
+
+### Bug Fixes
+
+* **security:** harden module ACLs, atomic KV quotas, and MCP boundaries ([#55](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/55)) ([c34e45c](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/c34e45cae021961efe820375e9c6d33c0024508b))
+* **voice:** fix SFU audio/E2EE, group P2P files, and core chat UX ([#57](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/57)) ([5eef98c](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/5eef98c6bb9bb5b0603d62e60bb246a22a621e2e))
+
+## [2.0.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.6.1...v2.0.0) (2026-12-06)
+
+
+### ⚠ BREAKING CHANGES
+
+* **v2:** Introduces HyperCord v2.0 modular Core/Modules architecture (API v2.0), multi-user Go-SFU voice channels with dynamic Media E2EE rotation, strict 2-party private DMs, and full template UI integration.
+
+### Features
+
+* **v2:** modular architecture, SFU voice channels, and template UI integration ([3998978](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/39989789da17d7beb5b051f4c2d869548fa53035))
+
+## [1.6.1](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.6.0...v1.6.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **qa:** comprehensive v1.6.0 test suite and security/stability fixes ([#50](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/50)) ([663eb76](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/663eb76ab61c14fbf1725e3b22ce0c026c424ad2))
+
+## [1.6.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.5.0...v1.6.0) (2026-12-06)
+
+
+### Features
+
+* **v2:** zero-knowledge MCP v2, PQC ML-KEM-1024/CNSA 2.0, Go-SFU, Rust Linux client, and Kanban v2 ([#47](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/47)) ([e21a31d](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/e21a31dbf7f9daa778ce9f9effa2e47d12f35263))
+
+## 2026-12-06 — HyperCord v2 Roadmap (PQC/CNSA, MCP UX v2, Go-SFU, Rust Linux Client, Kanban & Chat v2)
+
+- **MCP UX v2 & Event-Driven Bots:** 1-token Zero-Knowledge composite keys (`hcmcp2_...`), multi-epoch `room_keys_list` cache in `cmd/mcp`, Streamable HTTP `2025-03-26`, `mcp_whoami`, `#channel`/`@username` resolution, 1-click auto-E2EE wizard in Web Settings, WebSocket-first `kanban-bot` with slash commands (`/task`, `/kanban`, `/remind`, `/help`), and modular decomposition of `server/internal/api/handlers.go`.
+- **Security, Post-Quantum & Compliance:** Hybrid `X25519 + ML-KEM-1024` (FIPS 203 `hc-seal-v2`), CNSA 2.0 `AES-256-GCM` / `HKDF-SHA-384` message envelope v3, TLS 1.3 `X25519MLKEM768` + strict CSP in Caddy & Go, WebAuthn/Passkeys (ES256/Ed25519), single-use TOTP recovery codes, append-only `audit_logs`, Prometheus `/api/admin/metrics/prometheus`, and `GODEBUG=fips140=on` reporting.
+- **Tamagotchi & Live Kanban Tasks:** Live Ping RTT, Availability %, and Packet Loss % SVG charts; version hard-hat update indicator (`92ef7dde`); read-only failed SSH attempt counter (`7552281d`); viewport-only read receipts (`001664f7`); real file upload/download progress bars (`9400c21e`).
+- **Chat, Encrypted Search, Files v3 & Kanban v2:** Local `IndexedDB` encrypted full-history search (`XChaCha20-Poly1305` from `HKDF(KEK)`), E2EE Polls, E2EE Threads, `@mentions` + per-channel notify modes/drafts, resumable file upload v3 (`GET /api/files/{upload_id}/status`), client-side image compression + dimensions metadata, Kanban comments/checklists/due dates/tags/E2EE attachments/`#kanban:` deep links.
+- **Calls & Embedded Go-SFU:** AudioWorklet spectral/RNNoise noise suppression, Push-to-Talk (PTT) with native desktop global hotkeys, Media E2EE v4 live key rotation, and embedded `pion/webrtc/v4` Go-SFU for 5–10 participant E2EE rooms.
+- **Native Clients & PWA:** Upgraded Windows (.NET 10/WebView2: server switcher, DPAPI KEK vault, saved bounds, tray unread badge, global hotkeys, update verifier), Android (Foreground Call Service + Full-Screen Intent, Keystore AES-256-GCM vault, Share Sheet, configurable server URL, Firebase Installation ID push contract), new **Rust / Tauri v2 Linux desktop client (`linux/`)**, and static-only PWA offline shell (`manifest.webmanifest` + `sw.js`).
+- **CI/CD & One-Line Installers:** Eliminated all 5 workflow duplicates across `ci.yml`, `security.yml`, and `nightly.yml`; added Rust Linux CI/release + cross-platform `hypercord-mcp` CLI releases + optional Windows Authenticode signing + `FuzzParseRPCRequest` nightly fuzzing; added HTTPS + SHA-256 one-line installers (`scripts/install-server.sh`, `scripts/install-client.sh`, `scripts/install-client.ps1`).
+
+## [1.5.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.4.0...v1.5.0) (2026-12-05)
+
+
+### Features
+
+* **web/kanban:** modularize web client, fix 5 kanban bugs, and add kanban history bot ([#45](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/issues/45)) ([22ae22b](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/commit/22ae22be8eccc3934cb069c054ca80242eca064d))
+
 ## [1.4.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v1.3.0...v1.4.0) (2026-11-30)
 
 

@@ -11,6 +11,11 @@ def make_project(root: Path, version: str = "1.1.0", *, include_legacy_flutter: 
     if include_legacy_flutter:
         (root / "client").mkdir(parents=True)
     (root / "web").mkdir(parents=True)
+    (root / "server/internal/modules").mkdir(parents=True)
+    (root / "server/internal/modules/product_version.go").write_text(
+        f'package modules\n\nconst CoreProductVersion = "{version}" // x-release-please-version\n',
+        encoding="utf-8",
+    )
     (root / "android/app").mkdir(parents=True)
     (root / "windows").mkdir(parents=True)
     (root / "VERSION").write_text(version + "\n", encoding="utf-8")
@@ -105,6 +110,31 @@ class VersionMetadataTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "package-lock.json"):
                 check_repository(root)
 
+    def test_detects_compiled_core_product_version_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_project(root)
+            path = root / "server/internal/modules/product_version.go"
+            path.write_text('package modules\nconst CoreProductVersion = "1.0.0" // x-release-please-version\n')
+            with self.assertRaisesRegex(ValueError, "product_version.go"):
+                check_repository(root)
+            set_version(root, "1.2.0")
+            self.assertIn('CoreProductVersion = "1.2.0" // x-release-please-version', path.read_text())
+
+    def test_version_set_rejects_missing_or_duplicate_core_marker_before_write(self):
+        for marker in ('const CoreProductVersion = "1.1.0"\n',
+                       'const CoreProductVersion = "1.1.0" // x-release-please-version\n' * 2):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                make_project(root)
+                path = root / "server/internal/modules/product_version.go"
+                path.write_text("package modules\n" + marker)
+                with self.assertRaisesRegex(ValueError, "product_version.go"):
+                    check_repository(root)
+                with self.assertRaisesRegex(ValueError, "product_version.go"):
+                    set_version(root, "1.2.0")
+                self.assertEqual((root / "VERSION").read_text(), "1.1.0\n")
+
     def test_release_tag_must_match_canonical_version(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -119,6 +149,8 @@ class VersionMetadataTests(unittest.TestCase):
             make_project(root)
             version, build_number = set_version(root, "1.2.0")
             self.assertEqual((version, build_number), ("1.2.0", 1_002_000))
+            self.assertIn('CoreProductVersion = "1.2.0" // x-release-please-version',
+                          (root / "server/internal/modules/product_version.go").read_text())
             self.assertEqual(json.loads((root / ".release-please-manifest.json").read_text()), {".": "1.2.0"})
             self.assertFalse((root / "client").exists())
             self.assertEqual(json.loads((root / "web/package.json").read_text())["version"], "1.2.0")

@@ -15,7 +15,7 @@ import (
 	"hypercord/server/internal/totp"
 )
 
-func userSummary(u store.User, online bool, platforms []string, presence string, devices []store.Device) map[string]any {
+func publicUserSummary(u store.User, online bool, platforms []string, presence string) map[string]any {
 	return map[string]any{
 		"user_id":         u.UserID,
 		"username":        u.Username,
@@ -25,18 +25,23 @@ func userSummary(u store.User, online bool, platforms []string, presence string,
 		"avatar_url":      u.AvatarURL,
 		"role":            u.Role,
 		"is_bot":          u.IsBot,
-		"disabled":        u.Disabled,
-		"totp_verified":   u.TotpVerified,
-		"bundle_version":  u.BundleVersion,
 		"identity_pubkey": base64.RawURLEncoding.EncodeToString(u.IdentityPubkey),
 		"status_text":     u.StatusText,
 		"status_color":    u.StatusColor,
 		"presence_status": presence,
 		"online":          online,
 		"platforms":       platforms,
-		"devices":         devices,
 		"created_at":      u.CreatedAt,
 	}
+}
+
+func adminUserSummary(u store.User, online bool, platforms []string, presence string, devices []store.Device) map[string]any {
+	out := publicUserSummary(u, online, platforms, presence)
+	out["disabled"] = u.Disabled
+	out["totp_verified"] = u.TotpVerified
+	out["bundle_version"] = u.BundleVersion
+	out["devices"] = devices
+	return out
 }
 
 func decodeB64Any(s string) ([]byte, error) {
@@ -100,7 +105,11 @@ func (s *Server) registerUserTools() {
 				if s.hub != nil {
 					platforms = s.hub.UserPlatforms(u.UserID)
 				}
-				out = append(out, userSummary(u, online, platforms, s.store.GetUserPresenceStatus(u.UserID), devs))
+				if actor.IsAdmin() || u.UserID == actor.UserID {
+					out = append(out, adminUserSummary(u, online, platforms, s.store.GetUserPresenceStatus(u.UserID), devs))
+				} else {
+					out = append(out, publicUserSummary(u, online, platforms, s.store.GetUserPresenceStatus(u.UserID)))
+				}
 			}
 			return map[string]any{"users": out}, nil
 		},
@@ -137,13 +146,19 @@ func (s *Server) registerUserTools() {
 			if err != nil {
 				return nil, err
 			}
-			devs, _ := s.store.ListUserDevices(u.UserID)
+			if u.Disabled && !actor.IsAdmin() {
+				return nil, store.ErrNotFound
+			}
 			online := s.hub != nil && s.hub.IsUserOnline(u.UserID)
 			var platforms []string
 			if s.hub != nil {
 				platforms = s.hub.UserPlatforms(u.UserID)
 			}
-			return map[string]any{"user": userSummary(u, online, platforms, s.store.GetUserPresenceStatus(u.UserID), devs)}, nil
+			if actor.IsAdmin() || u.UserID == actor.UserID {
+				devs, _ := s.store.ListUserDevices(u.UserID)
+				return map[string]any{"user": adminUserSummary(u, online, platforms, s.store.GetUserPresenceStatus(u.UserID), devs)}, nil
+			}
+			return map[string]any{"user": publicUserSummary(u, online, platforms, s.store.GetUserPresenceStatus(u.UserID))}, nil
 		},
 	})
 
@@ -366,6 +381,12 @@ func (s *Server) registerUserTools() {
 			}
 			if err := s.store.UpdateUserRole(userID, role); err != nil {
 				return nil, err
+			}
+			if s.auth != nil {
+				s.auth.RevokeWebSocketTicketsForUser(userID)
+			}
+			if s.hub != nil {
+				s.hub.DisconnectUser(userID)
 			}
 			return map[string]any{"ok": true, "user_id": userID, "role": role}, nil
 		},

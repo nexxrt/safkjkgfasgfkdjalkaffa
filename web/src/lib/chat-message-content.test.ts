@@ -34,6 +34,34 @@ describe("getChatMessageContent", () => {
     });
   });
 
+  it("parses E2EE poll payloads and marker fallback", () => {
+    expect(
+      getChatMessageContent({
+        text: "📊POLL:::Время релиза?:::Сегодня|||Завтра",
+        poll: { question: "Время релиза?", options: ["Сегодня", "Завтра"], multi: false },
+        poll_votes: [{ option_idx: 0, user_id: "u1" }],
+      }),
+    ).toEqual({
+      kind: "poll",
+      question: "Время релиза?",
+      options: ["Сегодня", "Завтра"],
+      multi: false,
+      votes: [{ option_idx: 0, user_id: "u1" }],
+    });
+
+    expect(
+      getChatMessageContent({
+        text: "📊POLL:::Пицца?:::Да|||Нет",
+      }),
+    ).toEqual({
+      kind: "poll",
+      question: "Пицца?",
+      options: ["Да", "Нет"],
+      multi: false,
+      votes: [],
+    });
+  });
+
   it("keeps ordinary and malformed marker messages as Markdown", () => {
     expect(getChatMessageContent({ text: "hello **world**" })).toEqual({
       kind: "markdown",

@@ -93,7 +93,7 @@ def make_oci_binary_archive(
 
         layer_buffer = io.BytesIO()
         with tarfile.open(fileobj=layer_buffer, mode="w:gz") as layer:
-            for binary_path in ("app/hypercord-server", "app/hypercord-mcp"):
+            for binary_path in ("app/hypercord-server", "app/hypercord-mcp", "app/hypercord-kanban-bot"):
                 if binary_path.endswith("hypercord-mcp") and not include_mcp:
                     continue
                 payload = _elf_header(machine)
@@ -231,8 +231,14 @@ class OciPlatformVerifierTests(unittest.TestCase):
             path = Path(tmp) / "image.oci.tar"
             make_oci_binary_archive(path)
             found = verify_oci_binaries(path, {"linux/amd64", "linux/arm64"})
-        self.assertEqual(found["linux/amd64"], {"hypercord-server": 62, "hypercord-mcp": 62})
-        self.assertEqual(found["linux/arm64"], {"hypercord-server": 183, "hypercord-mcp": 183})
+        self.assertEqual(
+            found["linux/amd64"],
+            {"hypercord-server": 62, "hypercord-mcp": 62, "hypercord-kanban-bot": 62},
+        )
+        self.assertEqual(
+            found["linux/arm64"],
+            {"hypercord-server": 183, "hypercord-mcp": 183, "hypercord-kanban-bot": 183},
+        )
 
     def test_rejects_go_binary_with_wrong_target_architecture(self):
         with tempfile.TemporaryDirectory() as tmp:

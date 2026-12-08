@@ -147,6 +147,7 @@ func ValidateMemberAssignableScopes(role string, scopes []string) error {
 
 // Actor describes the authenticated caller behind an MCP key.
 type Actor struct {
+	keyHash         string // Internal credential binding; never exposed in tool responses.
 	KeyID           string
 	KeyPrefix       string
 	UserID          string
@@ -155,7 +156,7 @@ type Actor struct {
 	Role            string
 	BotID           string
 	Scopes          map[string]struct{}
-	AllowedChannels map[string]struct{}
+	AllowedChannels map[string]struct{} // nil: unrestricted; non-nil empty: deny all.
 	IsBootstrap     bool
 }
 
@@ -181,6 +182,37 @@ func newChannelMap(channels []string) map[string]struct{} {
 	return m
 }
 
+// intersectChannelGrants operates on effective, normalized grants. An empty
+// non-nil result is a denial, not an unrestricted persisted allowlist.
+func intersectChannelGrants(a, b map[string]struct{}) map[string]struct{} {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	out := make(map[string]struct{})
+	for ch := range a {
+		if _, ok := b[ch]; ok {
+			out[ch] = struct{}{}
+		}
+	}
+	return out
+}
+
+// ChannelGrant returns a transport copy of the effective channel grant.
+// Nil means unrestricted, while a non-nil empty slice denies all channels.
+func (a *Actor) ChannelGrant() []string {
+	if a.AllowedChannels == nil {
+		return nil
+	}
+	out := make([]string, 0, len(a.AllowedChannels))
+	for ch := range a.AllowedChannels {
+		out = append(out, ch)
+	}
+	return out
+}
+
 // IsAdmin returns true if the actor operates with admin privileges.
 func (a *Actor) IsAdmin() bool {
 	return a != nil && a.Role == "admin"
@@ -203,7 +235,7 @@ func (a *Actor) CanAccessChannel(st *store.Store, channelID string) (bool, error
 	if a == nil || st == nil || channelID == "" {
 		return false, nil
 	}
-	if len(a.AllowedChannels) > 0 {
+	if a.AllowedChannels != nil {
 		if _, ok := a.AllowedChannels[channelID]; !ok {
 			return false, nil
 		}

@@ -1,9 +1,11 @@
 package config
 
 import (
+	"math"
 	"os"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 type Config struct {
@@ -19,6 +21,8 @@ type Config struct {
 	TurnSecret           string
 	TurnRealm            string
 	TurnHost             string
+	SFUTurnHost          string
+	SFUForceTurn         bool
 	TurnPort             int
 	TurnTLSPort          int
 	TurnTTLHours         int
@@ -30,6 +34,8 @@ type Config struct {
 	FileTTLDays          int
 	MessageRetentionDays int
 	LogLevel             string
+	AppVersion           string
+	SSHAuthLogPath       string
 }
 
 func Load() Config {
@@ -46,6 +52,8 @@ func Load() Config {
 		TurnSecret:           envStr("TURN_SECRET", ""),
 		TurnRealm:            envStr("TURN_REALM", "localhost"),
 		TurnHost:             envStr("TURN_HOST", "localhost"),
+		SFUTurnHost:          strings.TrimSpace(os.Getenv("SFU_TURN_HOST")),
+		SFUForceTurn:         envBool("SFU_FORCE_TURN", false),
 		TurnPort:             envInt("TURN_PORT", 3478),
 		TurnTLSPort:          envInt("TURN_TLS_PORT", 5349),
 		TurnTTLHours:         envInt("TURN_TTL_HOURS", 12),
@@ -57,6 +65,8 @@ func Load() Config {
 		FileTTLDays:          envInt("FILE_TTL_DAYS", 30),
 		MessageRetentionDays: envInt("MESSAGE_RETENTION_DAYS", 0),
 		LogLevel:             envStr("LOG_LEVEL", "info"),
+		AppVersion:           envStr("HYPERCORD_VERSION", ""),
+		SSHAuthLogPath:       strings.TrimSpace(os.Getenv("SSH_AUTH_LOG_PATH")),
 	}
 }
 
@@ -88,9 +98,33 @@ func envBool(key string, def bool) bool {
 	}
 }
 
-// MCPBootstrapKeyValid requires at least 32 characters so weak static dev keys are rejected fail-closed.
+// MCPBootstrapKeyValid requires a high-entropy break-glass credential (>= 32 chars,
+// no whitespace, at least 10 distinct characters, and Shannon entropy >= 3.2 bits/char)
+// so trivial or repeated static values like "aaaa..." are rejected fail-closed.
 func (c Config) MCPBootstrapKeyValid() bool {
-	return len(c.MCPBootstrapKey) >= 32
+	key := c.MCPBootstrapKey
+	if len(key) < 32 {
+		return false
+	}
+	counts := make(map[rune]int)
+	total := 0
+	for _, r := range key {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+		counts[r]++
+		total++
+	}
+	if len(counts) < 10 || total < 32 {
+		return false
+	}
+	var entropy float64
+	fTotal := float64(total)
+	for _, cnt := range counts {
+		p := float64(cnt) / fTotal
+		entropy -= p * math.Log2(p)
+	}
+	return entropy >= 3.2
 }
 
 func envList(key string) []string {

@@ -26,6 +26,15 @@ export function restoreChatScrollAnchor(
   const element = findMessageElement(anchor.messageId);
   if (!element) return false;
 
-  feed.scrollTop += element.getBoundingClientRect().top - anchor.top;
+  const nextTop = feed.scrollTop + (element.getBoundingClientRect().top - anchor.top);
+  if (typeof feed.scrollTo === "function") {
+    try {
+      feed.scrollTo({ top: nextTop, behavior: "instant" as ScrollBehavior });
+      return true;
+    } catch {
+      // Fallback for jsdom / legacy browsers
+    }
+  }
+  feed.scrollTop = nextTop;
   return true;
 }

@@ -3,16 +3,19 @@ import {
   ADMIN_ONLY_SCOPES,
   ALL_MCP_SCOPES,
   MCP_PRESET_SCOPES,
+  buildCompositeMcpKey,
   buildCreateBotPayload,
   buildCreateMCPKeyPayload,
   buildMcpConnectionSnippets,
   buildUpdateBotPayload,
   filterAssignableScopes,
   formatKeyFingerprint,
+  generateLocalMcpE2EEKeypair,
   getPresetsForRole,
   isAdminOnlyScope,
   normalizeHexColor,
   resolveKeyStatus,
+  scopesIncludeChat,
   type MCPAPIKeyRecord,
 } from "./mcp-admin";
 
@@ -210,8 +213,28 @@ describe("mcp-admin domain helpers", () => {
     expect(snippets.curlCmd).toContain(syntheticValue);
     expect(snippets.powershellCmd).toContain("Invoke-RestMethod");
     const parsed = JSON.parse(snippets.stdioConfigJson);
+    expect(parsed.mcpServers.hypercord.command).toBe("hypercord-mcp");
     expect(parsed.mcpServers.hypercord.env.HYPERCORD_URL).toBe("https://chat.example.test");
     expect(parsed.mcpServers.hypercord.env.HYPERCORD_MCP_API_KEY).toBe(syntheticValue);
+
+    const parsedHttp = JSON.parse(snippets.httpConfigJson);
+    expect(parsedHttp.mcpServers.hypercord.url).toBe("https://chat.example.test/mcp");
+    expect(parsedHttp.mcpServers.hypercord.headers.Authorization).toBe(`Bearer ${syntheticValue}`);
+
+    const pair = generateLocalMcpE2EEKeypair();
+    expect(pair.seedB64.length).toBeGreaterThanOrEqual(40);
+    expect(pair.pubkeyB64.length).toBeGreaterThanOrEqual(40);
+    const composite = buildCompositeMcpKey(syntheticValue, pair.seedB64);
+    expect(composite.startsWith("hcmcp2_")).toBe(true);
+    expect(composite.endsWith(`.${pair.seedB64}`)).toBe(true);
+
+    const e2eeSnippets = buildMcpConnectionSnippets("https://chat.example.test/", syntheticValue, composite);
+    expect(e2eeSnippets.httpConfigJson).not.toContain(pair.seedB64);
+    expect(e2eeSnippets.curlCmd).not.toContain(pair.seedB64);
+    expect(JSON.parse(e2eeSnippets.stdioConfigJson).mcpServers.hypercord.env.HYPERCORD_MCP_API_KEY).toBe(composite);
+    expect(e2eeSnippets.kanbanBotEnv).toContain(`HYPERCORD_MCP_API_KEY=${composite}`);
+    expect(scopesIncludeChat(["kanban:read"])).toBe(false);
+    expect(scopesIncludeChat(["chat:read"])).toBe(true);
 
     expect(formatKeyFingerprint("aaaa1111bbbb2222cccc3333")).toBe("aaaa1111...cc3333");
     expect(formatKeyFingerprint("shortkey")).toBe("shortkey");

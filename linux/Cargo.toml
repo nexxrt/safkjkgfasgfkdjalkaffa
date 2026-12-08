@@ -1,0 +1,41 @@
+[package]
+name = "hypercord-linux"
+# Private desktop wrapper crate; canonical product version is read from ../VERSION in build.rs and mirrored in tauri.conf.json.
+version = "0.1.0"
+edition = "2021"
+description = "HyperCord Linux Desktop Client (Rust / Tauri v2 / WebKitGTK)"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "hypercord_linux"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hypercord-linux"
+path = "src/main.rs"
+
+[features]
+default = []
+tauri-gui = [
+    "dep:tauri",
+    "dep:tauri-build",
+    "dep:tauri-plugin-notification",
+    "dep:tauri-plugin-global-shortcut",
+    "dep:tauri-plugin-opener",
+]
+
+[dependencies]
+hex = "0.4.3"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+sha2 = "0.10.9"
+url = "2.5.4"
+
+tauri = { version = "2", features = ["tray-icon"], optional = true }
+tauri-plugin-global-shortcut = { version = "2", optional = true }
+tauri-plugin-notification = { version = "2", optional = true }
+tauri-plugin-opener = { version = "2", optional = true }
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }

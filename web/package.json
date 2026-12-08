@@ -1,6 +1,6 @@
 {
   "name": "hypercord-web",
-  "version": "1.4.0",
+  "version": "2.3.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
@@ -12,12 +12,14 @@
     "test:e2e:p2p": "vite build e2e/p2p-datachannel --outDir ../../.e2e-p2p --emptyOutDir && node e2e/p2p-datachannel/run-firefox.mjs",
     "test:e2e:media": "vite build e2e/media-quality --config e2e/media-quality/vite.config.mts --outDir ../../.e2e-media --emptyOutDir && node e2e/media-quality/run-firefox.mjs",
     "test:e2e:file": "vite build e2e/server-file-transfer --outDir ../../.e2e-file --emptyOutDir && node e2e/server-file-transfer/run-firefox.mjs",
-    "test:e2e:chat-virtualization": "vite build e2e/chat-virtualization --outDir ../../.e2e-chat-virtualization --emptyOutDir && node e2e/chat-virtualization/run-firefox.mjs"
+    "test:e2e:chat-virtualization": "vite build e2e/chat-virtualization --outDir ../../.e2e-chat-virtualization --emptyOutDir && node e2e/chat-virtualization/run-firefox.mjs",
+    "test:e2e:client-flows": "vite build e2e/client-flows --outDir ../../.e2e-client-flows --emptyOutDir && node e2e/client-flows/run-firefox.mjs"
   },
   "dependencies": {
     "@noble/ciphers": "^2.4.0",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
+    "@noble/post-quantum": "0.7.1",
     "hash-wasm": "4.13.0",
     "lucide-react": "^1.77.0",
     "next": "16.4.6",

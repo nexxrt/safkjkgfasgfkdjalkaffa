@@ -1,28 +1,9 @@
 @import "tailwindcss";
 
-* {
-  scrollbar-width: thin;
-  scrollbar-color: #1a1b1e transparent;
-}
-
-*::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
-
-*::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-*::-webkit-scrollbar-thumb {
-  background-color: #1a1b1e;
-  border-radius: 9999px;
-  border: 2px solid transparent;
-  background-clip: content-box;
-}
-
-*::-webkit-scrollbar-thumb:hover {
-  background-color: #3f4147;
+/* Restore standard browser modal <dialog> centering overridden by Tailwind v4 Preflight */
+dialog.studio-window:modal,
+dialog.media-viewer:modal {
+  margin: auto;
 }
 
 @keyframes pee-fall {

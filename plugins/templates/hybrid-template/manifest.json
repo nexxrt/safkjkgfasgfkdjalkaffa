@@ -1,0 +1,57 @@
+{
+  "id": "community.standup-assistant",
+  "name": "Стендап-помощник",
+  "version": "1.0.0",
+  "description": "Гибридный плагин: декларативный интерфейс в HyperCord + серверное KV-хранилище и события.",
+  "kind": "hybrid",
+  "api_version": "2.0",
+  "min_core_version": "2.0.0",
+  "author": "HyperCord Community",
+  "icon": "tiles",
+  "category": "collaboration",
+  "permissions": [
+    "ui:rail",
+    "ui:command_palette",
+    "storage:module",
+    "server:kv",
+    "events:emit",
+    "events:subscribe"
+  ],
+  "entrypoints": {
+    "client": {
+      "slot": "modal",
+      "view_type": "declarative",
+      "title": "Стендап-помощник",
+      "subtitle": "Ежедневные заметки команды через Core KV + EventBus",
+      "declarative_markdown": "### Формат стендапа\n1. Что сделано вчера\n2. План на сегодня\n3. Есть ли блокеры\n\nИспользуйте кнопки ниже для проверки связи с сервером или публикации обновления.",
+      "actions": [
+        {
+          "id": "ping",
+          "label": "Проверить сервер (ping)",
+          "server_action": "ping"
+        },
+        {
+          "id": "post_status",
+          "label": "Отправить статус стендапа",
+          "event_topic": "mod.community.standup-assistant.status",
+          "input_label": "Краткий статус (что готово / блокеры)"
+        }
+      ]
+    },
+    "server": {
+      "actions": ["ping", "kv.set", "kv.get", "kv.list", "event.emit"],
+      "kv_namespaces": ["global", "me"],
+      "allow_member_emit": true
+    }
+  },
+  "settings_schema": [
+    {
+      "key": "reminder_hour",
+      "type": "number",
+      "label": "Час напоминания (0..23)",
+      "default": 10,
+      "min": 0,
+      "max": 23
+    }
+  ]
+}

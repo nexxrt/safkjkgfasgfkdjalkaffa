@@ -48,6 +48,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rawKey := extractHeaderKey(r)
+	if IsLeakedCompositeKey(rawKey) {
+		if s.auth != nil {
+			s.auth.RecordMCPAuthFailure(ip)
+		}
+		if s.log != nil {
+			s.log.Warn("mcp.leaked_composite_key_rejected", "ip", ip, "key_prefix", safeKeyPrefix(rawKey))
+		}
+		writeHTTPJSONError(w, http.StatusBadRequest, "composite E2EE key (hcmcp2_...) must not be sent directly over HTTP; use hypercord-mcp local bridge which strips the E2EE seed locally, and revoke/rotate this key")
+		return
+	}
 	actor, err := s.authenticateKey(rawKey)
 	if err != nil {
 		if s.auth != nil {
@@ -92,7 +102,50 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
+	if req.Method == "initialize" {
+		if m, ok := resp.Result.(map[string]any); ok {
+			if pv, ok := m["protocolVersion"].(string); ok && pv != "" {
+				w.Header().Set("MCP-Protocol-Version", pv)
+			}
+		}
+	}
 	writeRPCJSON(w, http.StatusOK, resp)
+}
+
+// IsLeakedCompositeKey detects a local composite E2EE key (hcmcp2_<id>_<secret>.<seed>)
+// mistakenly sent directly over HTTP to the server.
+func IsLeakedCompositeKey(rawKey string) bool {
+	k := strings.TrimSpace(rawKey)
+	if k == "" {
+		return false
+	}
+	if strings.HasPrefix(k, "hcmcp2_") {
+		return true
+	}
+	return strings.HasPrefix(k, "hcmcp_") && strings.Contains(k, ".")
+}
+
+func safeKeyPrefix(rawKey string) string {
+	k := strings.TrimSpace(rawKey)
+	if dot := strings.IndexByte(k, '.'); dot >= 0 {
+		k = k[:dot]
+	}
+	parts := strings.SplitN(k, "_", 3)
+	if len(parts) >= 2 {
+		return parts[0] + "_" + parts[1]
+	}
+	if len(k) > 12 {
+		return k[:12]
+	}
+	return k
+}
+
+// AuthenticateKey validates an MCP API key header value and returns the resolved Actor.
+func (s *Server) AuthenticateKey(rawKey string) (*Actor, error) {
+	if IsLeakedCompositeKey(rawKey) {
+		return nil, errors.New("composite E2EE key must not be sent directly to the server")
+	}
+	return s.authenticateKey(rawKey)
 }
 
 // ParseRPCRequest strictly decodes a single JSON-RPC 2.0 object and rejects trailing data.
@@ -110,8 +163,8 @@ func ParseRPCRequest(rawBody []byte) (Request, *RPCError) {
 }
 
 func extractHeaderKey(r *http.Request) string {
-	if h := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(h, "Bearer ") {
-		return strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	if h := strings.TrimSpace(r.Header.Get("Authorization")); len(h) >= 7 && strings.EqualFold(h[:7], "bearer ") {
+		return strings.TrimSpace(h[7:])
 	}
 	return strings.TrimSpace(r.Header.Get("X-MCP-API-Key"))
 }
@@ -122,7 +175,14 @@ func (s *Server) authenticateKey(rawKey string) (*Actor, error) {
 	}
 
 	if s.cfg.MCPBootstrapKeyValid() && auth.ConstantTimeEqual(rawKey, s.cfg.MCPBootstrapKey) {
-		return s.bootstrapActor(), nil
+		actor := s.bootstrapActor()
+		if s.log != nil {
+			s.log.Warn("mcp.bootstrap_key_used",
+				"actor_user_id", actor.UserID,
+				"initialized", actor.UserID != "mcp-bootstrap-admin",
+			)
+		}
+		return actor, nil
 	}
 
 	keyHash := auth.HashString(rawKey)
@@ -144,7 +204,7 @@ func (s *Server) authenticateKey(rawKey string) (*Actor, error) {
 	}
 
 	effectiveScopes := k.Scopes
-	allowedChannels := k.AllowedChannels
+	allowedChannels := newChannelMap(k.AllowedChannels)
 	deviceID := "mcp-" + k.KeyID
 
 	if k.BotID != "" {
@@ -152,18 +212,16 @@ func (s *Server) authenticateKey(rawKey string) (*Actor, error) {
 		if err != nil || !bot.Enabled || bot.UserID != u.UserID {
 			return nil, errors.New("bot disabled or missing")
 		}
-		if len(bot.Scopes) > 0 {
-			effectiveScopes = intersectScopes(effectiveScopes, bot.Scopes)
-		}
-		if len(bot.AllowedChannels) > 0 {
-			allowedChannels = intersectStrings(allowedChannels, bot.AllowedChannels)
-		}
+		// An empty bot operation grant confers no scopes.
+		effectiveScopes = intersectScopes(effectiveScopes, bot.Scopes)
+		allowedChannels = intersectChannelGrants(allowedChannels, newChannelMap(bot.AllowedChannels))
 		deviceID = "bot-" + bot.BotID
 	}
 
 	_ = s.store.TouchMCPAPIKey(k.KeyID, now)
 
 	return &Actor{
+		keyHash:         keyHash,
 		KeyID:           k.KeyID,
 		KeyPrefix:       k.KeyPrefix,
 		UserID:          u.UserID,
@@ -172,7 +230,7 @@ func (s *Server) authenticateKey(rawKey string) (*Actor, error) {
 		Role:            u.Role,
 		BotID:           k.BotID,
 		Scopes:          newScopeMap(effectiveScopes),
-		AllowedChannels: newChannelMap(allowedChannels),
+		AllowedChannels: allowedChannels,
 	}, nil
 }
 
@@ -206,27 +264,6 @@ func intersectScopes(keyScopes, botScopes []string) []string {
 		if _, ok := allowed[s]; ok {
 			out = append(out, s)
 		}
-	}
-	return out
-}
-
-func intersectStrings(a, b []string) []string {
-	if len(a) == 0 {
-		return b
-	}
-	if len(b) == 0 {
-		return a
-	}
-	setB := newChannelMap(b)
-	out := make([]string, 0, len(a))
-	for _, v := range a {
-		if _, ok := setB[v]; ok {
-			out = append(out, v)
-		}
-	}
-	if len(out) == 0 {
-		// Empty intersection when both lists were non-empty means no channel is permitted.
-		return []string{"__none__"}
 	}
 	return out
 }

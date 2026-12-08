@@ -2,8 +2,9 @@
 
 import React, { useMemo, useState } from "react";
 import { Search, X } from "lucide-react";
+import { getRecentEmojis, pushRecentEmoji } from "@/lib/emoji-recents";
 
-const DEFAULT_RECENT = ["👍", "❤️", "😂", "🔥", "💩", "🎉", "😮", "😢"];
+export { getRecentEmojis, pushRecentEmoji };
 
 const EMOJI_CATEGORIES: { name: string; emojis: { ch: string; kw: string }[] }[] = [
   {
@@ -114,29 +115,6 @@ const EMOJI_CATEGORIES: { name: string; emojis: { ch: string; kw: string }[] }[]
     ],
   },
 ];
-
-export function getRecentEmojis(): string[] {
-  if (typeof window === "undefined") return DEFAULT_RECENT;
-  try {
-    const raw = localStorage.getItem("hc_recent_emojis");
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-    }
-  } catch {}
-  return DEFAULT_RECENT;
-}
-
-export function pushRecentEmoji(emoji: string): string[] {
-  const cur = getRecentEmojis().filter((e) => e !== emoji);
-  const next = [emoji, ...cur].slice(0, 12);
-  if (typeof window !== "undefined") {
-    try {
-      localStorage.setItem("hc_recent_emojis", JSON.stringify(next));
-    } catch {}
-  }
-  return next;
-}
 
 export function EmojiPicker({
   onSelect,

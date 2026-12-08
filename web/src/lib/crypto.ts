@@ -8,6 +8,7 @@ export interface UserKeyBundle {
   v: number;
   auth_seed: string;
   identity_seed: string;
+  mlkem_seed?: string;
   room_keys: Record<string, string>;
 }
 

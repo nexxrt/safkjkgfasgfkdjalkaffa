@@ -20,7 +20,7 @@ IMAGE_MANIFEST_MEDIA_TYPES = {
     "application/vnd.oci.image.manifest.v1+json",
     "application/vnd.docker.distribution.manifest.v2+json",
 }
-GO_BINARY_PATHS = ("app/hypercord-server", "app/hypercord-mcp")
+GO_BINARY_PATHS = ("app/hypercord-server", "app/hypercord-mcp", "app/hypercord-kanban-bot")
 ELF_MACHINES = {"amd64": 62, "arm64": 183}
 MAX_INDEX_DEPTH = 4
 MAX_DESCRIPTORS = 10_000

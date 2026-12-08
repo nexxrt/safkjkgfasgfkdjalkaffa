@@ -71,6 +71,10 @@
       "pull-request-title-pattern": "chore${scope}: release${component} ${version}",
       "extra-files": [
         {
+          "type": "generic",
+          "path": "server/internal/modules/product_version.go"
+        },
+        {
           "type": "json",
           "path": "web/package.json",
           "jsonpath": "$.version"
@@ -84,6 +88,11 @@
           "type": "json",
           "path": "web/package-lock.json",
           "jsonpath": "$.packages[''].version"
+        },
+        {
+          "type": "json",
+          "path": "linux/tauri.conf.json",
+          "jsonpath": "$.version"
         }
       ]
     }

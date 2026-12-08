@@ -14,7 +14,11 @@ const VP8_KEY_FRAME_HEADER_BYTES = 10;
 const VP8_PARTITION_SIZE_MAX = 0x7ffff;
 const VP8_ENVELOPE_OVERHEAD = ENVELOPE_BYTES + TAG_BYTES;
 
+const MAX_KEY_RING_SIZE = 4;
+const KEY_SYNC_TRIGGER_FAILURES = 5;
+
 let cryptoKey = null;
+let previousKeys = []; // Array<{ key: CryptoKey, expiresAt: number }>
 let keyFingerprint = null;
 let senderSalt = null;
 let frameCounter = 0;
@@ -23,25 +27,59 @@ let keyUpdateQueue = Promise.resolve(false);
 let activeKeyRequestId = null;
 let consecutiveDecryptFailures = 0;
 let lastReportedError = '';
+let statsEncodeOK = 0;
+let statsEncodeErr = 0;
+let statsDecodeOK = 0;
+let statsDecodeErr = 0;
+let statsEmitTick = 0;
+
+function emitStats(force = false) {
+  statsEmitTick += 1;
+  if (!force && statsEmitTick % 50 !== 0) return;
+  try {
+    self.postMessage({
+      kind: 'stats',
+      encodeOK: statsEncodeOK,
+      encodeErr: statsEncodeErr,
+      decodeOK: statsDecodeOK,
+      decodeErr: statsDecodeErr,
+      ringSize: (cryptoKey ? 1 : 0) + previousKeys.length,
+      lastErrorCode: lastReportedError,
+      requestId: activeKeyRequestId,
+    });
+  } catch {}
+}
 
 function reportTransformError(operation, code, fatal = false) {
   const fingerprint = `${operation}:${code}`;
-  if (fingerprint === lastReportedError) return;
+  if (fingerprint === lastReportedError && !fatal) return;
   lastReportedError = fingerprint;
   try {
     self.postMessage({ kind: 'transformError', operation, code, fatal, requestId: activeKeyRequestId });
   } catch {}
+  emitStats(true);
 }
 
 function reportDecryptFailure(code) {
+  statsDecodeErr += 1;
   consecutiveDecryptFailures += 1;
   reportTransformError('decode', code);
+  if (consecutiveDecryptFailures === KEY_SYNC_TRIGGER_FAILURES) {
+    try {
+      self.postMessage({
+        kind: 'keySyncNeeded',
+        code,
+        consecutiveFailures: consecutiveDecryptFailures,
+        requestId: activeKeyRequestId,
+      });
+    } catch {}
+  }
   if (consecutiveDecryptFailures >= MAX_CONSECUTIVE_DECRYPT_FAILURES) {
     reportTransformError('decode', 'media_decrypt_failed_persistent', true);
   }
 }
 
-async function importMediaKey(rawBytes, requestId) {
+async function importMediaKey(rawBytes, requestId, options = {}) {
   if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(requestId)) {
     if (Array.isArray(rawBytes) || rawBytes instanceof Uint8Array) rawBytes.fill(0);
     throw new Error('invalid_key_request_id');
@@ -63,11 +101,32 @@ async function importMediaKey(rawBytes, requestId) {
   const fingerprint = Array.from(hash, (value) => value.toString(16).padStart(2, '0')).join('');
   if (cryptoKey && senderSalt && fingerprint === keyFingerprint) {
     hash.fill(0);
+    if (options.revokeOldKeys) {
+      previousKeys = [];
+    }
     self.postMessage({ kind: 'keyReady', requestId });
+    emitStats(true);
     return;
   }
 
-  // Invalidate the old key before importing a new epoch. Frames must never
+  // Optionally preserve up to MAX_KEY_RING_SIZE prior keys for a bounded overlap grace window
+  // on member join / key rotation (in-flight frames), or immediately revoke all on member leave.
+  const oldKey = cryptoKey;
+  const now = Date.now();
+  const graceMs = Number.isFinite(options.graceMs) ? Math.max(0, Math.min(15000, Math.floor(options.graceMs))) : 0;
+  if (options.revokeOldKeys || graceMs <= 0) {
+    previousKeys = [];
+  } else {
+    previousKeys = previousKeys.filter((entry) => entry.expiresAt > now);
+    if (oldKey) {
+      previousKeys.unshift({ key: oldKey, expiresAt: now + graceMs });
+      if (previousKeys.length > MAX_KEY_RING_SIZE) {
+        previousKeys.length = MAX_KEY_RING_SIZE;
+      }
+    }
+  }
+
+  // Invalidate the active key before importing a new epoch. Frames must never
   // fall back to plaintext while a key rotation or import is in progress.
   cryptoKey = null;
   senderSalt?.fill(0);
@@ -96,12 +155,13 @@ async function importMediaKey(rawBytes, requestId) {
   }
 }
 
-function queueKeyImport(rawBytes, requestId) {
+function queueKeyImport(rawBytes, requestId, options = {}) {
   keyReadyPromise = keyUpdateQueue
-    .then(() => importMediaKey(rawBytes, requestId))
+    .then(() => importMediaKey(rawBytes, requestId, options))
     .then(() => true)
     .catch(() => {
       cryptoKey = null;
+      previousKeys = [];
       senderSalt?.fill(0);
       senderSalt = null;
       keyFingerprint = null;
@@ -134,10 +194,19 @@ function writeVp8Tag(data, tag) {
   data[2] = (tag >>> 16) & 0xff;
 }
 
+function isLikelyAudioFrame(frame, mimeType) {
+  if (mimeType.startsWith('audio/')) return true;
+  if (mimeType.startsWith('video/')) return false;
+  if (typeof frame?.type === 'string' && frame.type.length > 0) return false;
+  const ctorName = frame?.constructor?.name || '';
+  if (ctorName === 'RTCEncodedAudioFrame') return true;
+  return frame?.type === undefined && mimeType === '';
+}
+
 function describeFrame(frame, data, operation) {
   const mimeType = getMimeType(frame);
-  if (mimeType.startsWith('audio/')) {
-    return { mimeType, headerLength: 0, typeCode: 0, clearHeader: new Uint8Array(0) };
+  if (isLikelyAudioFrame(frame, mimeType)) {
+    return { mimeType: mimeType || 'audio/opus', headerLength: 0, typeCode: 0, clearHeader: new Uint8Array(0) };
   }
   if (mimeType !== 'video/vp8') {
     reportTransformError(operation, mimeType.startsWith('video/') ? 'unsupported_media_codec' : 'missing_media_codec_metadata', true);
@@ -194,12 +263,18 @@ async function encryptFrame(frame) {
 
   const inputBytes = frame?.data?.byteLength;
   if (!Number.isSafeInteger(inputBytes) || inputBytes > MAX_ENCODED_FRAME_BYTES) {
+    statsEncodeErr += 1;
     reportTransformError('encode', 'media_frame_too_large', true);
     return false;
+  }
+  // Safe passthrough for 0-byte audio DTX/silence frames (zero payload bytes to protect).
+  if (inputBytes === 0 && isLikelyAudioFrame(frame, getMimeType(frame))) {
+    return 'passthrough';
   }
   const plaintext = new Uint8Array(frame.data);
   const descriptor = describeFrame(frame, plaintext, 'encode');
   if (!descriptor) {
+    statsEncodeErr += 1;
     plaintext.fill(0);
     return false;
   }
@@ -249,6 +324,8 @@ async function encryptFrame(frame) {
   output.set(nonce, descriptor.headerLength + 2);
   output.set(ciphertext, descriptor.headerLength + ENVELOPE_BYTES);
   frame.data = output.buffer;
+  statsEncodeOK += 1;
+  emitStats(false);
   return true;
 }
 
@@ -264,6 +341,9 @@ async function decryptFrame(frame) {
   if (!Number.isSafeInteger(inputBytes) || inputBytes > maxPacketBytes) {
     reportDecryptFailure('media_frame_too_large');
     return false;
+  }
+  if (inputBytes === 0 && isLikelyAudioFrame(frame, getMimeType(frame))) {
+    return 'passthrough';
   }
   const packet = new Uint8Array(frame.data);
   const descriptor = describeFrame(frame, packet, 'decode');
@@ -282,21 +362,43 @@ async function decryptFrame(frame) {
 
   const nonce = packet.subarray(envelopeOffset + 2, envelopeOffset + ENVELOPE_BYTES);
   const ciphertext = packet.subarray(envelopeOffset + ENVELOPE_BYTES);
+  const aad = frameAAD(descriptor.typeCode, descriptor.clearHeader);
   let plaintext;
   try {
     plaintext = await crypto.subtle.decrypt(
       {
         name: 'AES-GCM',
         iv: nonce,
-        additionalData: frameAAD(descriptor.typeCode, descriptor.clearHeader),
+        additionalData: aad,
         tagLength: 128,
       },
       cryptoKey,
       ciphertext
     );
   } catch {
-    reportDecryptFailure('media_decrypt_failed');
-    return false;
+    const now = Date.now();
+    previousKeys = previousKeys.filter((entry) => entry.expiresAt > now);
+    let decryptedViaRing = false;
+    for (let i = 0; i < previousKeys.length; i += 1) {
+      try {
+        plaintext = await crypto.subtle.decrypt(
+          {
+            name: 'AES-GCM',
+            iv: nonce,
+            additionalData: aad,
+            tagLength: 128,
+          },
+          previousKeys[i].key,
+          ciphertext
+        );
+        decryptedViaRing = true;
+        break;
+      } catch {}
+    }
+    if (!decryptedViaRing) {
+      reportDecryptFailure('media_decrypt_failed');
+      return false;
+    }
   }
 
   const body = new Uint8Array(plaintext);
@@ -320,11 +422,14 @@ async function decryptFrame(frame) {
     frame.data = body.buffer;
   }
   consecutiveDecryptFailures = 0;
+  lastReportedError = '';
+  statsDecodeOK += 1;
+  emitStats(false);
   return true;
 }
 
 function createTransform(operation, transformer = null) {
-  let reportedFirstFrame = false;
+  let lastReportedRequestId = null;
   let receivedKeyFrame = false;
   let keyFrameRequested = false;
   return new TransformStream({
@@ -341,9 +446,11 @@ function createTransform(operation, transformer = null) {
         const ok = operation === 'encode'
           ? await encryptFrame(frame)
           : await decryptFrame(frame);
-        if (ok) {
-          if (!reportedFirstFrame) {
-            reportedFirstFrame = true;
+        if (ok === 'passthrough') {
+          controller.enqueue(frame);
+        } else if (ok) {
+          if (lastReportedRequestId !== activeKeyRequestId) {
+            lastReportedRequestId = activeKeyRequestId;
             try {
               self.postMessage({
                 kind: 'firstFrameTransformed',
@@ -376,7 +483,10 @@ function pipeEncodedStreams(readable, writable, operation, transformer = null) {
 self.onmessage = (event) => {
   const data = event.data || {};
   if (data.kind === 'setKey' && data.keyBytes) {
-    return queueKeyImport(data.keyBytes, data.requestId);
+    return queueKeyImport(data.keyBytes, data.requestId, {
+      graceMs: data.graceMs,
+      revokeOldKeys: Boolean(data.revokeOldKeys),
+    });
   }
   if (data.operation === 'encode' || data.operation === 'decode') {
     pipeEncodedStreams(data.readable, data.writable, data.operation);

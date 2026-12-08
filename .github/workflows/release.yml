@@ -176,6 +176,7 @@ jobs:
     name: Build Windows x64 release
     needs: [validate-tag, ci, security]
     runs-on: windows-latest
+    environment: windows-signing
     timeout-minutes: 30
     steps:
       - name: Checkout release commit
@@ -203,12 +204,29 @@ jobs:
           -p:IncludeNativeLibrariesForSelfExtract=true
           -o artifacts/windows
 
-      - name: Prepare Windows release artifact
+      - name: Prepare Windows release artifact (optional Authenticode signing)
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force release | Out-Null
           Copy-Item artifacts/windows/HyperCord.exe release/HyperCord-win-x64.exe
-          Write-Warning 'The Windows executable is not Authenticode-signed. Configure a trusted code-signing certificate before distributing it broadly.'
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64) -and -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "hypercord-code-sign.pfx"
+            try {
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+              $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
+              if (-not $signtool) { throw "signtool.exe not found on runner." }
+              & $signtool sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 release/HyperCord-win-x64.exe
+              if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed with exit code $LASTEXITCODE" }
+              Write-Host "Authenticode signature applied to release/HyperCord-win-x64.exe"
+            } finally {
+              Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
+            }
+          } else {
+            Write-Warning 'The Windows executable is not Authenticode-signed. Configure WINDOWS_CERT_PFX_BASE64 and WINDOWS_CERT_PASSWORD secrets to enable Authenticode signing.'
+          }
 
       - name: Upload Windows release
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -218,9 +236,90 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  linux-release:
+    name: Build Linux x86_64 release (Rust / Tauri v2)
+    needs: [validate-tag, ci, security]
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate-tag.outputs.release_sha }}
+          persist-credentials: false
+
+      - name: Install Linux WebKitGTK and tray build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Build Rust Linux desktop client
+        working-directory: linux
+        run: cargo build --release --features tauri-gui --locked
+
+      - name: Package Linux release archive
+        shell: bash
+        run: |
+          mkdir -p release
+          tar -C linux/target/release -czf release/HyperCord-linux-x86_64.tar.gz hypercord-linux
+
+      - name: Upload Linux release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hypercord-linux-release
+          path: release/HyperCord-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  mcp-cli-release:
+    name: Build cross-platform hypercord-mcp CLI binaries
+    needs: [validate-tag, ci, security]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate-tag.outputs.release_sha }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.26.11
+          cache: true
+          cache-dependency-path: server/go.sum
+
+      - name: Cross-compile hypercord-mcp binaries
+        working-directory: server
+        shell: bash
+        run: |
+          mkdir -p ../release
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../release/hypercord-mcp-linux-amd64 ./cmd/mcp
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../release/hypercord-mcp-linux-arm64 ./cmd/mcp
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../release/hypercord-mcp-windows-amd64.exe ./cmd/mcp
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../release/hypercord-mcp-darwin-arm64 ./cmd/mcp
+
+      - name: Upload hypercord-mcp CLI binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hypercord-mcp-cli-release
+          path: |
+            release/hypercord-mcp-linux-amd64
+            release/hypercord-mcp-linux-arm64
+            release/hypercord-mcp-windows-amd64.exe
+            release/hypercord-mcp-darwin-arm64
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: Publish versioned release and rolling aliases
-    needs: [validate-tag, android-release, windows-release, container-publish]
+    needs: [validate-tag, android-release, windows-release, linux-release, mcp-cli-release, container-publish]
     runs-on: ubuntu-latest
     environment: release-management
     timeout-minutes: 20
@@ -247,6 +346,18 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: hypercord-windows-release
+          path: release
+
+      - name: Download Linux Rust/Tauri artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hypercord-linux-release
+          path: release
+
+      - name: Download hypercord-mcp CLI artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hypercord-mcp-cli-release
           path: release
 
       - name: Generate source SBOM including development dependencies
@@ -283,8 +394,17 @@ jobs:
           cd release || exit
           sha256sum HyperCord-android.apk > HyperCord-android.apk.sha256
           sha256sum HyperCord-win-x64.exe > HyperCord-win-x64.exe.sha256
+          sha256sum HyperCord-linux-x86_64.tar.gz > HyperCord-linux-x86_64.tar.gz.sha256
           sha256sum hypercord-sbom.cdx.json > hypercord-sbom.cdx.json.sha256
-          sha256sum HyperCord-android.apk HyperCord-win-x64.exe hypercord-sbom.cdx.json > SHA256SUMS
+          sha256sum \
+            HyperCord-android.apk \
+            HyperCord-win-x64.exe \
+            HyperCord-linux-x86_64.tar.gz \
+            hypercord-mcp-linux-amd64 \
+            hypercord-mcp-linux-arm64 \
+            hypercord-mcp-windows-amd64.exe \
+            hypercord-mcp-darwin-arm64 \
+            hypercord-sbom.cdx.json > SHA256SUMS
 
       - name: Attest release artifacts
         if: ${{ github.repository_visibility == 'public' }}
@@ -293,8 +413,14 @@ jobs:
           subject-path: |
             release/HyperCord-android.apk
             release/HyperCord-win-x64.exe
+            release/HyperCord-linux-x86_64.tar.gz
+            release/hypercord-mcp-linux-amd64
+            release/hypercord-mcp-linux-arm64
+            release/hypercord-mcp-windows-amd64.exe
+            release/hypercord-mcp-darwin-arm64
             release/HyperCord-android.apk.sha256
             release/HyperCord-win-x64.exe.sha256
+            release/HyperCord-linux-x86_64.tar.gz.sha256
             release/hypercord-sbom.cdx.json
 
       - name: Move rolling channel tags to this release commit
@@ -305,7 +431,8 @@ jobs:
           release_sha="${RELEASE_SHA:-$GITHUB_SHA}"
           git tag --force android-latest "$release_sha"
           git tag --force windows-latest "$release_sha"
-          git push --force origin refs/tags/android-latest refs/tags/windows-latest
+          git tag --force linux-latest "$release_sha"
+          git push --force origin refs/tags/android-latest refs/tags/windows-latest refs/tags/linux-latest
 
       - name: Update Android latest release alias
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
@@ -329,13 +456,28 @@ jobs:
           tag_name: windows-latest
           target_commitish: ${{ needs.validate-tag.outputs.release_sha }}
           name: HyperCord Windows (WebView2, latest)
-          body: Rolling alias for ${{ needs.validate-tag.outputs.release_tag }}. This is the WebView2 desktop wrapper. The executable is unsigned; verify HyperCord-win-x64.exe.sha256 before use.
+          body: Rolling alias for ${{ needs.validate-tag.outputs.release_tag }}. Verify HyperCord-win-x64.exe.sha256 before use.
           fail_on_unmatched_files: true
           overwrite_files: true
           make_latest: false
           files: |
             release/HyperCord-win-x64.exe
             release/HyperCord-win-x64.exe.sha256
+
+      - name: Update Linux latest release alias
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+          tag_name: linux-latest
+          target_commitish: ${{ needs.validate-tag.outputs.release_sha }}
+          name: HyperCord Linux (Rust / Tauri v2, latest)
+          body: Rolling alias for ${{ needs.validate-tag.outputs.release_tag }}. Verify HyperCord-linux-x86_64.tar.gz.sha256 before installation.
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          make_latest: false
+          files: |
+            release/HyperCord-linux-x86_64.tar.gz
+            release/HyperCord-linux-x86_64.tar.gz.sha256
 
       - name: Publish immutable versioned release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
@@ -351,8 +493,14 @@ jobs:
           files: |
             release/HyperCord-android.apk
             release/HyperCord-win-x64.exe
+            release/HyperCord-linux-x86_64.tar.gz
+            release/hypercord-mcp-linux-amd64
+            release/hypercord-mcp-linux-arm64
+            release/hypercord-mcp-windows-amd64.exe
+            release/hypercord-mcp-darwin-arm64
             release/HyperCord-android.apk.sha256
             release/HyperCord-win-x64.exe.sha256
+            release/HyperCord-linux-x86_64.tar.gz.sha256
             release/hypercord-sbom.cdx.json
             release/hypercord-sbom.cdx.json.sha256
             release/SHA256SUMS

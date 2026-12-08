@@ -666,15 +666,21 @@ export function WhiteboardModal({
   return (
     <div
       data-testid="whiteboard-modal"
-      className="animate-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-2 sm:p-4"
+      data-theme="graphite"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Доска (Whiteboard)"
+      className="animate-backdrop-in fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4"
+      style={{ background: "#07070875", backdropFilter: "blur(2px)" }}
       onClick={onClose}
     >
       <div
-        className="animate-modal-in flex h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-zinc-700 bg-[#2b2d31] shadow-2xl"
+        className="animate-modal-in flex h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-[14px] border border-white/10 bg-[#202021]/95 shadow-2xl"
+        style={{ backdropFilter: "blur(21px) saturate(115%)" }}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Board Tabs Bar */}
-        <div className="flex items-center gap-1 overflow-x-auto border-b border-zinc-800 bg-[#1e1f22] px-3 py-1.5 text-xs">
+        <div className="flex items-center gap-1 overflow-x-auto border-b border-white/10 bg-[#18181a] px-3 py-1.5 text-xs">
           {boards.map((b) => (
             <button
               key={b}

@@ -408,15 +408,15 @@ func TestChannelAccessListAndMessageSyncFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(bobChannels) != 1 || bobChannels[0].ChannelID != "general" {
-		t.Fatalf("Bob accessible channels = %#v, want only general", bobChannels)
+	if len(bobChannels) != 2 || bobChannels[0].ChannelID != "general" || bobChannels[1].ChannelID != "voice-general" {
+		t.Fatalf("Bob accessible channels = %#v, want only general and voice-general", bobChannels)
 	}
 	aliceChannels, err := st.ListAccessibleChannels("acl-alice", "member")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(aliceChannels) != 2 {
-		t.Fatalf("Alice accessible channels = %#v, want public and private", aliceChannels)
+	if len(aliceChannels) != 3 {
+		t.Fatalf("Alice accessible channels = %#v, want general, voice-general, and private", aliceChannels)
 	}
 
 	bobMessages, err := st.ListMessagesAfterForUser("acl-bob", "member", 0, 100)

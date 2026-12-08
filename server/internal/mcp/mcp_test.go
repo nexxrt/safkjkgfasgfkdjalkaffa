@@ -258,11 +258,12 @@ func TestMCPAuthSecurityAndHTTPGuards(t *testing.T) {
 	}
 
 	// 12. MCP_ENABLED=false disables /mcp cleanly (404)
+	validBootstrap := "hc_test_bootstrap_9f8e7d6c5b4a3210_ZyXwVu"
 	disabledEnv := newTestEnv(t, func(c *config.Config) {
 		c.MCPEnabled = false
-		c.MCPBootstrapKey = strings.Repeat("a", 32)
+		c.MCPBootstrapKey = validBootstrap
 	})
-	if rec := callHTTP(t, disabledEnv.srv, http.MethodPost, "/mcp", strings.Repeat("a", 32), rpcBody(t, 1, "ping", nil), ""); rec.Code != http.StatusNotFound {
+	if rec := callHTTP(t, disabledEnv.srv, http.MethodPost, "/mcp", validBootstrap, rpcBody(t, 1, "ping", nil), ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("disabled MCP status = %d, want 404", rec.Code)
 	}
 
@@ -439,7 +440,7 @@ func TestMCPKanbanConcurrencyAndRegression(t *testing.T) {
 }
 
 func TestMCPNoSecretLeakageAndBotsLifecycle(t *testing.T) {
-	bootstrap := strings.Repeat("b", 40)
+	bootstrap := "hc_test_bootstrap_9f8e7d6c5b4a3210_ZyXwVuTs"
 	env := newTestEnv(t, func(c *config.Config) {
 		c.MCPBootstrapKey = bootstrap
 	})
@@ -606,6 +607,47 @@ func TestMCPExtendedToolsCoverage(t *testing.T) {
 	recAdmSndDel := callHTTP(t, env.srv, http.MethodPost, "/mcp", adminKey, toolCallBody(t, 19, "soundpad_delete", map[string]any{"sound_id": soundID}), "")
 	if _, isErr, _ := decodeToolResult(t, recAdmSndDel); isErr {
 		t.Fatal("admin deleting sound failed")
+	}
+
+	// Verify room_keys_list strict per-user isolation and kanban_list_events audit log.
+	_ = env.store.SaveRoomKeys([]store.RoomKey{
+		{Epoch: 1, UserID: "admin-1", EncryptedRoomKey: `{"c":"admin-secret"}`, GrantedBy: "admin-1", CreatedAt: 10},
+		{Epoch: 1, UserID: "member-1", EncryptedRoomKey: `{"c":"bob-secret"}`, GrantedBy: "admin-1", CreatedAt: 10},
+	})
+	recBobRK := callHTTP(t, env.srv, http.MethodPost, "/mcp", bobKey, toolCallBody(t, 20, "room_keys_list", nil), "")
+	rkOut, isErr, rpcErr := decodeToolResult(t, recBobRK)
+	if isErr || rpcErr != nil {
+		t.Fatalf("bob room_keys_list failed: isErr=%v rpcErr=%+v out=%v", isErr, rpcErr, rkOut)
+	}
+	if strings.Contains(recBobRK.Body.String(), "admin-secret") || !strings.Contains(recBobRK.Body.String(), "bob-secret") {
+		t.Fatalf("room_keys_list violated user isolation: %s", recBobRK.Body.String())
+	}
+
+	recCreateTask := callHTTP(t, env.srv, http.MethodPost, "/mcp", adminKey, toolCallBody(t, 21, "kanban_create_task", map[string]any{
+		"title": "Audit task",
+	}), "")
+	taskRes, isErr, rpcErr := decodeToolResult(t, recCreateTask)
+	if isErr || rpcErr != nil {
+		t.Fatalf("kanban_create_task failed: %v %+v", isErr, rpcErr)
+	}
+	createdID := taskRes["task"].(map[string]any)["task_id"].(string)
+	_ = callHTTP(t, env.srv, http.MethodPost, "/mcp", bobKey, toolCallBody(t, 22, "kanban_move_task", map[string]any{
+		"task_id": createdID, "column_id": "review",
+	}), "")
+	recEvents := callHTTP(t, env.srv, http.MethodPost, "/mcp", bobKey, toolCallBody(t, 23, "kanban_list_events", map[string]any{
+		"after_id": 0,
+	}), "")
+	evOut, isErr, rpcErr := decodeToolResult(t, recEvents)
+	if isErr || rpcErr != nil {
+		t.Fatalf("kanban_list_events failed: %v %+v", isErr, rpcErr)
+	}
+	evs := evOut["events"].([]any)
+	if len(evs) < 2 {
+		t.Fatalf("expected >= 2 kanban events, got %d", len(evs))
+	}
+	lastEv := evs[len(evs)-1].(map[string]any)
+	if lastEv["action"] != "move" || lastEv["actor_user_id"] != "member-1" {
+		t.Fatalf("unexpected last kanban event: %+v", lastEv)
 	}
 }
 

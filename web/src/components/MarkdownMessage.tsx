@@ -65,9 +65,11 @@ function GifBubble({ url }: { url: string }) {
 export const MarkdownMessage = React.memo(function MarkdownMessage({
   text,
   token,
+  onOpenKanbanTask,
 }: {
   text: string;
   token: string;
+  onOpenKanbanTask?: (taskId: string) => void;
 }) {
   const blocks = splitCodeBlocks(text);
   const urls = Array.from(new Set(text.match(/https?:\/\/[^\s]+/g) || []));
@@ -79,7 +81,7 @@ export const MarkdownMessage = React.memo(function MarkdownMessage({
           <CodeBlock key={idx} code={b.content} lang={b.lang} />
         ) : (
           <div key={idx} className="whitespace-pre-wrap">
-            {renderInline(b.content)}
+            {renderInline(b.content, onOpenKanbanTask)}
           </div>
         )
       )}
@@ -156,8 +158,14 @@ function YouTubePreview({ videoId, url, token }: { videoId: string; url: string;
       {playing ? (
         <iframe
           className="aspect-video w-full"
-          src={`https://www.youtube.com/embed/${videoId}?autoplay=1`}
-          allow="autoplay; encrypted-media; picture-in-picture"
+          src={`https://www.youtube.com/embed/${videoId}?autoplay=1&playsinline=1&rel=0${
+            typeof window !== "undefined" && window.location.origin.startsWith("http")
+              ? `&origin=${encodeURIComponent(window.location.origin)}`
+              : ""
+          }`}
+          title={title || "YouTube"}
+          referrerPolicy="strict-origin-when-cross-origin"
+          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
           allowFullScreen
         />
       ) : (
@@ -236,9 +244,9 @@ function splitCodeBlocks(input: string) {
   return res;
 }
 
-function renderInline(input: string): React.ReactNode[] {
+function renderInline(input: string, onOpenKanbanTask?: (taskId: string) => void): React.ReactNode[] {
   const parts: React.ReactNode[] = [];
-  const reg = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|~~[^~\n]+~~|https?:\/\/[^\s]+)/g;
+  const reg = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|~~[^~\n]+~~|#kanban:[a-zA-Z0-9_-]+|@[a-zA-Z0-9_-]+|https?:\/\/[^\s]+)/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let key = 0;
@@ -246,10 +254,55 @@ function renderInline(input: string): React.ReactNode[] {
     if (m.index > last) parts.push(input.slice(last, m.index));
     const tok = m[0];
     if (tok.startsWith("`") && tok.endsWith("`")) {
+      const inner = tok.slice(1, -1);
+      if (inner.startsWith("#kanban:") && onOpenKanbanTask) {
+        const taskId = inner.slice("#kanban:".length);
+        parts.push(
+          <button
+            key={key++}
+            type="button"
+            data-testid={`kanban-deeplink-${taskId}`}
+            onClick={() => onOpenKanbanTask(taskId)}
+            className="inline-flex items-center rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-xs text-indigo-300 underline decoration-indigo-400/50 hover:bg-indigo-500/35"
+          >
+            #{taskId.slice(0, 8)}
+          </button>,
+        );
+      } else {
+        parts.push(
+          <code key={key++} className="rounded bg-[#111214] px-1.5 py-0.5 font-mono text-xs text-amber-300">
+            {inner}
+          </code>,
+        );
+      }
+    } else if (tok.startsWith("#kanban:")) {
+      const taskId = tok.slice("#kanban:".length);
+      if (onOpenKanbanTask) {
+        parts.push(
+          <button
+            key={key++}
+            type="button"
+            data-testid={`kanban-deeplink-${taskId}`}
+            onClick={() => onOpenKanbanTask(taskId)}
+            className="inline-flex items-center rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-xs text-indigo-300 underline decoration-indigo-400/50 hover:bg-indigo-500/35"
+          >
+            #kanban:{taskId.slice(0, 8)}
+          </button>,
+        );
+      } else {
+        parts.push(<span key={key++} className="font-mono text-xs text-indigo-300">{tok}</span>);
+      }
+    } else if (tok.startsWith("@")) {
+      const isBroadcast = tok.toLowerCase() === "@all" || tok.toLowerCase() === "@everyone";
       parts.push(
-        <code key={key++} className="rounded bg-[#111214] px-1.5 py-0.5 font-mono text-xs text-amber-300">
-          {tok.slice(1, -1)}
-        </code>
+        <span
+          key={key++}
+          className={`rounded px-1 py-0.5 font-semibold ${
+            isBroadcast ? "bg-amber-500/25 text-amber-300" : "bg-indigo-500/20 text-indigo-300"
+          }`}
+        >
+          {tok}
+        </span>,
       );
     } else if (tok.startsWith("**") && tok.endsWith("**")) {
       parts.push(<strong key={key++}>{tok.slice(2, -2)}</strong>);
@@ -266,7 +319,7 @@ function renderInline(input: string): React.ReactNode[] {
       parts.push(
         <a key={key++} href={tok} target="_blank" rel="noreferrer" className="text-indigo-400 hover:underline">
           {tok}
-        </a>
+        </a>,
       );
     }
     last = reg.lastIndex;

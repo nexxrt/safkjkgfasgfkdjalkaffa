@@ -32,6 +32,28 @@ The application directory, runtime secrets and Compose files remain root-owned. 
 
 Open the production firewall ports used by the stack: `80/tcp`, `443/tcp`, `3478/tcp+udp`, `5349/tcp`, and `49160-49200/udp`. Keep any existing host-specific firewall restrictions; do not expose the Docker API.
 
+## Quick one-line server bootstrap
+
+For a fresh Ubuntu/Debian VPS with Docker Engine + Docker Compose v2 installed:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nexxrt/safkjkgfasgfkdjalkaffa/main/scripts/install-server.sh | sudo HYPERCORD_DOMAIN=hc.example.com bash
+```
+
+The installer fetches Compose/Caddy/coturn configs over HTTPS, generates a random `TURN_SECRET` into mode `0600` `.env` (preserving any existing `.env`), pulls the release image, starts the stack, and verifies `/healthz`.
+
+### Optional read-only SSH failure counter (Tamagotchi monitor)
+
+To show failed host SSH authentication attempts (since boot / total) in the Tamagotchi Server Monitor without giving the container root privileges, `deploy/docker-compose.yml` mounts `${SSH_HOST_LOG_DIR:-/var/log}` read-only at `/host-log:ro` and adds supplementary group `${HOST_ADM_GID:-4}` (`adm` on Ubuntu/Debian, matching `0640 root:adm` on `/var/log/auth.log`). The server automatically probes `/host-log/auth.log`, `/host-log/secure`, and `/data/ssh-failed-count.json` (an optional JSON fallback `{"since_boot": N, "total": M}` for systemd-journald-only hosts), or an explicit `SSH_AUTH_LOG_PATH`. When unmounted or unreadable, the server reports `ssh_log_available: false` and `0` safely.
+
+### Optional embedded Go-SFU UDP / NAT tuning
+
+For multi-user voice channels over the embedded Pion Go-SFU, the server uses `BundlePolicyMaxBundle`, IPv4 UDP/TCP transport, and dynamic coturn TURN (UDP/TCP/TLS) relay automatically. For direct single-port UDP media without TURN relay, you may optionally set `SFU_UDP_PORT` (single-port `ICEUDPMux`) or `SFU_UDP_MIN_PORT` / `SFU_UDP_MAX_PORT` and `SFU_NAT_1TO1_IP` (or `SFU_TURN_HOST` to override the TURN hostname used by the server container) in `.env`.
+
+### TLS 1.3 PQC & strict CSP
+
+`deploy/Caddyfile` enforces TLS 1.2–1.3 with `x25519mlkem768` post-quantum hybrid key exchange, HSTS, `Referrer-Policy`, `Permissions-Policy`, and strict `Content-Security-Policy` headers matching the Go backend.
+
 ## One-time server setup
 
 1. Install Docker Engine, the Docker Compose v2 plugin and `flock` (provided by `util-linux`). Confirm `docker compose version` and `flock --version` work.

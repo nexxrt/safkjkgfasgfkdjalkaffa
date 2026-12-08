@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   MEDIA_E2EE_PROTOCOL_VERSION,
+  evaluateIncomingMediaE2EE,
   mediaE2EEAgreementMatches,
   negotiateMediaE2EE,
   getMediaE2EEVideoCodecPreferences,
@@ -65,5 +66,38 @@ describe("media E2EE codec negotiation", () => {
       { mimeType: "video/H264", clockRate: 90_000 },
       { mimeType: "video/VP9", clockRate: 90_000 },
     ] as RTCRtpCodec[])).toEqual([]);
+  });
+});
+
+describe("incoming P2P Media E2EE auto-enable evaluation", () => {
+  it("prompts one-click auto-enable when caller requires E2EE v4 and browser supports Encoded Transform", () => {
+    expect(evaluateIncomingMediaE2EE(false, true, MEDIA_E2EE_PROTOCOL_VERSION, true)).toEqual({
+      status: "prompt_enable",
+      enabled: true,
+    });
+  });
+
+  it("still rejects when browser lacks Encoded Transform or protocol version mismatches", () => {
+    expect(evaluateIncomingMediaE2EE(false, true, MEDIA_E2EE_PROTOCOL_VERSION, false)).toEqual({
+      status: "reject",
+      enabled: false,
+      reason: "local_browser_unsupported",
+    });
+    expect(evaluateIncomingMediaE2EE(false, true, MEDIA_E2EE_PROTOCOL_VERSION + 1, true)).toEqual({
+      status: "reject",
+      enabled: false,
+      reason: "peer_requires_unsupported_version",
+    });
+  });
+
+  it("accepts immediately when both enable E2EE v4 or caller does not request E2EE", () => {
+    expect(evaluateIncomingMediaE2EE(true, true, MEDIA_E2EE_PROTOCOL_VERSION, true)).toEqual({
+      status: "accept",
+      enabled: true,
+    });
+    expect(evaluateIncomingMediaE2EE(false, false, 0, false)).toEqual({
+      status: "accept",
+      enabled: false,
+    });
   });
 });

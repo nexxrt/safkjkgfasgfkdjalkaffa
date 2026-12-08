@@ -11,6 +11,8 @@ from pathlib import Path
 
 SEMVER_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 MAX_ANDROID_VERSION_CODE = 2_100_000_000
+CORE_VERSION_PATH = Path("server/internal/modules/product_version.go")
+CORE_VERSION_RE = re.compile(r'^const CoreProductVersion = "([^"\r\n]+)" // x-release-please-version$', re.MULTILINE)
 
 
 def parse_version(value: str) -> tuple[tuple[int, int, int], int]:
@@ -52,6 +54,13 @@ def check_repository(root: Path) -> tuple[str, int]:
     version = read_version(root)
     _, build_number = parse_version(version)
     errors: list[str] = []
+
+    core_source = (root / CORE_VERSION_PATH).read_text(encoding="utf-8")
+    _require(
+        CORE_VERSION_RE.findall(core_source) == [version],
+        errors,
+        f"{CORE_VERSION_PATH} must declare exactly one annotated CoreProductVersion equal to {version}",
+    )
 
     pubspec_path = root / "client/pubspec.yaml"
     if pubspec_path.exists():
@@ -108,6 +117,24 @@ def check_repository(root: Path) -> tuple[str, int]:
         "windows/HyperCord.csproj must not hard-code a second product version",
     )
 
+    linux_build_path = root / "linux/build.rs"
+    if linux_build_path.exists():
+        build_text = linux_build_path.read_text(encoding="utf-8")
+        for marker, message in (
+            ("../VERSION", "linux/build.rs must read the root ../VERSION file"),
+            ("HYPERCORD_VERSION=", "linux/build.rs must export HYPERCORD_VERSION"),
+        ):
+            _require(marker in build_text, errors, message)
+
+    linux_tauri_path = root / "linux/tauri.conf.json"
+    if linux_tauri_path.exists():
+        tauri_conf = json.loads(linux_tauri_path.read_text(encoding="utf-8"))
+        _require(
+            tauri_conf.get("version") == version,
+            errors,
+            f"linux/tauri.conf.json must declare version {version}",
+        )
+
     for relative in ("Dockerfile",):
         dockerfile = (root / relative).read_text(encoding="utf-8")
         _require(
@@ -158,6 +185,14 @@ def set_version(root: Path, new_version: str) -> tuple[str, int]:
         if count != 1:
             raise ValueError("Could not update exactly one version field in client/pubspec.yaml")
 
+    core_path = root / CORE_VERSION_PATH
+    core_source = core_path.read_text(encoding="utf-8")
+    if len(CORE_VERSION_RE.findall(core_source)) != 1:
+        raise ValueError(f"{CORE_VERSION_PATH} must contain exactly one annotated CoreProductVersion")
+    updated_core = CORE_VERSION_RE.sub(
+        f'const CoreProductVersion = "{new_version}" // x-release-please-version', core_source,
+    )
+
     manifest_path = root / ".release-please-manifest.json"
     release_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     release_manifest["."] = new_version
@@ -172,11 +207,18 @@ def set_version(root: Path, new_version: str) -> tuple[str, int]:
     lock.setdefault("packages", {}).setdefault("", {})["version"] = new_version
 
     (root / "VERSION").write_text(new_version + "\n", encoding="utf-8")
+    core_path.write_text(updated_core, encoding="utf-8")
     manifest_path.write_text(json.dumps(release_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if updated_pubspec is not None:
         pubspec_path.write_text(updated_pubspec, encoding="utf-8")
     package_path.write_text(json.dumps(package, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     lock_path.write_text(json.dumps(lock, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    linux_tauri_path = root / "linux/tauri.conf.json"
+    if linux_tauri_path.exists():
+        tauri_conf = json.loads(linux_tauri_path.read_text(encoding="utf-8"))
+        tauri_conf["version"] = new_version
+        linux_tauri_path.write_text(json.dumps(tauri_conf, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     return check_repository(root)
 

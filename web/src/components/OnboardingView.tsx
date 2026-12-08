@@ -1,14 +1,14 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import QRCode from "qrcode";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, Fingerprint } from "lucide-react";
 import { copyToClipboard } from "@/lib/sound";
 
 interface OnboardingProps {
   error: string | null;
   pendingTotp: { username: string; secret: string; uri: string } | null;
   onLogin: (username: string, code: string, captchaGrant?: string) => Promise<void>;
+  onPasskeyLogin?: (username: string) => Promise<void>;
   onStartRegister: (inviteCode: string, username: string, captchaGrant?: string) => Promise<void>;
   onStartSetup: (setupToken: string, username: string, captchaGrant?: string) => Promise<void>;
   onVerifyTotp: (code: string, captchaGrant?: string) => Promise<void>;
@@ -20,6 +20,7 @@ export function OnboardingView({
   error,
   pendingTotp,
   onLogin,
+  onPasskeyLogin,
   onStartRegister,
   onStartSetup,
   onVerifyTotp,
@@ -45,13 +46,20 @@ export function OnboardingView({
       setPassword("");
       setConfirmPassword("");
     }
+    let alive = true;
     if (pendingTotp?.uri) {
-      QRCode.toDataURL(pendingTotp.uri, { width: 200, margin: 1 })
-        .then(setQrDataUrl)
+      import("qrcode")
+        .then(({ default: QRCode }) => QRCode.toDataURL(pendingTotp.uri, { width: 200, margin: 1 }))
+        .then((url) => {
+          if (alive) setQrDataUrl(url);
+        })
         .catch(() => {});
     } else {
       setQrDataUrl("");
     }
+    return () => {
+      alive = false;
+    };
   }, [pendingTotp]);
 
   const handleCaptcha = async () => {
@@ -108,145 +116,277 @@ export function OnboardingView({
     }
   };
 
+  const [passkeySupported, setPasskeySupported] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const supported =
+      Boolean(window.isSecureContext) &&
+      typeof window.PublicKeyCredential !== "undefined" &&
+      typeof navigator.credentials?.get === "function";
+    setPasskeySupported(supported);
+  }, []);
+
   const copySecret = async () => {
     if (!pendingTotp) return;
     if (await copyToClipboard(pendingTotp.secret)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
+    } else {
+      setLocalError("Не удалось скопировать в буфер — выделите ключ вручную.");
     }
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[#1e1f22] p-4">
-      <form
-        onSubmit={handleSubmit}
-        className="w-full max-w-md rounded-2xl border border-zinc-700/70 bg-[#2b2d31] p-6 shadow-2xl"
-      >
+    <div className="hc-auth-page" data-theme="graphite">
+      <form onSubmit={handleSubmit} className="hc-auth-card" aria-labelledby="auth-heading">
         {pendingTotp ? (
           <>
-            <h2 className="text-xl font-bold text-white">Привязка Google Authenticator</h2>
-            <p className="mt-1 text-xs text-zinc-400">
-              Отсканируйте QR-код в Google Authenticator или введите ключ вручную:
-            </p>
-            {qrDataUrl && (
-              <div className="my-4 flex justify-center">
-                <img src={qrDataUrl} alt="TOTP QR" className="rounded-xl bg-white p-2" />
+            <header className="hc-auth-head">
+              <span className="hc-auth-badge" aria-hidden="true">2FA</span>
+              <div>
+                <h2 id="auth-heading">Привязка Google Authenticator</h2>
+                <p>Отсканируйте QR-код или введите секретный ключ вручную.</p>
               </div>
-            )}
-            <div className="mb-3 flex items-center gap-2 rounded-lg border border-zinc-700 bg-[#1e1f22] px-3 py-2">
-              <code className="flex-1 truncate font-mono text-xs text-indigo-300">{pendingTotp.secret}</code>
-              <button type="button" onClick={copySecret} className="text-zinc-400 hover:text-white">
-                {copied ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
-              </button>
-            </div>
-            <input
-              value={code}
-              onChange={(e) => setCode(e.target.value)}
-              placeholder="6-значный код из приложения"
-              className="w-full rounded-lg border border-zinc-700 bg-[#1e1f22] px-3 py-2.5 text-sm text-white outline-none focus:border-indigo-500"
-              autoFocus
-            />
-            {(localError || error) && <p className="mt-2 text-xs text-rose-400">{localError || error}</p>}
-            {captchaChallenge && (
-              <button type="button" onClick={handleCaptcha} disabled={captchaBusy} className="mt-3 w-full rounded-lg border border-amber-700 bg-amber-950/40 px-4 py-2 text-sm text-amber-200 disabled:opacity-50">
-                {captchaBusy ? "Ожидание проверки…" : "Пройти проверку безопасности"}
-              </button>
-            )}
-            <div className="mt-4 flex justify-between">
-              <button
-                type="button"
-                onClick={() => {
-                  setCode("");
-                  setCaptchaChallenge(null);
-                  setCaptchaGrant(null);
-                  onCancelTotp();
-                }}
-                className="rounded-lg px-4 py-2 text-sm text-zinc-300 hover:bg-zinc-700"
-              >
-                Назад
-              </button>
-              <button
-                type="submit"
-                disabled={busy}
-                className="rounded-lg bg-indigo-600 px-5 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-              >
-                {busy ? "Проверка..." : "Подтвердить и войти"}
-              </button>
-            </div>
-          </>
-        ) : (
-          <>
-            <h1 className="text-2xl font-bold text-white">HyperCord</h1>
-            <p className="mt-0.5 text-xs text-zinc-400">Приватный E2EE мессенджер (Next.js + TOTP)</p>
-
-            <div className="my-4 grid grid-cols-3 gap-1 rounded-lg bg-[#1e1f22] p-1">
-              {(
-                [
-                  ["login", "Вход"],
-                  ["invite", "Инвайт"],
-                  ["setup", "Создать"],
-                ] as const
-              ).map(([k, label]) => (
-                <button
-                  key={k}
-                  type="button"
-                  onClick={() => {
-                    setTab(k);
-                    setPassword("");
-                    setConfirmPassword("");
-                    setCode("");
-                    setLocalError(null);
-                    setCaptchaChallenge(null);
-                    setCaptchaGrant(null);
-                  }}
-                  className={`rounded-md py-1.5 text-xs font-medium transition ${
-                    tab === k ? "bg-indigo-600 text-white" : "text-zinc-400 hover:text-white"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            <div className="space-y-3">
-              {tab !== "login" && (
-                <input
-                  value={token}
-                  onChange={(e) => setToken(e.target.value)}
-                  placeholder={tab === "invite" ? "Код приглашения (HC-XXXX-XXXX)" : "SETUP_TOKEN сервера"}
-                  className="w-full rounded-lg border border-zinc-700 bg-[#1e1f22] px-3 py-2.5 text-sm text-white outline-none focus:border-indigo-500"
-                />
+            </header>
+            <div className="hc-auth-body">
+              {qrDataUrl && (
+                <div style={{ display: "flex", justifyContent: "center" }}>
+                  <img
+                    src={qrDataUrl}
+                    alt="QR-код для TOTP"
+                    style={{ borderRadius: "10px", background: "#fff", padding: "8px", width: "184px", height: "184px" }}
+                  />
+                </div>
               )}
-              <input
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="Имя пользователя"
-                className="w-full rounded-lg border border-zinc-700 bg-[#1e1f22] px-3 py-2.5 text-sm text-white outline-none focus:border-indigo-500"
-              />
-              {tab === "login" && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "8px",
+                  borderRadius: "8px",
+                  background: "rgba(56,56,61,.85)",
+                  padding: "8px 10px",
+                }}
+              >
+                <code
+                  style={{
+                    flex: 1,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    fontFamily: '"Geist Mono Local", monospace',
+                    fontSize: "12px",
+                    color: "#c8dff7",
+                  }}
+                >
+                  {pendingTotp.secret}
+                </code>
+                <button
+                  type="button"
+                  onClick={copySecret}
+                  aria-label="Скопировать секрет TOTP"
+                  title="Скопировать ключ"
+                  style={{ color: "#d0d0d3", padding: "4px", borderRadius: "6px" }}
+                >
+                  {copied ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
+                </button>
+              </div>
+              <label className="hc-auth-field">
+                Одноразовый код (6 цифр)
                 <input
                   value={code}
                   onChange={(e) => setCode(e.target.value)}
-                  placeholder="Код Google Authenticator (6 цифр)"
-                  className="w-full rounded-lg border border-zinc-700 bg-[#1e1f22] px-3 py-2.5 text-sm text-white outline-none focus:border-indigo-500"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  placeholder="000 000"
+                  autoFocus
+                  required
                 />
+              </label>
+              {(localError || error) && (
+                <p className="hc-auth-error" role="alert">
+                  {localError || error}
+                </p>
+              )}
+              {captchaChallenge && (
+                <button
+                  type="button"
+                  onClick={handleCaptcha}
+                  disabled={captchaBusy}
+                  className="hc-auth-secondary"
+                >
+                  {captchaBusy ? "Ожидание проверки…" : "Пройти проверку безопасности"}
+                </button>
+              )}
+              <div style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "8px", marginTop: "4px" }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCode("");
+                    setCaptchaChallenge(null);
+                    setCaptchaGrant(null);
+                    onCancelTotp();
+                  }}
+                  className="hc-auth-secondary"
+                  style={{ paddingInline: "14px" }}
+                >
+                  Назад
+                </button>
+                <button type="submit" disabled={busy} className="hc-auth-primary">
+                  {busy ? "Проверка…" : "Подтвердить и войти"}
+                </button>
+              </div>
+            </div>
+            <footer className="hc-auth-foot">
+              <span>@{pendingTotp.username}</span>
+              <span>RFC 6238 TOTP · E2EE</span>
+            </footer>
+          </>
+        ) : (
+          <>
+            <header className="hc-auth-head">
+              <span className="hc-auth-badge" aria-hidden="true">HC</span>
+              <div>
+                <h1 id="auth-heading">HyperCord</h1>
+                <p>Приватный E2EE-мессенджер (TOTP / Passkey)</p>
+              </div>
+            </header>
+
+            <div className="hc-auth-body">
+              <div className="hc-auth-tabs" role="tablist" aria-label="Способ входа">
+                {(
+                  [
+                    ["login", "Вход"],
+                    ["invite", "Инвайт"],
+                    ["setup", "Создать"],
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === k}
+                    onClick={() => {
+                      setTab(k);
+                      setPassword("");
+                      setConfirmPassword("");
+                      setCode("");
+                      setLocalError(null);
+                      setCaptchaChallenge(null);
+                      setCaptchaGrant(null);
+                    }}
+                    className="hc-auth-tab"
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {tab !== "login" && (
+                <label className="hc-auth-field">
+                  {tab === "invite" ? "Код приглашения" : "SETUP_TOKEN сервера"}
+                  <input
+                    value={token}
+                    onChange={(e) => setToken(e.target.value)}
+                    placeholder={tab === "invite" ? "HC-XXXX-XXXX" : "Секретный токен первичной настройки"}
+                    autoComplete="off"
+                    required
+                  />
+                </label>
+              )}
+
+              <label className="hc-auth-field">
+                Имя пользователя
+                <input
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="Логин"
+                  autoComplete="username"
+                  required
+                />
+              </label>
+
+              {tab === "login" && (
+                <label className="hc-auth-field">
+                  Код Google Authenticator или код восстановления
+                  <input
+                    value={code}
+                    onChange={(e) => setCode(e.target.value)}
+                    placeholder="6 цифр или recovery-код"
+                    autoComplete="one-time-code"
+                  />
+                </label>
+              )}
+
+              {(localError || error) && (
+                <p className="hc-auth-error" role="alert">
+                  {localError || error}
+                </p>
+              )}
+
+              {captchaChallenge && (
+                <button
+                  type="button"
+                  onClick={handleCaptcha}
+                  disabled={captchaBusy}
+                  className="hc-auth-secondary"
+                >
+                  {captchaBusy ? "Ожидание проверки…" : "Пройти проверку безопасности"}
+                </button>
+              )}
+
+              <button type="submit" disabled={busy} className="hc-auth-primary">
+                {busy ? "Загрузка…" : tab === "login" ? "Войти" : "Создать ключ Google Auth"}
+              </button>
+
+              {tab === "login" && onPasskeyLogin && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="passkey-login-btn"
+                    disabled={busy || !username.trim() || passkeySupported === false}
+                    title={
+                      passkeySupported === false
+                        ? "Passkey требует HTTPS (или localhost) и браузер с поддержкой WebAuthn"
+                        : !username.trim()
+                          ? "Сначала введите имя пользователя"
+                          : "Войти с помощью Passkey / биометрии"
+                    }
+                    onClick={async () => {
+                      if (busy) return;
+                      setBusy(true);
+                      setLocalError(null);
+                      try {
+                        await onPasskeyLogin(username.trim());
+                      } catch (e) {
+                        setLocalError((e as Error).message);
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="hc-auth-secondary"
+                  >
+                    <Fingerprint className="h-4 w-4" />
+                    Войти через Passkey / Биометрию
+                  </button>
+                  {passkeySupported === false && (
+                    <p className="hc-auth-info">
+                      Passkey недоступен в этом контексте (требуется HTTPS и WebAuthn). Используйте код TOTP или код восстановления.
+                    </p>
+                  )}
+                  {passkeySupported !== false && !username.trim() && (
+                    <p className="hc-auth-info" style={{ fontSize: "11.5px", opacity: 0.85 }}>
+                      Для входа через Passkey укажите имя пользователя выше.
+                    </p>
+                  )}
+                </>
               )}
             </div>
 
-            {(localError || error) && <p className="mt-3 text-xs text-rose-400">{localError || error}</p>}
-            {captchaChallenge && (
-              <button type="button" onClick={handleCaptcha} disabled={captchaBusy} className="mt-3 w-full rounded-lg border border-amber-700 bg-amber-950/40 px-4 py-2 text-sm text-amber-200 disabled:opacity-50">
-                {captchaBusy ? "Ожидание проверки…" : "Пройти проверку безопасности"}
-              </button>
-            )}
-
-            <button
-              type="submit"
-              disabled={busy}
-              className="mt-5 w-full rounded-lg bg-indigo-600 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
-            >
-              {busy ? "Загрузка..." : tab === "login" ? "Войти" : "Создать ключ Google Auth"}
-            </button>
+            <footer className="hc-auth-foot">
+              <span>Сквозное шифрование E2EE</span>
+              <span>Graphite v14</span>
+            </footer>
           </>
         )}
       </form>

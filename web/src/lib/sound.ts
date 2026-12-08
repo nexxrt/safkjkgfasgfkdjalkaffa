@@ -37,6 +37,22 @@ class WebSoundManager {
     return this.ctx;
   }
 
+  /**
+   * Explicitly primes/resumes the shared AudioContext during a user click/tap gesture
+   * so voice calls and notification audio are never silently blocked by autoplay policy.
+   */
+  async unlockAudioContext(): Promise<boolean> {
+    const ctx = this.getCtx();
+    if (!ctx) return false;
+    if (ctx.state === "running") return true;
+    try {
+      await ctx.resume();
+      return (ctx.state as AudioContextState) === "running";
+    } catch {
+      return false;
+    }
+  }
+
   private tone(freq: number, startOffset: number, duration: number, vol = 0.12) {
     const ctx = this.getCtx();
     if (!ctx) return;
@@ -145,6 +161,12 @@ export interface HyperCordAndroidBridge {
   clearSession?: () => void;
   setCallNotifyMode?: (mode: string) => void;
   getFcmToken?: () => string | null;
+  getInstallationId?: () => string | null;
+  getServerUrl?: () => string | null;
+  setServerUrl?: (capabilityToken: string, url: string) => boolean;
+  saveKek?: (capabilityToken: string, kekB64: string) => boolean;
+  loadKek?: (capabilityToken: string) => string | null;
+  clearKek?: (capabilityToken: string) => void;
 }
 
 export function getAndroidBridge(): HyperCordAndroidBridge | null {
