@@ -2,9 +2,12 @@ package api
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,30 +15,38 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"hypercord/server/internal/auth"
 	"hypercord/server/internal/config"
+	"hypercord/server/internal/kanban"
 	"hypercord/server/internal/mcp"
+	"hypercord/server/internal/modules"
 	"hypercord/server/internal/store"
 	"hypercord/server/internal/ws"
+
+	"github.com/pion/webrtc/v4"
 )
 
 // BuildVersion is overridden at build time via -ldflags "-X hypercord/server/internal/api.BuildVersion=..."
-var BuildVersion = "1.5.0"
+var BuildVersion = "2.0.0"
 
 type Server struct {
 	cfg                  config.Config
 	store                *store.Store
 	auth                 *auth.Manager
 	hub                  *ws.Hub
+	kanban               *kanban.Service
 	mcp                  *mcp.Server
+	modules              *modules.Registry
 	log                  *slog.Logger
 	externalFetchSem     chan struct{}
 	captchaHTTPClient    *http.Client
 	captchaVerifyURL     string
 	sharedMediaUploadSem chan struct{}
 	sshCache             sshMetricsCache
+	versionOnce          sync.Once
 	resolvedVersion      string
 }
 
@@ -47,8 +58,82 @@ func NewServer(cfg config.Config, st *store.Store, am *auth.Manager, hub *ws.Hub
 		captchaVerifyURL:     turnstileSiteverifyURL,
 		sharedMediaUploadSem: make(chan struct{}, maxConcurrentSharedMediaUploads),
 	}
+	s.kanban = kanban.NewService(st, func(eventType string, payload map[string]any) {
+		if s.hub != nil {
+			s.hub.BroadcastEvent(eventType, payload, "")
+		}
+	}, nil)
 	s.mcp = mcp.NewServer(cfg, st, am, hub, log, s.originAllowed)
+	s.mcp.SetKanbanService(s.kanban)
+	s.initModules()
+	s.configureSFUICE()
 	return s
+}
+
+func (s *Server) buildSFUICEServers() []webrtc.ICEServer {
+	// When direct public ICEUDPMux/ICETCPMux is active on the VPS, the SFU already advertises
+	// reachable public host candidates and must NOT hairpin through local Docker->coturn TURN relays
+	// (clients behind strict NAT relay their own side via /api/turn -> SFU public mux port).
+	if s.hub != nil && s.hub.SFUDirectMuxActive() && !s.cfg.SFUForceTurn {
+		return []webrtc.ICEServer{
+			{URLs: []string{"stun:stun.l.google.com:19302"}},
+		}
+	}
+	turnHost := strings.TrimSpace(s.cfg.SFUTurnHost)
+	if turnHost == "" {
+		turnHost = strings.TrimSpace(s.cfg.TurnHost)
+	}
+	isLocalHost := turnHost == "" || turnHost == "localhost" || turnHost == "127.0.0.1"
+	if isLocalHost {
+		return []webrtc.ICEServer{
+			{URLs: []string{"stun:stun.l.google.com:19302"}},
+		}
+	}
+	servers := []webrtc.ICEServer{
+		{URLs: []string{"stun:stun.l.google.com:19302", fmt.Sprintf("stun:%s:%d", turnHost, s.cfg.TurnPort)}},
+	}
+	if s.cfg.TurnSecret != "" {
+		ttlHours := s.cfg.TurnTTLHours
+		if ttlHours <= 0 {
+			ttlHours = 12
+		}
+		exp := time.Now().Add(time.Duration(ttlHours) * time.Hour).Unix()
+		username := fmt.Sprintf("%d:sfu", exp)
+		mac := hmac.New(sha1.New, []byte(s.cfg.TurnSecret))
+		mac.Write([]byte(username))
+		credential := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		// Separate UDP and TCP TURN entries so Pion attempts both transports independently.
+		servers = append(servers,
+			webrtc.ICEServer{
+				URLs:           []string{fmt.Sprintf("turn:%s:%d?transport=udp", turnHost, s.cfg.TurnPort)},
+				Username:       username,
+				Credential:     credential,
+				CredentialType: webrtc.ICECredentialTypePassword,
+			},
+			webrtc.ICEServer{
+				URLs:           []string{fmt.Sprintf("turn:%s:%d?transport=tcp", turnHost, s.cfg.TurnPort)},
+				Username:       username,
+				Credential:     credential,
+				CredentialType: webrtc.ICECredentialTypePassword,
+			},
+		)
+		if s.cfg.TurnTLSPort > 0 {
+			servers = append(servers, webrtc.ICEServer{
+				URLs:           []string{fmt.Sprintf("turns:%s:%d?transport=tcp", turnHost, s.cfg.TurnTLSPort)},
+				Username:       username,
+				Credential:     credential,
+				CredentialType: webrtc.ICECredentialTypePassword,
+			})
+		}
+	}
+	return servers
+}
+
+func (s *Server) configureSFUICE() {
+	if s.hub == nil {
+		return
+	}
+	s.hub.SetSFUICEServersProvider(s.buildSFUICEServers)
 }
 
 func (s *Server) acquireExternalFetch() bool {
@@ -86,9 +171,12 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("PUT /api/users/me/bundle", s.requireAuth(s.handleUpdateBundle))
 	mux.HandleFunc("PUT /api/users/me/status", s.requireAuth(s.handleUpdateStatus))
 	mux.HandleFunc("PUT /api/users/me/profile", s.requireAuth(s.handleUpdateProfile))
+	mux.HandleFunc("GET /api/users/me/permissions", s.requireAuth(s.handleGetMyPermissions))
+	mux.HandleFunc("PATCH /api/admin/users/{id}/permissions", s.requireAuth(s.handleAdminUpdateUserPermissions))
 	mux.HandleFunc("DELETE /api/users/{id}", s.requireAuth(s.handleDeleteUser))
 
 	mux.HandleFunc("GET /api/messages", s.requireAuth(s.handleListMessages))
+	mux.HandleFunc("GET /api/messages/files", s.requireAuth(s.handleListFileMessages))
 	mux.HandleFunc("GET /api/link-preview", s.requireAuth(s.handleLinkPreview))
 	mux.HandleFunc("GET /api/giphy", s.requireAuth(s.handleGiphy))
 
@@ -97,8 +185,31 @@ func (s *Server) Routes() http.Handler {
 
 	mux.HandleFunc("GET /api/channels", s.requireAuth(s.handleListChannels))
 	mux.HandleFunc("POST /api/channels", s.requireAuth(s.handleCreateChannel))
+	mux.HandleFunc("POST /api/channels/dm", s.requireAuth(s.handleCreateDMChannel))
 	mux.HandleFunc("PATCH /api/channels/{id}", s.requireAuth(s.handleUpdateChannel))
 	mux.HandleFunc("DELETE /api/channels/{id}", s.requireAuth(s.handleDeleteChannel))
+	mux.HandleFunc("GET /api/voice/rooms", s.requireAuth(s.handleListVoiceRooms))
+
+	// Modular Architecture Core <-> Modules API (v2.0)
+	mux.HandleFunc("GET /api/modules", s.requireAuth(s.handleListModules))
+	mux.HandleFunc("POST /api/modules", s.requireAuth(s.handleInstallModule))
+	mux.HandleFunc("GET /api/modules/{id}", s.requireAuth(s.handleGetModule))
+	mux.HandleFunc("GET /api/modules/{id}/admin", s.requireAuth(s.handleGetModuleAdmin))
+	mux.HandleFunc("GET /api/modules/{id}/secrets", s.requireAuth(s.handleGetModuleSecrets))
+	mux.HandleFunc("PUT /api/modules/{id}/secrets/{key}", s.requireAuth(s.handleSetModuleSecret))
+	mux.HandleFunc("DELETE /api/modules/{id}/secrets/{key}", s.requireAuth(s.handleDeleteModuleSecret))
+	mux.HandleFunc("PUT /api/modules/{id}", s.requireAuth(s.handleUpdateModule))
+	mux.HandleFunc("PATCH /api/modules/{id}/state", s.requireAuth(s.handleSetModuleState))
+	mux.HandleFunc("PUT /api/modules/{id}/settings", s.requireAuth(s.handleUpdateModuleSettings))
+	mux.HandleFunc("DELETE /api/modules/{id}", s.requireAuth(s.handleUninstallModule))
+	mux.HandleFunc("GET /api/modules/{id}/kv", s.requireAuth(s.handleListModuleKV))
+	mux.HandleFunc("GET /api/modules/{id}/kv/{key}", s.requireAuth(s.handleGetModuleKV))
+	mux.HandleFunc("PUT /api/modules/{id}/kv/{key}", s.requireAuth(s.handleSetModuleKV))
+	mux.HandleFunc("DELETE /api/modules/{id}/kv/{key}", s.requireAuth(s.handleDeleteModuleKV))
+	mux.HandleFunc("POST /api/modules/{id}/actions/{action}", s.requireAuth(s.handleInvokeModuleAction))
+	mux.HandleFunc("GET /api/modules/events", s.requireAuth(s.handleListModuleEvents))
+	mux.HandleFunc("GET /api/modules/{id}/events", s.requireAuth(s.handleListModuleEvents))
+	mux.HandleFunc("POST /api/modules/{id}/events", s.requireAuth(s.handleEmitModuleEvent))
 	mux.HandleFunc("POST /api/admin/users/{id}/reset-totp", s.requireAuth(s.handleAdminResetTotp))
 	mux.HandleFunc("POST /api/users/me/totp/setup", s.requireAuth(s.handleSetupMyTotp))
 	mux.HandleFunc("POST /api/users/me/totp/confirm", s.requireAuth(s.handleConfirmMyTotp))
@@ -117,26 +228,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/metrics", s.requireAuth(s.handleMetrics))
 	mux.HandleFunc("GET /api/status", s.requireAuth(s.handleStatus))
 	mux.HandleFunc("POST /api/ws-ticket", s.requireAuth(s.handleCreateWebSocketTicket))
-	mux.HandleFunc("GET /api/soundpad", s.requireAuth(s.handleListSoundpad))
-	mux.HandleFunc("POST /api/soundpad", s.requireAuth(s.handleUploadSoundpad))
-	mux.HandleFunc("GET /api/soundpad/{id}", s.requireAuth(s.handleDownloadSoundpad))
-	mux.HandleFunc("DELETE /api/soundpad/{id}", s.requireAuth(s.handleDeleteSoundpad))
-	mux.HandleFunc("GET /api/whiteboard", s.requireAuth(s.handleGetWhiteboard))
-	mux.HandleFunc("GET /api/kanban", s.requireAuth(s.handleListKanban))
-	mux.HandleFunc("GET /api/kanban/{id}", s.requireAuth(s.handleGetKanban))
-	mux.HandleFunc("POST /api/kanban", s.requireAuth(s.handleCreateKanban))
-	mux.HandleFunc("PATCH /api/kanban/{id}", s.requireAuth(s.handleUpdateKanban))
-	mux.HandleFunc("DELETE /api/kanban/{id}", s.requireAuth(s.handleDeleteKanban))
-	mux.HandleFunc("GET /api/kanban/{id}/comments", s.requireAuth(s.handleListKanbanComments))
-	mux.HandleFunc("POST /api/kanban/{id}/comments", s.requireAuth(s.handleCreateKanbanComment))
-	mux.HandleFunc("DELETE /api/kanban/{id}/comments/{comment_id}", s.requireAuth(s.handleDeleteKanbanComment))
 	mux.HandleFunc("GET /api/messages/{id}/poll-votes", s.requireAuth(s.handleListPollVotes))
 	mux.HandleFunc("POST /api/messages/{id}/poll-votes", s.requireAuth(s.handleTogglePollVote))
-	mux.HandleFunc("GET /api/admin/mcp-keys", s.requireAuth(s.handleListMCPKeys))
-	mux.HandleFunc("POST /api/admin/mcp-keys", s.requireAuth(s.handleCreateMCPKey))
-	mux.HandleFunc("POST /api/admin/mcp-keys/{id}/room-keys", s.requireAuth(s.handleGrantMCPKeyRoomKeys))
-	mux.HandleFunc("DELETE /api/admin/mcp-keys/{id}", s.requireAuth(s.handleRevokeMCPKey))
-	mux.HandleFunc("POST /api/mcp/ws-ticket", s.handleCreateMCPWebSocketTicket)
 	mux.HandleFunc("GET /api/admin/audit-logs", s.requireAuth(s.handleListAuditLogs))
 	mux.HandleFunc("GET /api/admin/metrics/prometheus", s.requireAuth(s.handlePrometheusMetrics))
 	mux.HandleFunc("GET /api/users/me/totp/recovery-codes", s.requireAuth(s.handleGetTOTPRecoveryCodesStatus))
@@ -148,15 +241,10 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/auth/passkeys/{id}", s.requireAuth(s.handleDeletePasskey))
 	mux.HandleFunc("POST /api/auth/passkeys/login/begin", s.handlePasskeyLoginBegin)
 	mux.HandleFunc("POST /api/auth/passkeys/login/finish", s.handlePasskeyLoginFinish)
-	mux.HandleFunc("GET /api/bots", s.requireAuth(s.handleListBots))
-	mux.HandleFunc("POST /api/bots", s.requireAuth(s.handleCreateBot))
-	mux.HandleFunc("GET /api/bots/{id}", s.requireAuth(s.handleGetBot))
-	mux.HandleFunc("PATCH /api/bots/{id}", s.requireAuth(s.handleUpdateBot))
-	mux.HandleFunc("POST /api/bots/{id}/rotate-key", s.requireAuth(s.handleRotateBotKey))
-	mux.HandleFunc("DELETE /api/bots/{id}", s.requireAuth(s.handleDeleteBot))
-	mux.HandleFunc("POST /mcp", s.mcp.ServeHTTP)
-	mux.HandleFunc("GET /mcp", s.mcp.ServeHTTP)
-	mux.HandleFunc("DELETE /mcp", s.mcp.ServeHTTP)
+
+	// Dynamically mount HTTP endpoints contributed by server/hybrid modules (Whiteboard, Kanban, Soundpad, MCP/Bots)
+	// with automatic per-module enabled-state gating.
+	s.mountModuleRoutes(mux)
 	mux.HandleFunc("GET /api/media/state", s.requireAuth(s.handleGetMediaState))
 	mux.HandleFunc("POST /api/media/upload", s.requireAuth(s.handleUploadSharedMedia))
 	mux.HandleFunc("GET /api/media/{id}", s.requireAuth(s.handleDownloadSharedMedia))
@@ -200,14 +288,21 @@ func (s *Server) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer")
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/mcp" || r.URL.Path == "/captcha" || r.URL.Path == "/ws" {
+			// Keep strict no-referrer on API, MCP, WebSocket, and Turnstile captcha endpoints.
+			w.Header().Set("Referrer-Policy", "no-referrer")
+		} else {
+			// YouTube embed requires origin referrer (Error 153 otherwise); strict-origin-when-cross-origin
+			// sends only scheme+host to third-party iframes and never leaks paths or query strings.
+			w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/mcp" {
 			// API responses may contain session credentials, encrypted key bundles,
 			// push metadata, or private account information.
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Pragma", "no-cache")
 		} else if r.URL.Path != "/ws" {
-			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' wss: https: http:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; connect-src 'self' wss: https:; frame-src 'self' https://challenges.cloudflare.com https://www.youtube-nocookie.com https://www.youtube.com; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		}
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if origin != "" {
@@ -295,17 +390,28 @@ func (s *Server) authenticateWebSocketRequest(r *http.Request) (string, string, 
 	}
 	now := time.Now().Unix()
 	if ticket.MCPKeyID != "" {
+		if s.modules != nil && !s.modules.IsEnabled(modules.BuiltinMCPID) {
+			return "", "", "", ws.ClientOptions{}, false
+		}
 		if ticket.MCPKeyID != "bootstrap" {
-			k, err := s.store.GetMCPAPIKeyByID(ticket.MCPKeyID)
-			if err != nil || k.RevokedAt != nil || (k.ExpiresAt != nil && *k.ExpiresAt <= now) {
+			scopes, channels, err := s.mcp.RedeemWebSocketGrant(ticket)
+			if err != nil {
 				return "", "", "", ws.ClientOptions{}, false
 			}
-			if k.BotID != "" {
-				bot, err := s.store.GetBot(k.BotID)
-				if err != nil || !bot.Enabled {
-					return "", "", "", ws.ClientOptions{}, false
-				}
-			}
+			// Registration must not regain grants already narrowed at redemption.
+			ticket.Scopes, ticket.AllowedChannels = scopes, channels
+			return ticket.UserID, ticket.DeviceID, ticket.Role, ws.ClientOptions{
+				MCPKeyID: ticket.MCPKeyID, Scopes: scopes, AllowedChannels: channels,
+				MCPAuthority: store.MCPMessageAuthority{
+					KeyID: ticket.MCPKeyID, KeyHash: ticket.MCPKeyHash, BotID: ticket.MCPBotID,
+				},
+				ValidateMCPRegistration: func() ([]string, []string, error) {
+					return s.mcp.RedeemWebSocketGrant(ticket)
+				},
+				ValidateMCPLive: func() ([]string, []string, error) {
+					return s.mcp.CurrentWebSocketGrant(ticket)
+				},
+			}, true
 		}
 		user, err := s.store.GetUserByID(ticket.UserID)
 		if err != nil || user.Disabled {
@@ -326,7 +432,7 @@ func (s *Server) authenticateWebSocketRequest(r *http.Request) (string, string, 
 	if err != nil || user.Disabled {
 		return "", "", "", ws.ClientOptions{}, false
 	}
-	return userID, deviceID, user.Role, ws.ClientOptions{}, true
+	return userID, deviceID, user.Role, ws.ClientOptions{SessionTokenHash: ticket.SessionTokenHash}, true
 }
 
 func (s *Server) authenticateToken(token string) (string, string, string, bool) {
@@ -345,22 +451,21 @@ func (s *Server) authenticateToken(token string) (string, string, string, bool) 
 }
 
 func (s *Server) serverVersion() string {
-	if s.resolvedVersion != "" {
-		return s.resolvedVersion
-	}
-	if v := strings.TrimSpace(s.cfg.AppVersion); v != "" {
-		s.resolvedVersion = strings.TrimPrefix(v, "v")
-		return s.resolvedVersion
-	}
-	for _, cand := range []string{"./VERSION", "../VERSION"} {
-		if b, err := os.ReadFile(cand); err == nil {
-			if v := strings.TrimSpace(string(b)); v != "" {
-				s.resolvedVersion = strings.TrimPrefix(v, "v")
-				return s.resolvedVersion
+	s.versionOnce.Do(func() {
+		if v := strings.TrimSpace(s.cfg.AppVersion); v != "" {
+			s.resolvedVersion = strings.TrimPrefix(v, "v")
+			return
+		}
+		for _, cand := range []string{"/app/VERSION", "./VERSION", "../VERSION"} {
+			if b, err := os.ReadFile(cand); err == nil {
+				if v := strings.TrimSpace(string(b)); v != "" {
+					s.resolvedVersion = strings.TrimPrefix(v, "v")
+					return
+				}
 			}
 		}
-	}
-	s.resolvedVersion = strings.TrimPrefix(strings.TrimSpace(BuildVersion), "v")
+		s.resolvedVersion = strings.TrimPrefix(strings.TrimSpace(BuildVersion), "v")
+	})
 	return s.resolvedVersion
 }
 

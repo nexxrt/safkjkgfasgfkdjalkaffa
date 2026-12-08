@@ -40,18 +40,26 @@ func (s *Server) handleCreateMCPKey(w http.ResponseWriter, r *http.Request) {
 		Scopes          []string `json:"scopes"`
 		Preset          string   `json:"preset"`
 		AllowedChannels []string `json:"allowed_channels"`
-		ExpiresInHours  int      `json:"expires_in_hours"`
+		ExpiresInHours  *int     `json:"expires_in_hours"`
 		E2EEPubkey      string   `json:"e2ee_pubkey"`
 	}
 	if err := decodeJSONBody(w, r, &req, 64*1024); err != nil {
 		writeJSONDecodeError(w, err)
 		return
 	}
+	expHours := 0
+	if req.ExpiresInHours != nil {
+		if *req.ExpiresInHours < 1 || *req.ExpiresInHours > mcp.MaxMCPKeyExpiryHours {
+			writeErr(w, http.StatusBadRequest, "expires_in_hours must be between 1 and 87600")
+			return
+		}
+		expHours = *req.ExpiresInHours
+	}
 	ownerID := strings.TrimSpace(req.OwnerUserID)
 	if ownerID == "" {
 		ownerID = adminUserID
 	}
-	k, rawKey, err := s.mcp.CreateMCPKeyForUserWithE2EE(adminUserID, ownerID, req.Name, req.Scopes, req.Preset, req.AllowedChannels, req.ExpiresInHours, req.E2EEPubkey)
+	k, rawKey, err := s.mcp.CreateMCPKeyForUserWithE2EE(adminUserID, ownerID, req.Name, req.Scopes, req.Preset, req.AllowedChannels, expHours, req.E2EEPubkey)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
@@ -91,6 +99,27 @@ func (s *Server) handleGrantMCPKeyRoomKeys(w http.ResponseWriter, r *http.Reques
 	}
 	if len(req.Keys) == 0 || len(req.Keys) > 1000 {
 		writeErr(w, http.StatusBadRequest, "keys array is required")
+		return
+	}
+	existingKey, err := s.store.GetMCPAPIKeyByID(keyID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "key not found")
+		} else {
+			writeErr(w, http.StatusInternalServerError, "db error")
+		}
+		return
+	}
+	if existingKey.RevokedAt != nil || (existingKey.ExpiresAt != nil && *existingKey.ExpiresAt <= time.Now().Unix()) {
+		writeErr(w, http.StatusConflict, "key is revoked or expired")
+		return
+	}
+	if existingKey.BotID != "" {
+		writeErr(w, http.StatusBadRequest, "use bot room key grant flow for bot accounts")
+		return
+	}
+	if len(existingKey.E2EEPubkey) != 32 {
+		writeErr(w, http.StatusBadRequest, "key has no client-generated 32-byte E2EE public key")
 		return
 	}
 	now := time.Now().Unix()
@@ -133,9 +162,13 @@ func (s *Server) handleCreateMCPWebSocketTicket(w http.ResponseWriter, r *http.R
 		writeErr(w, http.StatusTooManyRequests, "too many failed mcp authentication attempts")
 		return
 	}
+	if r.URL.Query().Get("api_key") != "" || r.URL.Query().Get("token") != "" || r.URL.Query().Get("key") != "" {
+		writeErr(w, http.StatusBadRequest, "credentials must not be passed in URL query parameters")
+		return
+	}
 	rawKey := ""
-	if h := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(h, "Bearer ") {
-		rawKey = strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	if h := strings.TrimSpace(r.Header.Get("Authorization")); len(h) >= 7 && strings.EqualFold(h[:7], "bearer ") {
+		rawKey = strings.TrimSpace(h[7:])
 	} else {
 		rawKey = strings.TrimSpace(r.Header.Get("X-MCP-API-Key"))
 	}
@@ -150,23 +183,19 @@ func (s *Server) handleCreateMCPWebSocketTicket(w http.ResponseWriter, r *http.R
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	if actor.UserID == "mcp-bootstrap-admin" {
+		writeErr(w, http.StatusPreconditionRequired, "server must be initialized with an admin user before creating WebSocket tickets")
+		return
+	}
 	if !s.auth.AllowMCPRequest(ip, actor.KeyPrefix) {
 		writeErr(w, http.StatusTooManyRequests, "mcp rate limit exceeded")
 		return
 	}
-	if !actor.HasScope(mcp.ScopeChatRead) && !actor.HasScope(mcp.ScopeKanbanRead) && !actor.HasScope(mcp.ScopePlatformRead) && !actor.HasScope(mcp.ScopeWhiteboardRead) && !actor.HasScope(mcp.ScopeUsersRead) && !actor.HasScope(mcp.ScopeChannelsRead) {
+	if !actor.CanSubscribeWebSocket() {
 		writeErr(w, http.StatusForbidden, "at least one read scope is required for WebSocket subscription")
 		return
 	}
-	scopes := make([]string, 0, len(actor.Scopes))
-	for sc := range actor.Scopes {
-		scopes = append(scopes, sc)
-	}
-	allowedChans := make([]string, 0, len(actor.AllowedChannels))
-	for ch := range actor.AllowedChannels {
-		allowedChans = append(allowedChans, ch)
-	}
-	ticket, expiresAt, err := s.auth.NewMCPWebSocketTicket(actor.UserID, actor.DeviceID, actor.Role, actor.KeyID, scopes, allowedChans)
+	ticket, expiresAt, err := actor.NewWebSocketTicket(s.auth)
 	if err != nil {
 		if errors.Is(err, auth.ErrWSTicketRateLimited) {
 			writeErr(w, http.StatusTooManyRequests, "websocket ticket requested too frequently")
@@ -193,6 +222,8 @@ func (s *Server) handleRevokeMCPKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "missing key id")
 		return
 	}
+	userID, _ := r.Context().Value(ctxUserID).(string)
+	existingKey, _ := s.store.GetMCPAPIKeyByID(id)
 	if err := s.store.RevokeMCPAPIKey(id, time.Now().Unix()); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "key not found")
@@ -203,6 +234,11 @@ func (s *Server) handleRevokeMCPKey(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auth.RevokeWebSocketTicketsForMCPKey(id)
 	s.hub.DisconnectDevice("mcp-" + id)
+	if existingKey.BotID != "" {
+		s.auth.RevokeWebSocketTicketsForUser(existingKey.OwnerUserID)
+		s.hub.DisconnectDevice("bot-" + existingKey.BotID)
+	}
+	s.auditLog(r, userID, role, "mcp.key_revoked", id, "ok", "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -368,9 +404,10 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !updated.Enabled {
+	if !updated.Enabled || patch.AllowedChannels != nil || patch.Scopes != nil {
 		s.auth.RevokeWebSocketTicketsForUser(updated.UserID)
 		s.hub.DisconnectUser(updated.UserID)
+		s.hub.DisconnectDevice("bot-" + updated.BotID)
 	}
 	s.hub.BroadcastEvent("user.profile", map[string]any{
 		"user_id":      updated.UserID,

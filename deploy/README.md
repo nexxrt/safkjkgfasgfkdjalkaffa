@@ -44,7 +44,11 @@ The installer fetches Compose/Caddy/coturn configs over HTTPS, generates a rando
 
 ### Optional read-only SSH failure counter (Tamagotchi monitor)
 
-To show failed host SSH authentication attempts (since boot / total) in the Tamagotchi Server Monitor without giving the container root privileges, mount the host auth log read-only into the `server` container and set `SSH_AUTH_LOG_PATH=/var/log/host-auth.log` in `.env`. When unmounted or unreadable, the server reports `ssh_log_available: false` and `0` safely.
+To show failed host SSH authentication attempts (since boot / total) in the Tamagotchi Server Monitor without giving the container root privileges, `deploy/docker-compose.yml` mounts `${SSH_HOST_LOG_DIR:-/var/log}` read-only at `/host-log:ro` and adds supplementary group `${HOST_ADM_GID:-4}` (`adm` on Ubuntu/Debian, matching `0640 root:adm` on `/var/log/auth.log`). The server automatically probes `/host-log/auth.log`, `/host-log/secure`, and `/data/ssh-failed-count.json` (an optional JSON fallback `{"since_boot": N, "total": M}` for systemd-journald-only hosts), or an explicit `SSH_AUTH_LOG_PATH`. When unmounted or unreadable, the server reports `ssh_log_available: false` and `0` safely.
+
+### Optional embedded Go-SFU UDP / NAT tuning
+
+For multi-user voice channels over the embedded Pion Go-SFU, the server uses `BundlePolicyMaxBundle`, IPv4 UDP/TCP transport, and dynamic coturn TURN (UDP/TCP/TLS) relay automatically. For direct single-port UDP media without TURN relay, you may optionally set `SFU_UDP_PORT` (single-port `ICEUDPMux`) or `SFU_UDP_MIN_PORT` / `SFU_UDP_MAX_PORT` and `SFU_NAT_1TO1_IP` (or `SFU_TURN_HOST` to override the TURN hostname used by the server container) in `.env`.
 
 ### TLS 1.3 PQC & strict CSP
 

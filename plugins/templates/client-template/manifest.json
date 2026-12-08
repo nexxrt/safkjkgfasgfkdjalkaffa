@@ -1,0 +1,41 @@
+{
+  "id": "community.focus-checklist",
+  "name": "Фокус-чеклист",
+  "version": "1.0.0",
+  "description": "Личный клиентский плагин-памятка для быстрой проверки задач перед созвоном или релизом.",
+  "kind": "client",
+  "api_version": "2.0",
+  "min_core_version": "2.0.0",
+  "author": "HyperCord Community",
+  "icon": "check",
+  "category": "custom",
+  "permissions": [
+    "ui:rail",
+    "ui:command_palette",
+    "storage:module",
+    "events:subscribe"
+  ],
+  "entrypoints": {
+    "client": {
+      "slot": "modal",
+      "view_type": "declarative",
+      "title": "Фокус-чеклист",
+      "subtitle": "Работает локально в вашем клиенте без прав администратора",
+      "declarative_markdown": "### Чеклист перед релизом\n- Проверены тесты и `git status`\n- Обновлён план задач и changelog\n- Микрофон и гарнитура готовы к звонку\n\n> Этот плагин имеет `kind: \"client\"` и устанавливается локально только у вас."
+    }
+  },
+  "settings_schema": [
+    {
+      "key": "default_note",
+      "type": "string",
+      "label": "Заметка по умолчанию",
+      "default": "Проверить CI перед слиянием"
+    },
+    {
+      "key": "compact_view",
+      "type": "boolean",
+      "label": "Компактный режим",
+      "default": false
+    }
+  ]
+}

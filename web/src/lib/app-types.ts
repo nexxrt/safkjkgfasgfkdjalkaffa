@@ -4,8 +4,25 @@ import type { ClientSettings } from "@/components/SettingsModal";
 export interface Channel {
   channel_id: string;
   name: string;
+  kind?: "text" | "voice" | "dm";
+  max_participants?: number;
+  dm_peer_key?: string;
   allowed_users?: string[];
 }
+
+export interface VoiceParticipant {
+  user_id: string;
+  device_id: string;
+  muted: boolean;
+  deafened: boolean;
+  speaking: boolean;
+  cam_on: boolean;
+  screen_on: boolean;
+  media_e2ee?: boolean;
+  joined_at: number;
+}
+
+export type VoiceRoomsMap = Record<string, VoiceParticipant[]>;
 
 export interface OutboxItem {
   message_id: string;
@@ -40,6 +57,15 @@ export interface PendingTotpState {
   kekB64: string;
 }
 
+export type UnifiedSettingsTab =
+  | "appearance"
+  | "messages"
+  | "notifications"
+  | "media"
+  | "security"
+  | "monitor"
+  | "mcp";
+
 export const QUICK_REACTIONS = ["👍", "❤️", "😂", "🔥", "💩"];
 
 export const SLASH_COMMANDS = [
@@ -61,6 +87,21 @@ export const SLASH_COMMANDS = [
   { cmd: "/shrug", desc: "Отправить ¯\\_(ツ)_/¯ в чат" },
   { cmd: "/clear", desc: "Очистить поле ввода" },
 ];
+
+export const SLASH_COMMANDS_WITH_ARGS = new Set(["/todo", "/poll", "/task", "/remind", "/silent"]);
+
+export function filterSlashCommands(
+  draft: string,
+  opts: { soundpadEnabled?: boolean; editing?: boolean } = {},
+): Array<{ cmd: string; desc: string }> {
+  if (opts.editing) return [];
+  if (!draft.startsWith("/") || /\s/.test(draft)) return [];
+  const q = draft.toLowerCase();
+  return SLASH_COMMANDS.filter((item) => {
+    if (item.cmd === "/soundpad" && opts.soundpadEnabled === false) return false;
+    return item.cmd.toLowerCase().startsWith(q) || item.cmd.toLowerCase().includes(q.slice(1));
+  });
+}
 
 export const CIPHER_EMOJIS = [
   "🐶","🐱","🐭","🐹","🐰","🦊","🐻","🐼","🐨","🐯","🦁","🐮","🐷","🐸","🐵","🐔",

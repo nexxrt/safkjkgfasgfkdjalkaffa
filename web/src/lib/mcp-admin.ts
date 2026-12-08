@@ -1,5 +1,6 @@
 import { x25519 } from "@noble/curves/ed25519.js";
 import { b64uEncode, randomBytes } from "./crypto";
+import type { UserPermissions } from "./chat-types";
 
 export const ALL_MCP_SCOPES = [
   "kanban:read",
@@ -191,6 +192,7 @@ export interface AdminMemberOption {
   status_text?: string;
   status_color?: string;
   identity_pubkey?: string;
+  permissions?: UserPermissions;
 }
 
 export interface AdminChannelOption {

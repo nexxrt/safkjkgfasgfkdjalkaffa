@@ -23,14 +23,21 @@ function isNeverCachePath(pathname) {
   );
 }
 
-function isStaticAssetPath(pathname) {
+function isImmutableHashedAsset(pathname) {
+  return pathname.startsWith("/_next/static/");
+}
+
+function isNetworkFirstAsset(pathname) {
   return (
-    pathname.startsWith("/_next/static/") ||
     pathname === "/favicon.svg" ||
     pathname === "/manifest.webmanifest" ||
     pathname === "/e2ee-worker.js" ||
     pathname === "/rnnoise-worklet.js"
   );
+}
+
+function isStaticAssetPath(pathname) {
+  return isImmutableHashedAsset(pathname) || isNetworkFirstAsset(pathname);
 }
 
 self.addEventListener("install", (event) => {
@@ -61,6 +68,23 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (isNeverCachePath(url.pathname)) return;
   if (!isStaticAssetPath(url.pathname)) return;
+
+  if (isNetworkFirstAsset(url.pathname)) {
+    // Unhashed worklets/manifest use network-first so updates take effect immediately,
+    // falling back to cache only when offline.
+    event.respondWith(
+      fetch(req)
+        .then((resp) => {
+          if (resp && resp.ok && resp.type === "basic") {
+            const clone = resp.clone();
+            caches.open(STATIC_CACHE).then((c) => c.put(req, clone)).catch(() => {});
+          }
+          return resp;
+        })
+        .catch(() => caches.match(req)),
+    );
+    return;
+  }
 
   event.respondWith(
     caches.match(req).then((cached) => {

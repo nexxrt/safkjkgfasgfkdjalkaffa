@@ -3,7 +3,6 @@ package api
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -306,7 +305,7 @@ func (s *Server) handleVerifyTotp(w http.ResponseWriter, r *http.Request) {
 		s.auditLog(r, u.UserID, u.Role, "auth.login_totp", u.Username, "ok", "device="+req.DeviceID)
 	}
 	wasVerified := u.TotpVerified
-	if !wasVerified {
+	if !wasVerified && !usedRecovery {
 		if err := s.store.MarkTotpVerified(u.UserID); err != nil {
 			writeErr(w, http.StatusInternalServerError, "db error")
 			return
@@ -342,10 +341,15 @@ func (s *Server) handleVerifyTotp(w http.ResponseWriter, r *http.Request) {
 
 	s.auth.ClearAccountFailures(u.Username)
 	if !wasVerified && u.Role != "admin" {
-		s.hub.BroadcastEvent("room.member_joined", map[string]any{
+		// Only admins distribute sealed room keys; do not trigger key-grant events on non-admin clients.
+		s.hub.BroadcastAdminEvent("room.member_joined", map[string]any{
 			"user_id":         u.UserID,
 			"username":        u.Username,
 			"identity_pubkey": base64.RawURLEncoding.EncodeToString(u.IdentityPubkey),
+		}, "")
+		s.hub.BroadcastEvent("room.members_changed", map[string]any{
+			"user_id":  u.UserID,
+			"username": u.Username,
 		}, "")
 	}
 
@@ -499,6 +503,15 @@ func (s *Server) handlePrelogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) revokeLogoutTickets(userID, deviceID string, revoked map[string]struct{}) {
+	s.auth.RevokeWebSocketTicketsForSessions(userID, deviceID, revoked)
+}
+
+func (s *Server) applyLogoutEffects(userID, deviceID string, revoked map[string]struct{}) {
+	s.revokeLogoutTickets(userID, deviceID, revoked)
+	s.hub.DisconnectRevokedSessions(userID, deviceID, revoked)
+}
+
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(ctxUserID).(string)
 	deviceID, _ := r.Context().Value(ctxDeviceID).(string)
@@ -506,17 +519,26 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	count, err := s.store.DeleteSessionsForDevice(userID, deviceID)
+	authorization := r.Header.Get("Authorization")
+	if !strings.HasPrefix(authorization, "Bearer ") {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	token := strings.TrimSpace(strings.TrimPrefix(authorization, "Bearer "))
+	if token == "" {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	revoked, err := s.store.RevokeDeviceSessionsForSession(auth.HashString(token), userID, deviceID, time.Now().Unix())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "session revocation failed")
 		return
 	}
-	if count == 0 {
+	if len(revoked) == 0 {
 		writeErr(w, http.StatusUnauthorized, "session already revoked")
 		return
 	}
-	s.auth.RevokeWebSocketTicketsForDevice(userID, deviceID)
-	s.hub.DisconnectDevice(deviceID)
+	s.applyLogoutEffects(userID, deviceID, revoked)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -828,7 +850,11 @@ func (s *Server) handleConfirmMyTotp(w http.ResponseWriter, r *http.Request) {
 		Secret string `json:"totp_secret"`
 		Code   string `json:"code"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Secret == "" || req.Code == "" {
+	if err := decodeJSONBody(w, r, &req, 16*1024); err != nil {
+		writeJSONDecodeError(w, err)
+		return
+	}
+	if req.Secret == "" || req.Code == "" {
 		writeErr(w, http.StatusBadRequest, "totp_secret and code required")
 		return
 	}

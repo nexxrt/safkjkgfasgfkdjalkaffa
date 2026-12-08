@@ -38,10 +38,9 @@ class CallNotificationService : Service() {
         }
 
         fun dismiss(context: Context) {
-            val intent = Intent(context, CallNotificationService::class.java).apply {
-                action = ACTION_DISMISS_CALL
+            runCatching {
+                context.stopService(Intent(context, CallNotificationService::class.java))
             }
-            runCatching { context.startService(intent) }
         }
     }
 

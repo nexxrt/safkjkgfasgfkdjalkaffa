@@ -3,7 +3,7 @@
 import React from "react";
 import { RefreshCw, ShieldAlert, X } from "lucide-react";
 import type { ServerMetricsState } from "@/hooks/useWebSocketConnection";
-import { normalizeVersionStr } from "@/components/TamagotchiPet";
+import { isServerVersionNewer, normalizeVersionStr } from "@/module-sdk/version-display";
 
 export interface TelemetryPoint {
   ts: number;
@@ -16,6 +16,7 @@ function SparklineChart({
   title,
   unit,
   values,
+  avgValues,
   stroke,
   fill,
   maxHint,
@@ -24,6 +25,7 @@ function SparklineChart({
   title: string;
   unit: string;
   values: number[];
+  avgValues?: number[];
   stroke: string;
   fill: string;
   maxHint?: number;
@@ -31,7 +33,8 @@ function SparklineChart({
 }) {
   const safeVals = values.length > 0 ? values : [0];
   const latest = safeVals[safeVals.length - 1];
-  const avg = safeVals.reduce((a, b) => a + b, 0) / safeVals.length;
+  const avgSrc = avgValues && avgValues.length > 0 ? avgValues : safeVals;
+  const avg = avgSrc.reduce((a, b) => a + b, 0) / avgSrc.length;
   const maxVal = Math.max(maxHint ?? 1, ...safeVals);
   const w = 240;
   const h = 48;
@@ -87,22 +90,34 @@ export function ServerMonitorModal({
 
   const normClient = normalizeVersionStr(clientVersion);
   const normServer = normalizeVersionStr(serverMetrics?.version);
-  const updateAvailable = Boolean(normServer && normClient && normServer !== normClient);
+  const updateAvailable = isServerVersionNewer(normServer, normClient);
 
   const pingSeries = telemetryHistory.map((p) => p.pingMs);
+  const connectedPings = telemetryHistory.filter((p) => p.available > 0).map((p) => p.pingMs);
   const availSeries = telemetryHistory.map((p) => p.available);
   const lossSeries = telemetryHistory.map((p) => p.packetLossPct);
   const uptimePct =
     availSeries.length > 0 ? availSeries.reduce((a, b) => a + b, 0) / availSeries.length : wsConnected ? 100 : 0;
 
+  const formatRAMSize = (mb: number) =>
+    mb >= 1024 ? `${(mb / 1024).toFixed(2)} ГБ` : `${mb.toFixed(0)} МБ`;
+  const hasHostRAM = Boolean(
+    serverMetrics?.ram_available &&
+      typeof serverMetrics.ram_total_mb === "number" &&
+      serverMetrics.ram_total_mb > 0,
+  );
+  const ramPct = hasHostRAM ? Math.max(0, Math.min(100, Number(serverMetrics?.ram_percent ?? 0))) : 0;
+  const ramBarColor = ramPct >= 90 ? "bg-rose-500" : ramPct >= 70 ? "bg-amber-400" : "bg-emerald-400";
+  const ramTextColor = ramPct >= 90 ? "text-rose-400" : ramPct >= 70 ? "text-amber-300" : "text-emerald-400";
+
   return (
     <div
       data-testid="server-monitor-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+      className="fixed inset-0 z-[120] flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
       onClick={onClose}
     >
       <div
-        className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-zinc-700 bg-[#2b2d31] p-5 shadow-2xl space-y-4"
+        className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-zinc-700/90 bg-[#232329] p-5 shadow-2xl space-y-4"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
@@ -143,6 +158,7 @@ export function ServerMonitorModal({
             title="Пинг (RTT)"
             unit="ms"
             values={pingSeries.length ? pingSeries : [pingMs]}
+            avgValues={connectedPings.length ? connectedPings : undefined}
             stroke="#34d399"
             fill="rgba(52, 211, 153, 0.14)"
             maxHint={120}
@@ -169,6 +185,32 @@ export function ServerMonitorModal({
 
         {/* Core Server Metrics */}
         <div className="grid grid-cols-2 gap-2.5 text-xs">
+          <div className="col-span-2 rounded-xl border border-zinc-700/70 bg-[#1e1f22] p-3" data-testid="monitor-ram-usage">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-zinc-400">Нагрузка RAM сервера</span>
+              <span className={`font-mono text-sm font-bold ${hasHostRAM ? ramTextColor : "text-white"}`}>
+                {hasHostRAM
+                  ? `${formatRAMSize(serverMetrics?.ram_used_mb ?? 0)} / ${formatRAMSize(serverMetrics?.ram_total_mb ?? 0)} (${ramPct.toFixed(1)}%)`
+                  : serverMetrics
+                    ? `Go: ${serverMetrics.alloc_mb} / ${serverMetrics.sys_mb} МБ`
+                    : "—"}
+              </span>
+            </div>
+            <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${hasHostRAM ? ramBarColor : "bg-indigo-400"}`}
+                style={{
+                  width: `${
+                    hasHostRAM
+                      ? ramPct
+                      : serverMetrics && serverMetrics.sys_mb > 0
+                        ? Math.min(100, (serverMetrics.alloc_mb / serverMetrics.sys_mb) * 100)
+                        : 0
+                  }%`,
+                }}
+              />
+            </div>
+          </div>
           <div className="rounded-xl border border-zinc-700/70 bg-[#1e1f22] p-3">
             <div className="text-zinc-400">Пинг (RTT) / WS</div>
             <div className={`mt-1 text-base font-bold ${!wsConnected || pingMs > 300 ? "text-rose-400" : "text-emerald-400"}`}>
@@ -203,9 +245,11 @@ export function ServerMonitorModal({
             </div>
           </div>
           <div className="rounded-xl border border-zinc-700/70 bg-[#1e1f22] p-3">
-            <div className="text-zinc-400">Аптайм</div>
+            <div className="text-zinc-400">Аптайм / Голос SFU</div>
             <div className="mt-1 text-sm font-bold text-white">
-              {serverMetrics ? formatDuration(serverMetrics.uptime_sec) : "—"}
+              {serverMetrics
+                ? `${formatDuration(serverMetrics.uptime_sec)}${typeof serverMetrics.sfu_peers === "number" ? ` • SFU ${serverMetrics.sfu_peers} уч.` : ""}`
+                : "—"}
             </div>
           </div>
           <div className="rounded-xl border border-zinc-700/70 bg-[#1e1f22] p-3">

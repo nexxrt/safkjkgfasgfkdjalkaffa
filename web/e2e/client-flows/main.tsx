@@ -1,9 +1,20 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { runModuleContributionFlow } from "./module-contributions";
+import { runModuleCatalogRoutingFlow } from "./module-catalog-routing";
+import { runModuleCallContributionsFlow } from "./module-call-contributions";
+import { runModuleWidgetSlotFlow } from "./module-widget-slot";
+import { runWidgetPresentationFlow } from "./widget-presentation";
+import { runWidgetPresentationCapabilityFlow } from "./widget-presentation-capability";
+import { runWidgetPresentationSessionFlow } from "./widget-presentation-session";
+import { runSignedWidgetPackageFlow } from "./widget-package-verification";
+import { runSignedWidgetInstallationFlow } from "./widget-package-installation";
 
 import { TypingIndicatorBar } from "../../src/components/chat/TypingIndicatorBar";
 import { CallDurationTimer } from "../../src/components/call/CallDurationTimer";
 import { ChatComposer, type ChatComposerHandle } from "../../src/components/chat/ChatComposer";
+import { runLocalManifestRetentionFlow } from "./local-manifest-retention";
+import { runClientManifestAdmissionFlow } from "./client-manifest-admission";
 import {
   clearDecryptedImageCache,
   getCachedImageUrl,
@@ -66,6 +77,15 @@ function App() {
 
     window.runClientFlowsE2E = async () => {
       const checks: string[] = [];
+      checks.push(...await runModuleContributionFlow());
+      checks.push(...await runModuleCatalogRoutingFlow());
+      checks.push(...await runModuleCallContributionsFlow());
+      checks.push(...await runModuleWidgetSlotFlow());
+      checks.push(...await runWidgetPresentationFlow());
+      checks.push(...await runWidgetPresentationCapabilityFlow());
+      checks.push(...await runWidgetPresentationSessionFlow());
+      checks.push(...await runSignedWidgetPackageFlow());
+      checks.push(...await runSignedWidgetInstallationFlow());
 
       // 1. Typing indicator bar renders active typers and hides when cleared
       stateRef.current.setTypingNames(["alice"]);
@@ -96,8 +116,8 @@ function App() {
       await waitFor(() => stateRef.current.typingEvents.some((e) => e.channelId === "general" && e.active), "typing active event");
       checks.push("composer-emits-channel-typing");
 
-      const sendBtn = document.querySelector<HTMLButtonElement>('button[data-testid="send-button"]');
-      if (!sendBtn) throw new Error("send-button missing");
+      const sendBtn = document.querySelector<HTMLButtonElement>('button[data-testid="composer-send-btn"]');
+      if (!sendBtn) throw new Error("composer-send-btn missing");
       sendBtn.click();
       await waitFor(() => stateRef.current.sentTexts.includes("hello modular world"), "composer sent text");
       checks.push("composer-send-message");
@@ -106,6 +126,8 @@ function App() {
       stateRef.current.setCallConnectedAt(Date.now() - 2500);
       await waitFor(() => Boolean(document.querySelector('[data-testid="call-timer"]')), "call timer rendered");
       checks.push("call-duration-timer");
+      checks.push(...await runLocalManifestRetentionFlow());
+      checks.push(...await runClientManifestAdmissionFlow());
 
       // 4. Logout clears decrypted image cache and account localStorage keys
       localStorage.setItem("hc_web_session", JSON.stringify({ token: "secret" }));

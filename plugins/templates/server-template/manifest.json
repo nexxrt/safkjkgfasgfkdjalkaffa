@@ -1,0 +1,40 @@
+{
+  "id": "community.webhook-notifier",
+  "name": "Webhook Notifier",
+  "version": "1.0.0",
+  "description": "Серверный плагин-обработчик с изолированным KV, EventBus и HMAC-подписанным HTTPS-вебхуком.",
+  "kind": "server",
+  "api_version": "2.0",
+  "min_core_version": "2.0.0",
+  "author": "HyperCord Community",
+  "icon": "puzzle",
+  "category": "integration",
+  "permissions": [
+    "server:kv",
+    "server:webhook",
+    "events:emit",
+    "events:subscribe"
+  ],
+  "entrypoints": {
+    "server": {
+      "actions": ["ping", "kv.set", "kv.get", "kv.list", "event.emit", "notify"],
+      "kv_namespaces": ["global", "me"],
+      "webhook_url": "https://plugins.example.com/hypercord/webhook"
+    }
+  },
+  "settings_schema": [
+    {
+      "key": "default_channel",
+      "type": "string",
+      "label": "Канал по умолчанию",
+      "default": "general"
+    },
+    {
+      "key": "webhook_secret",
+      "type": "string",
+      "label": "HMAC-секрет вебхука",
+      "description": "Задаётся отдельно через PUT /api/modules/{id}/secrets",
+      "secret": true
+    }
+  ]
+}

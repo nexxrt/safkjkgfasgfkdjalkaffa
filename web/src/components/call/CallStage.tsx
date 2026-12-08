@@ -53,6 +53,7 @@ export interface CallStageProps {
   screenStream: MediaStream | null;
   camOn: boolean;
   micOn: boolean;
+  pttActive?: boolean;
   localStream: MediaStream | null;
   clientSettings: ClientSettings;
   showStreamSettings: boolean;
@@ -101,6 +102,7 @@ export const CallStage = memo(function CallStage({
   screenStream,
   camOn,
   micOn,
+  pttActive = false,
   localStream,
   clientSettings,
   showStreamSettings,
@@ -178,6 +180,16 @@ export const CallStage = memo(function CallStage({
                 : mediaE2eePending
                   ? "Звонок (проверка E2EE + DTLS-SRTP)"
                   : "Звонок (DTLS-SRTP)"}
+          {clientSettings.pushToTalk && callStatus === "connected" && (
+            <span
+              data-testid="ptt-status-pill"
+              className={`ml-1 rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                pttActive ? "bg-emerald-500/25 text-emerald-300" : "bg-zinc-800 text-zinc-400"
+              }`}
+            >
+              {pttActive ? "PTT: В ЭФИРЕ" : "PTT"}
+            </span>
+          )}
         </span>
         <div className="flex items-center gap-2 text-[11px] text-zinc-400">
           <span>ICE: {iceState}</span>
@@ -218,7 +230,7 @@ export const CallStage = memo(function CallStage({
                     onSetFloatingCall(false);
                     return;
                   }
-                  const vid = document.querySelector('[data-testid="call-stage"] video') as HTMLVideoElement | null;
+                  const vid = document.querySelector('[data-testid="active-call-stage"] video') as HTMLVideoElement | null;
                   if (vid && vid.readyState >= 1 && vid.videoWidth > 0) {
                     await vid.requestPictureInPicture();
                     return;

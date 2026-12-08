@@ -22,11 +22,12 @@ internal sealed class DesktopConfig
         return Path.Combine(dir, "desktop-config.json");
     }
 
-    internal static DesktopConfig Load()
+    internal static DesktopConfig Load() => LoadFrom(ConfigFilePath());
+
+    internal static DesktopConfig LoadFrom(string path)
     {
         try
         {
-            var path = ConfigFilePath();
             if (!File.Exists(path)) return new DesktopConfig();
             var cfg = JsonSerializer.Deserialize<DesktopConfig>(File.ReadAllText(path)) ?? new DesktopConfig();
             if (!UrlPolicy.TryNormalizeServerUrl(cfg.ServerUrl, out var normalized))
@@ -47,11 +48,14 @@ internal sealed class DesktopConfig
         }
     }
 
-    internal void Save()
+    internal void Save() => SaveTo(ConfigFilePath());
+
+    internal void SaveTo(string path)
     {
         try
         {
-            var path = ConfigFilePath();
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
             File.WriteAllText(path, json);
         }

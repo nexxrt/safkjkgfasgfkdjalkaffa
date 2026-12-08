@@ -1,6 +1,52 @@
-import type { ChatMessage, PollVote } from "./chat-types";
+import type { ChatMessage, Member, PollVote } from "./chat-types";
 
-type MessageContentInput = Pick<ChatMessage, "text" | "todo_checks" | "poll" | "poll_votes">;
+type MessageContentInput = Pick<ChatMessage, "text" | "todo_checks" | "poll" | "poll_votes"> & {
+  file_name?: string;
+};
+
+const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function resolveCallPeerDisplayName(
+  peerId: string,
+  members?: readonly Pick<Member, "user_id" | "username" | "display_name">[],
+): string {
+  const clean = (peerId || "").trim();
+  if (!clean) return "собеседником";
+  const matched = members?.find((m) => m.user_id === clean || m.username === clean);
+  if (matched) {
+    return (matched.display_name || matched.username || "").trim() || "собеседником";
+  }
+  if (UUID_LIKE_RE.test(clean)) {
+    return "участником";
+  }
+  return clean;
+}
+
+/**
+ * Unified single-line human-readable preview used by pinned messages, search results,
+ * reply quotes, composer reply banners, and delete confirmations (HC-03 / ARCH-09).
+ */
+export function formatMessagePreview(
+  message: MessageContentInput,
+  members?: readonly Pick<Member, "user_id" | "username" | "display_name">[],
+): string {
+  const content = getChatMessageContent(message);
+  if (content.kind === "call") {
+    const peerLabel = resolveCallPeerDisplayName(content.peerId, members);
+    return `Звонок с ${peerLabel} · ${content.duration}`;
+  }
+  if (content.kind === "todo") {
+    return `Список задач: ${content.title} (${content.doneItemIndexes.size}/${content.items.length})`;
+  }
+  if (content.kind === "poll") {
+    return `Опрос: ${content.question}`;
+  }
+  const plain = content.text.trim();
+  if (!plain && message.file_name) {
+    return `Файл: ${message.file_name}`;
+  }
+  return plain;
+}
 
 export type ChatMessageContent =
   | { kind: "call"; peerId: string; duration: string }

@@ -1,6 +1,9 @@
 package store
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -18,6 +21,9 @@ var (
 	ErrConflict                 = errors.New("resource conflict")
 	ErrInvalidChannelAccessList = errors.New("invalid channel access list")
 	ErrChannelAccessDenied      = errors.New("channel access denied")
+	ErrSessionAuthorityDenied   = errors.New("session authority denied")
+	ErrMCPAuthorityDenied       = errors.New("mcp credential authority denied")
+	ErrReadCursorOutOfRange     = errors.New("read cursor exceeds channel history")
 	ErrQuotaExceeded            = errors.New("storage quota exceeded")
 	ErrUploadLimitReached       = errors.New("upload count or concurrency limit reached")
 	ErrAlreadyInitialized       = errors.New("server already initialized")
@@ -33,26 +39,28 @@ type Store struct {
 }
 
 type User struct {
-	UserID         string `json:"user_id"`
-	Username       string `json:"username"`
-	DisplayName    string `json:"display_name"`
-	Bio            string `json:"bio"`
-	AvatarColor    string `json:"avatar_color"`
-	AvatarURL      string `json:"avatar_url"`
-	Role           string `json:"role"`
-	KdfSalt        string `json:"kdf_salt"`
-	AuthPubkey     []byte `json:"auth_pubkey"`
-	IdentityPubkey []byte `json:"identity_pubkey"`
-	EncKeyBundle   string `json:"enc_key_bundle"`
-	BundleVersion  int    `json:"bundle_version"`
-	SyncKey        string `json:"-"`
-	TotpSecret     string `json:"-"`
-	TotpVerified   bool   `json:"totp_verified"`
-	StatusText     string `json:"status_text"`
-	StatusColor    string `json:"status_color"`
-	CreatedAt      int64  `json:"created_at"`
-	Disabled       bool   `json:"disabled"`
-	IsBot          bool   `json:"is_bot"`
+	UserID          string          `json:"user_id"`
+	Username        string          `json:"username"`
+	DisplayName     string          `json:"display_name"`
+	Bio             string          `json:"bio"`
+	AvatarColor     string          `json:"avatar_color"`
+	AvatarURL       string          `json:"avatar_url"`
+	Role            string          `json:"role"`
+	KdfSalt         string          `json:"kdf_salt"`
+	AuthPubkey      []byte          `json:"auth_pubkey"`
+	IdentityPubkey  []byte          `json:"identity_pubkey"`
+	EncKeyBundle    string          `json:"enc_key_bundle"`
+	BundleVersion   int             `json:"bundle_version"`
+	SyncKey         string          `json:"-"`
+	TotpSecret      string          `json:"-"`
+	TotpVerified    bool            `json:"totp_verified"`
+	StatusText      string          `json:"status_text"`
+	StatusColor     string          `json:"status_color"`
+	CreatedAt       int64           `json:"created_at"`
+	Disabled        bool            `json:"disabled"`
+	IsBot           bool            `json:"is_bot"`
+	PermissionsJSON string          `json:"-"`
+	Permissions     UserPermissions `json:"permissions"`
 }
 
 type Device struct {
@@ -77,11 +85,14 @@ type RoomKey struct {
 }
 
 type Channel struct {
-	ChannelID    string   `json:"channel_id"`
-	Name         string   `json:"name"`
-	CreatedBy    string   `json:"created_by"`
-	CreatedAt    int64    `json:"created_at"`
-	AllowedUsers []string `json:"allowed_users"`
+	ChannelID       string   `json:"channel_id"`
+	Name            string   `json:"name"`
+	Kind            string   `json:"kind"`
+	MaxParticipants int      `json:"max_participants,omitempty"`
+	DMPeerKey       string   `json:"-"`
+	CreatedBy       string   `json:"created_by"`
+	CreatedAt       int64    `json:"created_at"`
+	AllowedUsers    []string `json:"allowed_users"`
 }
 
 type Reaction struct {
@@ -107,6 +118,10 @@ type Message struct {
 	EditedAt       *int64      `json:"edited_at,omitempty"`
 	Deleted        bool        `json:"deleted"`
 	Pinned         bool        `json:"pinned"`
+	HasFile        bool        `json:"has_file,omitempty"`
+	Silent         bool        `json:"-"` // Original send hint, bound to retry identity only.
+	IsSystem       bool        `json:"is_system,omitempty"`
+	SystemType     string      `json:"system_type,omitempty"`
 	ExpiresAt      *int64      `json:"expires_at,omitempty"`
 	Reactions      []Reaction  `json:"reactions,omitempty"`
 	TodoChecks     []TodoCheck `json:"todo_checks,omitempty"`
@@ -449,6 +464,38 @@ CREATE TABLE IF NOT EXISTS server_counters (
   val        INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS modules (
+  module_id     TEXT PRIMARY KEY,
+  kind          TEXT NOT NULL,
+  version       TEXT NOT NULL,
+  builtin       INTEGER NOT NULL DEFAULT 0,
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  manifest_json TEXT NOT NULL,
+  settings_json TEXT NOT NULL DEFAULT '{}',
+  installed_by  TEXT NOT NULL DEFAULT '',
+  installed_at  INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS module_kv (
+  module_id  TEXT NOT NULL REFERENCES modules(module_id) ON DELETE CASCADE,
+  scope      TEXT NOT NULL DEFAULT 'global',
+  key        TEXT NOT NULL,
+  value_json TEXT NOT NULL,
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (module_id, scope, key)
+);
+
+CREATE TABLE IF NOT EXISTS module_secrets (
+  module_id  TEXT NOT NULL REFERENCES modules(module_id) ON DELETE CASCADE,
+  key        TEXT NOT NULL,
+  value      TEXT NOT NULL,
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (module_id, key)
+);
 `
 	if _, err := s.DB.Exec(schema); err != nil {
 		return err
@@ -460,6 +507,11 @@ CREATE TABLE IF NOT EXISTS server_counters (
 	}{
 		{"messages", "channel_id", "TEXT NOT NULL DEFAULT 'general'"},
 		{"messages", "pinned", "INTEGER NOT NULL DEFAULT 0"},
+		{"messages", "has_file", "INTEGER NOT NULL DEFAULT 0"},
+		{"messages", "is_system", "INTEGER NOT NULL DEFAULT 0"},
+		{"messages", "system_type", "TEXT NOT NULL DEFAULT ''"},
+		{"messages", "send_attempt_digest", "BLOB"},
+		{"users", "permissions_json", "TEXT NOT NULL DEFAULT '{}'"},
 		{"users", "totp_secret", "TEXT NOT NULL DEFAULT ''"},
 		{"users", "totp_verified", "INTEGER NOT NULL DEFAULT 0"},
 		{"users", "totp_last_step", "INTEGER NOT NULL DEFAULT 0"},
@@ -478,6 +530,9 @@ CREATE TABLE IF NOT EXISTS server_counters (
 		{"users", "is_bot", "INTEGER NOT NULL DEFAULT 0"},
 		{"users", "pqc_kem_pubkey", "BLOB"},
 		{"channels", "allowed_users", "TEXT NOT NULL DEFAULT '[]'"},
+		{"channels", "kind", "TEXT NOT NULL DEFAULT 'text'"},
+		{"channels", "max_participants", "INTEGER NOT NULL DEFAULT 10"},
+		{"channels", "dm_peer_key", "TEXT NOT NULL DEFAULT ''"},
 		{"whiteboard_elements", "board_id", "TEXT NOT NULL DEFAULT 'default'"},
 		{"kanban_tasks", "updated_by", "TEXT NOT NULL DEFAULT ''"},
 		{"kanban_tasks", "due_at", "INTEGER"},
@@ -493,8 +548,18 @@ CREATE TABLE IF NOT EXISTS server_counters (
 			return fmt.Errorf("migrate %s.%s: %w", migration.table, migration.column, err)
 		}
 	}
-	if _, err := s.DB.Exec(`INSERT OR IGNORE INTO channels (channel_id, name, created_by, created_at) VALUES ('general', 'общий', 'system', ?)`, time.Now().Unix()); err != nil {
+	if _, err := s.DB.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_has_file_seq ON messages(has_file, seq DESC)`); err != nil {
+		return fmt.Errorf("create has_file index: %w", err)
+	}
+	now := time.Now().Unix()
+	if _, err := s.DB.Exec(`INSERT OR IGNORE INTO channels (channel_id, name, kind, max_participants, created_by, created_at) VALUES ('general', 'общий', 'text', 10, 'system', ?)`, now); err != nil {
 		return fmt.Errorf("ensure default channel: %w", err)
+	}
+	var voiceCount int
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM channels WHERE kind = 'voice'`).Scan(&voiceCount); err == nil && voiceCount == 0 {
+		if _, err := s.DB.Exec(`INSERT OR IGNORE INTO channels (channel_id, name, kind, max_participants, created_by, created_at) VALUES ('voice-general', 'Гостиная', 'voice', 10, 'system', ?)`, now); err != nil {
+			return fmt.Errorf("ensure default voice channel: %w", err)
+		}
 	}
 	return nil
 }
@@ -713,31 +778,39 @@ func (s *Store) GetUserByUsername(username string) (User, error) {
 	var u User
 	var disabled, verified, isBot int
 	err := s.DB.QueryRow(
-		`SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, sync_key, totp_secret, totp_verified, status_text, status_color, created_at, disabled, is_bot
+		`SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, sync_key, totp_secret, totp_verified, status_text, status_color, created_at, disabled, is_bot, permissions_json
 		 FROM users WHERE username = ?`, username,
-	).Scan(&u.UserID, &u.Username, &u.DisplayName, &u.Bio, &u.AvatarColor, &u.AvatarURL, &u.Role, &u.KdfSalt, &u.AuthPubkey, &u.IdentityPubkey, &u.EncKeyBundle, &u.BundleVersion, &u.SyncKey, &u.TotpSecret, &verified, &u.StatusText, &u.StatusColor, &u.CreatedAt, &disabled, &isBot)
+	).Scan(&u.UserID, &u.Username, &u.DisplayName, &u.Bio, &u.AvatarColor, &u.AvatarURL, &u.Role, &u.KdfSalt, &u.AuthPubkey, &u.IdentityPubkey, &u.EncKeyBundle, &u.BundleVersion, &u.SyncKey, &u.TotpSecret, &verified, &u.StatusText, &u.StatusColor, &u.CreatedAt, &disabled, &isBot, &u.PermissionsJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return u, ErrNotFound
 	}
 	u.TotpVerified = verified != 0
 	u.Disabled = disabled != 0
 	u.IsBot = isBot != 0
+	u.Permissions = ResolveUserPermissions(u.Role, u.PermissionsJSON)
 	return u, err
 }
 
 func (s *Store) GetUserByID(userID string) (User, error) {
+	return getUserByID(s.DB, userID)
+}
+
+func getUserByID(q interface {
+	QueryRow(query string, args ...any) *sql.Row
+}, userID string) (User, error) {
 	var u User
 	var disabled, verified, isBot int
-	err := s.DB.QueryRow(
-		`SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, sync_key, totp_secret, totp_verified, status_text, status_color, created_at, disabled, is_bot
+	err := q.QueryRow(
+		`SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, sync_key, totp_secret, totp_verified, status_text, status_color, created_at, disabled, is_bot, permissions_json
 		 FROM users WHERE user_id = ?`, userID,
-	).Scan(&u.UserID, &u.Username, &u.DisplayName, &u.Bio, &u.AvatarColor, &u.AvatarURL, &u.Role, &u.KdfSalt, &u.AuthPubkey, &u.IdentityPubkey, &u.EncKeyBundle, &u.BundleVersion, &u.SyncKey, &u.TotpSecret, &verified, &u.StatusText, &u.StatusColor, &u.CreatedAt, &disabled, &isBot)
+	).Scan(&u.UserID, &u.Username, &u.DisplayName, &u.Bio, &u.AvatarColor, &u.AvatarURL, &u.Role, &u.KdfSalt, &u.AuthPubkey, &u.IdentityPubkey, &u.EncKeyBundle, &u.BundleVersion, &u.SyncKey, &u.TotpSecret, &verified, &u.StatusText, &u.StatusColor, &u.CreatedAt, &disabled, &isBot, &u.PermissionsJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return u, ErrNotFound
 	}
 	u.TotpVerified = verified != 0
 	u.Disabled = disabled != 0
 	u.IsBot = isBot != 0
+	u.Permissions = ResolveUserPermissions(u.Role, u.PermissionsJSON)
 	return u, err
 }
 
@@ -746,10 +819,10 @@ func (s *Store) ListActiveUsers() ([]User, error) {
 }
 
 func (s *Store) ListUsers(includeDisabled bool) ([]User, error) {
-	query := `SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, status_text, status_color, created_at, disabled, is_bot
+	query := `SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, status_text, status_color, created_at, disabled, is_bot, permissions_json
 		 FROM users WHERE disabled = 0 ORDER BY created_at ASC`
 	if includeDisabled {
-		query = `SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, status_text, status_color, created_at, disabled, is_bot
+		query = `SELECT user_id, username, display_name, bio, avatar_color, avatar_url, role, kdf_salt, auth_pubkey, identity_pubkey, enc_key_bundle, bundle_version, status_text, status_color, created_at, disabled, is_bot, permissions_json
 		 FROM users ORDER BY created_at ASC`
 	}
 	rows, err := s.DB.Query(query)
@@ -761,11 +834,12 @@ func (s *Store) ListUsers(includeDisabled bool) ([]User, error) {
 	for rows.Next() {
 		var u User
 		var disabled, isBot int
-		if err := rows.Scan(&u.UserID, &u.Username, &u.DisplayName, &u.Bio, &u.AvatarColor, &u.AvatarURL, &u.Role, &u.KdfSalt, &u.AuthPubkey, &u.IdentityPubkey, &u.EncKeyBundle, &u.BundleVersion, &u.StatusText, &u.StatusColor, &u.CreatedAt, &disabled, &isBot); err != nil {
+		if err := rows.Scan(&u.UserID, &u.Username, &u.DisplayName, &u.Bio, &u.AvatarColor, &u.AvatarURL, &u.Role, &u.KdfSalt, &u.AuthPubkey, &u.IdentityPubkey, &u.EncKeyBundle, &u.BundleVersion, &u.StatusText, &u.StatusColor, &u.CreatedAt, &disabled, &isBot, &u.PermissionsJSON); err != nil {
 			return nil, err
 		}
 		u.Disabled = disabled != 0
 		u.IsBot = isBot != 0
+		u.Permissions = ResolveUserPermissions(u.Role, u.PermissionsJSON)
 		out = append(out, u)
 	}
 	return out, rows.Err()
@@ -993,6 +1067,9 @@ func (s *Store) ConsumeInvite(codeHash, usedBy string, now int64) (string, error
 	return role, tx.Commit()
 }
 
+// SaveRoomKeys persists sealed room-key records in append-only mode.
+// Existing (epoch, user_id) entries are strictly immutable and are never overwritten
+// so neither a compromised call nor a race can poison previously distributed epochs.
 func (s *Store) SaveRoomKeys(keys []RoomKey) error {
 	tx, err := s.DB.Begin()
 	if err != nil {
@@ -1003,9 +1080,7 @@ func (s *Store) SaveRoomKeys(keys []RoomKey) error {
 		_, err := tx.Exec(
 			`INSERT INTO room_keys (epoch, user_id, encrypted_room_key, granted_by, created_at)
 			 VALUES (?, ?, ?, ?, ?)
-			 ON CONFLICT(epoch, user_id) DO UPDATE SET
-			   encrypted_room_key = excluded.encrypted_room_key,
-			   granted_by = excluded.granted_by`,
+			 ON CONFLICT(epoch, user_id) DO NOTHING`,
 			k.Epoch, k.UserID, k.EncryptedRoomKey, k.GrantedBy, k.CreatedAt,
 		)
 		if err != nil {
@@ -1015,8 +1090,25 @@ func (s *Store) SaveRoomKeys(keys []RoomKey) error {
 	return tx.Commit()
 }
 
+// MaxRoomKeyEpoch returns the highest epoch recorded in room_keys or mcp_key_room_keys (0 if empty).
+func (s *Store) MaxRoomKeyEpoch() (int, error) {
+	var maxEp int
+	err := s.DB.QueryRow(
+		`SELECT MAX(ep) FROM (
+			SELECT COALESCE(MAX(epoch), 0) AS ep FROM room_keys
+			UNION ALL
+			SELECT COALESCE(MAX(epoch), 0) AS ep FROM mcp_key_room_keys
+		)`,
+	).Scan(&maxEp)
+	return maxEp, err
+}
+
 func (s *Store) GetRoomKeysForUser(userID string) ([]RoomKey, error) {
-	rows, err := s.DB.Query(
+	return getRoomKeysForUserWith(s.DB, userID)
+}
+
+func getRoomKeysForUserWith(q messageQueryExecutor, userID string) ([]RoomKey, error) {
+	rows, err := q.Query(
 		`SELECT epoch, user_id, encrypted_room_key, granted_by, created_at
 		 FROM room_keys WHERE user_id = ? ORDER BY epoch ASC`, userID,
 	)
@@ -1055,12 +1147,54 @@ func (s *Store) CreateSession(tokenHash, userID, deviceID string, expiresAt int6
 	return nil
 }
 
-func (s *Store) DeleteSessionsForDevice(userID, deviceID string) (int64, error) {
-	res, err := s.DB.Exec(`DELETE FROM sessions WHERE user_id = ? AND device_id = ?`, userID, deviceID)
+// RevokeDeviceSessionsForSession checks the initiating credential at the
+// mutation boundary. A previously admitted but revoked request cannot revoke
+// a later session of the same device.
+func (s *Store) RevokeDeviceSessionsForSession(tokenHash, userID, deviceID string, now int64) (map[string]struct{}, error) {
+	tx, err := s.DB.Begin()
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return res.RowsAffected()
+	defer tx.Rollback()
+
+	var active int
+	err = tx.QueryRow(`
+		SELECT 1 FROM sessions s
+		JOIN users u ON u.user_id = s.user_id
+		JOIN devices d ON d.device_id = s.device_id AND d.user_id = s.user_id
+		WHERE s.token_hash = ? AND s.user_id = ? AND s.device_id = ?
+		  AND s.expires_at >= ? AND u.disabled = 0 AND d.revoked = 0`,
+		tokenHash, userID, deviceID, now).Scan(&active)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(`DELETE FROM sessions WHERE user_id = ? AND device_id = ? RETURNING token_hash`, userID, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	revoked := make(map[string]struct{})
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		revoked[hash] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return revoked, nil
 }
 
 func (s *Store) ValidateSession(tokenHash string, now int64) (string, string, error) {
@@ -1110,9 +1244,37 @@ func decodeChannelAllowedUsers(raw string) ([]string, error) {
 	return users, nil
 }
 
+func normalizeChannelKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "voice":
+		return "voice"
+	case "dm":
+		return "dm"
+	default:
+		return "text"
+	}
+}
+
+func normalizeMaxParticipants(kind string, max int) int {
+	if kind == "dm" {
+		return 2
+	}
+	if max <= 0 {
+		return 10
+	}
+	if max > 10 {
+		return 10
+	}
+	if kind == "voice" && max < 2 {
+		return 2
+	}
+	return max
+}
+
 func channelAccessAllowed(queryer messageQueryExecutor, channelID, userID, role string) (bool, error) {
 	var raw sql.NullString
-	err := queryer.QueryRow(`SELECT allowed_users FROM channels WHERE channel_id = ?`, channelID).Scan(&raw)
+	var kind string
+	err := queryer.QueryRow(`SELECT allowed_users, COALESCE(kind, 'text') FROM channels WHERE channel_id = ?`, channelID).Scan(&raw, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, ErrNotFound
 	}
@@ -1126,6 +1288,15 @@ func channelAccessAllowed(queryer messageQueryExecutor, channelID, userID, role 
 	if err != nil {
 		return false, err
 	}
+	// Private DMs are strictly restricted to their two participants (never visible to third-party admins).
+	if kind == "dm" {
+		for _, allowedUserID := range allowedUsers {
+			if allowedUserID == userID {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
 	if role == "admin" || len(allowedUsers) == 0 {
 		return true, nil
 	}
@@ -1137,7 +1308,63 @@ func channelAccessAllowed(queryer messageQueryExecutor, channelID, userID, role 
 	return false, nil
 }
 
-func (s *Store) InsertMessageForUser(m Message, role string) (seq int64, inserted bool, err error) {
+// sessionMessageAuthority resolves the current actor role and expiry in the
+// same transaction as the message ACL and mutation. No cached role can
+// authorize a session-bound write.
+func sessionMessageAuthority(tx *sql.Tx, hash, userID, deviceID string) (string, int64, error) {
+	var role string
+	var expiresAt int64
+	err := tx.QueryRow(`
+		SELECT u.role, s.expires_at FROM sessions s
+		JOIN users u ON u.user_id = s.user_id
+		JOIN devices d ON d.device_id = s.device_id AND d.user_id = s.user_id
+		WHERE s.token_hash = ? AND s.user_id = ? AND s.device_id = ?
+		  AND u.disabled = 0 AND d.revoked = 0`,
+		hash, userID, deviceID).Scan(&role, &expiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, ErrSessionAuthorityDenied
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	if expiresAt <= time.Now().Unix() {
+		return "", 0, ErrSessionAuthorityDenied
+	}
+	return role, expiresAt, nil
+}
+
+// InsertMessageForSession requires a current persisted user session. Keep
+// InsertMessageForUser for existing non-session callers (including MCP).
+func (s *Store) InsertMessageForSession(m Message, sessionHash string) (int64, bool, error) {
+	if sessionHash == "" {
+		return 0, false, ErrSessionAuthorityDenied
+	}
+	return s.insertMessageForUser(m, "", sessionHash, "", "", nil)
+}
+
+func (s *Store) InsertMessageForUser(m Message, role string) (int64, bool, error) {
+	return s.insertMessageForUser(m, role, "", "", "", nil)
+}
+
+// InsertMessageForMCPUserKey binds a personal MCP credential to the same
+// transaction as channel access, insertion and exact retry resolution.
+func (s *Store) InsertMessageForMCPUserKey(m Message, role, keyID, keyHash string) (int64, bool, error) {
+	if keyID == "" || keyHash == "" {
+		return 0, false, ErrMCPAuthorityDenied
+	}
+	return s.insertMessageForUser(m, role, "", keyID, keyHash, nil)
+}
+
+// InsertMessageForMCPBotKey validates both the initiating credential and
+// the delegated bot in the message transaction.
+func (s *Store) InsertMessageForMCPBotKey(m Message, authority MCPBotSendAuthority) (int64, bool, error) {
+	if authority.KeyID == "" || authority.KeyHash == "" || authority.TargetBotID == "" {
+		return 0, false, ErrMCPAuthorityDenied
+	}
+	return s.insertMessageForUser(m, "bot", "", "", "", &authority)
+}
+
+func (s *Store) insertMessageForUser(m Message, role, sessionHash, keyID, keyHash string, botAuthority *MCPBotSendAuthority) (seq int64, inserted bool, err error) {
 	if m.ChannelID == "" {
 		m.ChannelID = "general"
 	}
@@ -1147,6 +1374,26 @@ func (s *Store) InsertMessageForUser(m Message, role string) (seq int64, inserte
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var expiresAt int64
+	if sessionHash != "" {
+		role, expiresAt, err = sessionMessageAuthority(tx, sessionHash, m.SenderUserID, m.SenderDeviceID)
+		if err != nil {
+			return 0, false, err
+		}
+	}
+	var keyExpiry *int64
+	if keyID != "" {
+		keyExpiry, err = mcpUserChatAuthority(tx, m.SenderUserID, m.SenderDeviceID, m.ChannelID, role, keyID, keyHash, "chat:write")
+		if err != nil {
+			return 0, false, err
+		}
+	}
+	if botAuthority != nil {
+		keyExpiry, err = mcpBotChatAuthority(tx, m.SenderUserID, m.SenderDeviceID, m.ChannelID, *botAuthority, "chat:write")
+		if err != nil {
+			return 0, false, err
+		}
+	}
 	allowed, err := channelAccessAllowed(tx, m.ChannelID, m.SenderUserID, role)
 	if err != nil {
 		return 0, false, err
@@ -1158,7 +1405,18 @@ func (s *Store) InsertMessageForUser(m Message, role string) (seq int64, inserte
 	if err != nil {
 		return 0, false, err
 	}
+	if sessionHash != "" && expiresAt <= time.Now().Unix() {
+		return 0, false, ErrSessionAuthorityDenied
+	}
+	if keyExpiry != nil && *keyExpiry <= time.Now().Unix() {
+		return 0, false, ErrMCPAuthorityDenied
+	}
 	if err := tx.Commit(); err != nil {
+		// A credential-bound caller must reauthorize in a fresh transaction
+		// before resolving an ambiguous commit through an exact retry.
+		if sessionHash != "" || keyID != "" || botAuthority != nil {
+			return 0, false, err
+		}
 		existingSeq, found, lookupErr := s.findExactMessageRetry(m)
 		if lookupErr != nil {
 			return 0, false, errors.Join(err, lookupErr)
@@ -1171,14 +1429,120 @@ func (s *Store) InsertMessageForUser(m Message, role string) (seq int64, inserte
 	return seq, inserted, nil
 }
 
+// InsertSystemMessageForUser inserts an immutable system notification (e.g. call_ended)
+// with an empty SenderUserID after verifying the triggering actor is a participant in the target DM channel.
+func (s *Store) InsertSystemMessageForUser(actorUserID, role string, m Message) (int64, bool, error) {
+	return s.insertSystemMessageForUser(actorUserID, role, "", m)
+}
+
+// InsertSystemMessageForSession checks the triggering actor, not the empty
+// persisted sender of a system notification.
+func (s *Store) InsertSystemMessageForSession(actorUserID, sessionHash string, m Message) (int64, bool, error) {
+	if sessionHash == "" {
+		return 0, false, ErrSessionAuthorityDenied
+	}
+	return s.insertSystemMessageForUser(actorUserID, "", sessionHash, m)
+}
+
+func (s *Store) insertSystemMessageForUser(actorUserID, role, sessionHash string, m Message) (seq int64, inserted bool, err error) {
+	if m.ChannelID == "" || m.SystemType != "call_ended" {
+		return 0, false, ErrConflict
+	}
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var expiresAt int64
+	if sessionHash != "" {
+		role, expiresAt, err = sessionMessageAuthority(tx, sessionHash, actorUserID, m.SenderDeviceID)
+		if err != nil {
+			return 0, false, err
+		}
+	}
+	var kind string
+	if err := tx.QueryRow(`SELECT kind FROM channels WHERE channel_id = ?`, m.ChannelID).Scan(&kind); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, false, ErrNotFound
+		}
+		return 0, false, err
+	}
+	if kind != "dm" {
+		return 0, false, ErrChannelAccessDenied
+	}
+	allowed, err := channelAccessAllowed(tx, m.ChannelID, actorUserID, role)
+	if err != nil {
+		return 0, false, err
+	}
+	if !allowed {
+		return 0, false, ErrChannelAccessDenied
+	}
+	m.SenderUserID = ""
+	m.IsSystem = true
+	m.HasFile = false
+	m.ExpiresAt = nil
+	seq, inserted, err = insertMessageWith(tx, m)
+	if err != nil {
+		return 0, false, err
+	}
+	if sessionHash != "" && expiresAt <= time.Now().Unix() {
+		return 0, false, ErrSessionAuthorityDenied
+	}
+	if err := tx.Commit(); err != nil {
+		// A session-bound caller must reauthorize in a fresh transaction
+		// before resolving an ambiguous commit through an exact retry.
+		if sessionHash != "" {
+			return 0, false, err
+		}
+		existingSeq, found, lookupErr := s.findExactMessageRetry(m)
+		if lookupErr != nil {
+			return 0, false, errors.Join(err, lookupErr)
+		}
+		if found {
+			return existingSeq, false, nil
+		}
+		return 0, false, err
+	}
+	return seq, inserted, nil
+}
+
+// messageAttemptDigestV1 binds the original wire attempt without retaining
+// a second copy of its ciphertext. Length-framed fields are unambiguous,
+// including arbitrary byte strings. Do not change this encoding in place.
+func messageAttemptDigestV1(m Message) []byte {
+	h := sha256.New()
+	expiry := ""
+	if m.ExpiresAt != nil {
+		expiry = fmt.Sprint(*m.ExpiresAt)
+	}
+	for _, field := range []string{
+		"hypercord/message-send/v1", m.MessageID, m.ChannelID,
+		m.SenderUserID, m.SenderDeviceID, fmt.Sprint(m.KeyEpoch),
+		m.Ciphertext, m.Nonce, expiry, fmt.Sprint(m.HasFile),
+		fmt.Sprint(m.IsSystem), m.SystemType, fmt.Sprint(m.Silent),
+	} {
+		_, _ = fmt.Fprintf(h, "%d:%s", len(field), field)
+	}
+	return h.Sum(nil)
+}
+
 func insertMessageWith(queryer messageQueryExecutor, m Message) (seq int64, inserted bool, err error) {
 	if m.ChannelID == "" {
 		m.ChannelID = "general"
 	}
+	hasFileInt := 0
+	if m.HasFile {
+		hasFileInt = 1
+	}
+	isSystemInt := 0
+	if m.IsSystem {
+		isSystemInt = 1
+	}
 	res, insertErr := queryer.Exec(
-		`INSERT INTO messages (message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, deleted, pinned, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
-		m.MessageID, m.ChannelID, m.SenderUserID, m.SenderDeviceID, m.KeyEpoch, m.Ciphertext, m.Nonce, m.CreatedAt, m.ExpiresAt,
+		`INSERT INTO messages (message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, deleted, pinned, has_file, is_system, system_type, expires_at, send_attempt_digest)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)`,
+		m.MessageID, m.ChannelID, m.SenderUserID, m.SenderDeviceID, m.KeyEpoch, m.Ciphertext, m.Nonce, m.CreatedAt, hasFileInt, isSystemInt, m.SystemType, m.ExpiresAt, messageAttemptDigestV1(m),
 	)
 	if insertErr == nil {
 		seq, insertErr = res.LastInsertId()
@@ -1210,12 +1574,18 @@ func findExactMessageRetryWith(queryer messageQueryExecutor, m Message) (int64, 
 		ciphertext   string
 		nonce        string
 		deleted      int
+		hasFile      bool
+		isSystem     bool
+		systemType   string
 		expiresAt    sql.NullInt64
+		editedAt     sql.NullInt64
+		digest       []byte
+		hasDigest    bool
 	)
 	err := queryer.QueryRow(
-		`SELECT seq, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, deleted, expires_at
+		`SELECT seq, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, deleted, has_file, is_system, system_type, expires_at, edited_at, send_attempt_digest, send_attempt_digest IS NOT NULL
 		 FROM messages WHERE message_id = ?`, m.MessageID,
-	).Scan(&seq, &channelID, &senderUserID, &senderDevice, &keyEpoch, &ciphertext, &nonce, &deleted, &expiresAt)
+	).Scan(&seq, &channelID, &senderUserID, &senderDevice, &keyEpoch, &ciphertext, &nonce, &deleted, &hasFile, &isSystem, &systemType, &expiresAt, &editedAt, &digest, &hasDigest)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -1228,15 +1598,24 @@ func findExactMessageRetryWith(queryer messageQueryExecutor, m Message) (int64, 
 		expectedExpiry = sql.NullInt64{Int64: *m.ExpiresAt, Valid: true}
 	}
 	if deleted != 0 || channelID != m.ChannelID || senderUserID != m.SenderUserID ||
-		senderDevice != m.SenderDeviceID || keyEpoch != m.KeyEpoch ||
-		ciphertext != m.Ciphertext || nonce != m.Nonce || expiresAt != expectedExpiry {
+		senderDevice != m.SenderDeviceID || keyEpoch != m.KeyEpoch || expiresAt != expectedExpiry ||
+		hasFile != m.HasFile || isSystem != m.IsSystem || systemType != m.SystemType {
+		return 0, true, ErrConflict
+	}
+	if hasDigest {
+		if !bytes.Equal(digest, messageAttemptDigestV1(m)) {
+			return 0, true, ErrConflict
+		}
+	} else if editedAt.Valid || ciphertext != m.Ciphertext || nonce != m.Nonce {
+		// Pre-migration edits destroyed the original attempt. Never infer
+		// its identity from the edited representation or backfill a digest.
 		return 0, true, ErrConflict
 	}
 	return seq, true, nil
 }
 
 func listChannelsWith(queryer messageQueryExecutor) ([]Channel, error) {
-	rows, err := queryer.Query(`SELECT channel_id, name, created_by, created_at, allowed_users FROM channels ORDER BY created_at ASC`)
+	rows, err := queryer.Query(`SELECT channel_id, name, COALESCE(kind, 'text'), COALESCE(max_participants, 10), COALESCE(dm_peer_key, ''), created_by, created_at, allowed_users FROM channels ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1245,9 +1624,11 @@ func listChannelsWith(queryer messageQueryExecutor) ([]Channel, error) {
 	for rows.Next() {
 		var c Channel
 		var allowedRaw string
-		if err := rows.Scan(&c.ChannelID, &c.Name, &c.CreatedBy, &c.CreatedAt, &allowedRaw); err != nil {
+		if err := rows.Scan(&c.ChannelID, &c.Name, &c.Kind, &c.MaxParticipants, &c.DMPeerKey, &c.CreatedBy, &c.CreatedAt, &allowedRaw); err != nil {
 			return nil, err
 		}
+		c.Kind = normalizeChannelKind(c.Kind)
+		c.MaxParticipants = normalizeMaxParticipants(c.Kind, c.MaxParticipants)
 		c.AllowedUsers, err = decodeChannelAllowedUsers(allowedRaw)
 		if err != nil {
 			return nil, fmt.Errorf("channel %s: %w", c.ChannelID, err)
@@ -1337,6 +1718,265 @@ func (s *Store) GetChannelAllowedUsers(channelID string) ([]string, error) {
 	return decodeChannelAllowedUsers(raw)
 }
 
+// CanChannelRecipientReceive resolves the active recipient and channel ACL in
+// one snapshot immediately before a queued channel event is sent. Session
+// recipients also require the current device-bound session.
+func (s *Store) CanChannelRecipientReceive(channelID, userID, deviceID, sessionHash string) (bool, error) {
+	return s.canQueuedRecipientReceive(channelID, userID, deviceID, sessionHash, queuedChannelRecipient)
+}
+
+// CanAdminRecipientReceive requires a current active admin and, when bound,
+// its current device session. It does not interpret any channel identifier.
+func (s *Store) CanAdminRecipientReceive(userID, deviceID, sessionHash string) (bool, error) {
+	return s.canQueuedRecipientReceive("", userID, deviceID, sessionHash, queuedAdminRecipient)
+}
+
+// CanDirectRecipientReceive requires the current active recipient and, when
+// session-bound, the exact current device session. It does not grant resource
+// access or call membership; those remain separate authorization decisions.
+func (s *Store) CanDirectRecipientReceive(userID, deviceID, sessionHash string) (bool, error) {
+	return s.canQueuedRecipientReceive("", userID, deviceID, sessionHash, queuedDirectRecipient)
+}
+
+// CanVoiceRecipientReceive checks the current voice permission, voice channel
+// and ACL together with the active recipient/session in one Store snapshot.
+// Live room membership is owned separately by the Hub.
+func (s *Store) CanVoiceRecipientReceive(channelID, userID, deviceID, sessionHash string) (bool, error) {
+	return s.canQueuedRecipientReceive(channelID, userID, deviceID, sessionHash, queuedVoiceRecipient)
+}
+
+// VoicePrincipal contains server-captured identity and session binding.
+type VoicePrincipal struct {
+	UserID, DeviceID, SessionHash string
+}
+
+// CanVoiceKeyReceive checks both endpoints of a queued voice key packet in
+// one persisted snapshot. Live membership is checked separately by the Hub.
+func (s *Store) CanVoiceKeyReceive(channelID string, recipient, source VoicePrincipal) (bool, error) {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, principal := range []VoicePrincipal{recipient, source} {
+		allowed, err := canQueuedRecipientReceiveTx(tx, channelID, principal.UserID, principal.DeviceID, principal.SessionHash, queuedVoiceRecipient)
+		if err != nil || !allowed {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// FilterVoiceSnapshotChannels intersects the captured room IDs with current
+// roster visibility in one Store snapshot. Visibility does not require the
+// permission to join a voice call.
+func (s *Store) FilterVoiceSnapshotChannels(channelIDs []string, userID, deviceID, sessionHash string) (map[string]bool, error) {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var role string
+	var expiresAt int64
+	if sessionHash != "" {
+		role, expiresAt, err = sessionMessageAuthority(tx, sessionHash, userID, deviceID)
+	} else {
+		err = tx.QueryRow("SELECT role FROM users WHERE user_id = ? AND disabled = 0", userID).Scan(&role)
+	}
+	if err != nil {
+		return nil, err
+	}
+	visible := make(map[string]bool, len(channelIDs))
+	for _, channelID := range channelIDs {
+		var kind string
+		err := tx.QueryRow("SELECT kind FROM channels WHERE channel_id = ?", channelID).Scan(&kind)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if kind != "voice" {
+			continue
+		}
+		allowed, err := channelAccessAllowed(tx, channelID, userID, role)
+		if errors.Is(err, ErrInvalidChannelAccessList) || errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if allowed {
+			visible[channelID] = true
+		}
+	}
+	if sessionHash != "" && expiresAt <= time.Now().Unix() {
+		return nil, ErrSessionAuthorityDenied
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return visible, nil
+}
+
+// CanSFURecipientReceive preserves non-DM SFU room eligibility while checking
+// the current active recipient/session, voice permission and channel ACL.
+func (s *Store) CanSFURecipientReceive(channelID, userID, deviceID, sessionHash string) (bool, error) {
+	return s.canQueuedRecipientReceive(channelID, userID, deviceID, sessionHash, queuedSFURecipient)
+}
+
+// AuthorizeSFURoom returns admission parameters only from the same
+// persisted snapshot that authorized the session, permission and ACL.
+// It does not hold a database transaction across WebRTC operations.
+func (s *Store) AuthorizeSFURoom(channelID, userID, deviceID, sessionHash string) (Channel, bool, error) {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return Channel{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return authorizeSFURoomTx(tx, channelID, userID, deviceID, sessionHash)
+}
+
+func authorizeSFURoomTx(tx *sql.Tx, channelID, userID, deviceID, sessionHash string) (Channel, bool, error) {
+	allowed, err := canQueuedRecipientReceiveTx(tx, channelID, userID, deviceID, sessionHash, queuedSFURecipient)
+	if err != nil || !allowed {
+		return Channel{}, false, err
+	}
+	ch, err := getChannelWith(tx, channelID)
+	if err != nil {
+		return Channel{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Channel{}, false, err
+	}
+	return ch, true, nil
+}
+
+// WithSFURoomAuthority reserves this Store's sole database connection across
+// authorization and a short in-memory registry operation. Commit the read
+// transaction before invoking fn so a failed commit cannot publish a peer.
+// Other operations through this Store cannot interleave; this is not a lock
+// against external database writers. fn must not access the Store, perform
+// network I/O or invoke external callbacks, and must complete synchronously.
+func (s *Store) WithSFURoomAuthority(channelID, userID, deviceID, sessionHash string, fn func(Channel) bool) (bool, error) {
+	if fn == nil || s.DB.Stats().MaxOpenConnections != 1 {
+		return false, ErrSessionAuthorityDenied
+	}
+	ctx := context.Background()
+	conn, err := s.DB.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	ch, allowed, err := authorizeSFURoomTx(tx, channelID, userID, deviceID, sessionHash)
+	if err != nil || !allowed {
+		return false, err
+	}
+	return fn(ch), nil
+}
+
+// SFUPrincipal contains server-captured identity and session binding.
+type SFUPrincipal struct {
+	UserID, DeviceID, SessionHash string
+}
+
+// CanSFUTrackMetadataReceive authorizes both the subscriber and the original
+// publisher in the same persisted snapshot. No token is taken from the wire.
+func (s *Store) CanSFUTrackMetadataReceive(channelID string, recipient, source SFUPrincipal) (bool, error) {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, principal := range []SFUPrincipal{recipient, source} {
+		allowed, err := canQueuedRecipientReceiveTx(tx, channelID, principal.UserID, principal.DeviceID, principal.SessionHash, queuedSFURecipient)
+		if err != nil || !allowed {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+type queuedRecipientAudience uint8
+
+const (
+	queuedChannelRecipient queuedRecipientAudience = iota + 1
+	queuedAdminRecipient
+	queuedDirectRecipient
+	queuedVoiceRecipient
+	queuedSFURecipient
+)
+
+func (s *Store) canQueuedRecipientReceive(channelID, userID, deviceID, sessionHash string, audience queuedRecipientAudience) (bool, error) {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	allowed, err := canQueuedRecipientReceiveTx(tx, channelID, userID, deviceID, sessionHash, audience)
+	if err != nil || !allowed {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func canQueuedRecipientReceiveTx(tx *sql.Tx, channelID, userID, deviceID, sessionHash string, audience queuedRecipientAudience) (bool, error) {
+	var err error
+	var role string
+	var expiresAt int64
+	if sessionHash != "" {
+		role, expiresAt, err = sessionMessageAuthority(tx, sessionHash, userID, deviceID)
+	} else {
+		err = tx.QueryRow("SELECT role FROM users WHERE user_id = ? AND disabled = 0", userID).Scan(&role)
+	}
+	if err != nil {
+		return false, err
+	}
+	var allowed bool
+	switch audience {
+	case queuedChannelRecipient:
+		allowed, err = channelAccessAllowed(tx, channelID, userID, role)
+	case queuedAdminRecipient:
+		allowed = role == "admin"
+	case queuedDirectRecipient:
+		allowed = true // The addressed recipient passed the identity check above.
+	case queuedVoiceRecipient, queuedSFURecipient:
+		var kind, permissions string
+		err = tx.QueryRow("SELECT kind FROM channels WHERE channel_id = ?", channelID).Scan(&kind)
+		if err != nil ||
+			(audience == queuedVoiceRecipient && kind != "voice") ||
+			(audience == queuedSFURecipient && normalizeChannelKind(kind) == "dm") {
+			return false, err
+		}
+		err = tx.QueryRow("SELECT permissions_json FROM users WHERE user_id = ?", userID).Scan(&permissions)
+		if err != nil || !ResolveUserPermissions(role, permissions).CanUseVoice {
+			return false, err
+		}
+		allowed, err = channelAccessAllowed(tx, channelID, userID, role)
+	}
+	if err != nil || !allowed {
+		return false, err
+	}
+	if sessionHash != "" && expiresAt <= time.Now().Unix() {
+		return false, ErrSessionAuthorityDenied
+	}
+	return true, nil
+}
+
 func (s *Store) CanUserAccessChannel(channelID, userID, role string) (bool, error) {
 	return channelAccessAllowed(s.DB, channelID, userID, role)
 }
@@ -1364,6 +2004,15 @@ func listAccessibleChannelsWith(queryer messageQueryExecutor, userID, role strin
 	}
 	out := make([]Channel, 0, len(channels))
 	for _, channel := range channels {
+		if channel.Kind == "dm" {
+			for _, allowedUserID := range channel.AllowedUsers {
+				if allowedUserID == userID {
+					out = append(out, channel)
+					break
+				}
+			}
+			continue
+		}
 		if role == "admin" || len(channel.AllowedUsers) == 0 {
 			out = append(out, channel)
 			continue
@@ -1400,13 +2049,17 @@ func (s *Store) GetMessageChannelID(messageID string) (string, error) {
 }
 
 func (s *Store) GetMessageByID(messageID string) (Message, error) {
+	return getMessageByIDWith(s.DB, messageID)
+}
+
+func getMessageByIDWith(queryer messageQueryExecutor, messageID string) (Message, error) {
 	var m Message
 	var edited, exp sql.NullInt64
-	var deleted, pinned int
-	err := s.DB.QueryRow(
-		`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, expires_at
+	var deleted, pinned, isSystem int
+	err := queryer.QueryRow(
+		`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, is_system, system_type, expires_at
 		 FROM messages WHERE message_id = ?`, messageID,
-	).Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &edited, &deleted, &pinned, &exp)
+	).Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &edited, &deleted, &pinned, &isSystem, &m.SystemType, &exp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, ErrNotFound
 	}
@@ -1423,19 +2076,84 @@ func (s *Store) GetMessageByID(messageID string) (Message, error) {
 	}
 	m.Deleted = deleted != 0
 	m.Pinned = pinned != 0
+	m.IsSystem = isSystem != 0
 	return m, nil
+}
+
+// GetMessageForMCPKey binds the envelope to its canonical channel and
+// current read grant within one SQLite snapshot. No envelope is returned
+// on denial or a transaction failure.
+func (s *Store) GetMessageForMCPKey(messageID, userID, role string, authority MCPMessageAuthority, admittedChannels map[string]struct{}) (Message, error) {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return Message{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var channelID string
+	err = tx.QueryRow("SELECT channel_id FROM messages WHERE message_id = ?", messageID).Scan(&channelID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Message{}, ErrChannelAccessDenied
+	}
+	if err != nil {
+		return Message{}, err
+	}
+	// The admitted grant may narrow current authority, never widen it.
+	if admittedChannels != nil {
+		if _, ok := admittedChannels[channelID]; !ok {
+			return Message{}, ErrChannelAccessDenied
+		}
+	}
+	expiry, err := mcpMessageAuthorityForScope(tx, userID, role, channelID, authority, "chat:read")
+	if err != nil {
+		return Message{}, err
+	}
+	allowed, err := channelAccessAllowed(tx, channelID, userID, role)
+	if errors.Is(err, ErrNotFound) || (err == nil && !allowed) {
+		return Message{}, ErrChannelAccessDenied
+	}
+	if err != nil {
+		return Message{}, err
+	}
+	msg, err := getMessageByIDWith(tx, messageID)
+	if err != nil {
+		return Message{}, err
+	}
+	if expiry != nil && *expiry <= time.Now().Unix() {
+		return Message{}, ErrMCPAuthorityDenied
+	}
+	if err := tx.Commit(); err != nil {
+		return Message{}, err
+	}
+	return msg, nil
 }
 
 // withMessageChannelAccess serializes the ACL check and a message mutation in
 // one SQLite transaction. A concurrent ACL update cannot slip between the check
 // and the write and commit an operation using a stale membership snapshot.
 func (s *Store) withMessageChannelAccess(messageID, userID, role string, mutate func(*sql.Tx) error) error {
+	return s.withMessageMutationAuthority(messageID, userID, role, "", "", nil, mutate)
+}
+
+// withMessageMutationAuthority checks a bound session before the existing ACL
+// and operation-specific authorization in the same mutation transaction.
+func (s *Store) withMessageMutationAuthority(messageID, userID, role, deviceID, sessionHash string, mcpAuthority *MCPMessageAuthority, mutate func(*sql.Tx) error) error {
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var expiresAt int64
+	if sessionHash != "" {
+		var currentRole string
+		currentRole, expiresAt, err = sessionMessageAuthority(tx, sessionHash, userID, deviceID)
+		if err != nil {
+			return err
+		}
+		if currentRole != role {
+			return ErrChannelAccessDenied
+		}
+	}
 	var channelID string
 	err = tx.QueryRow(`SELECT channel_id FROM messages WHERE message_id = ?`, messageID).Scan(&channelID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1443,6 +2161,13 @@ func (s *Store) withMessageChannelAccess(messageID, userID, role string, mutate 
 	}
 	if err != nil {
 		return err
+	}
+	var keyExpiry *int64
+	if mcpAuthority != nil {
+		keyExpiry, err = mcpMessageMutationAuthority(tx, userID, role, channelID, *mcpAuthority)
+		if err != nil {
+			return err
+		}
 	}
 	allowed, err := channelAccessAllowed(tx, channelID, userID, role)
 	if err != nil {
@@ -1454,16 +2179,56 @@ func (s *Store) withMessageChannelAccess(messageID, userID, role string, mutate 
 	if err := mutate(tx); err != nil {
 		return err
 	}
+	if sessionHash != "" && expiresAt <= time.Now().Unix() {
+		return ErrSessionAuthorityDenied
+	}
+	if keyExpiry != nil && *keyExpiry <= time.Now().Unix() {
+		return ErrMCPAuthorityDenied
+	}
 	return tx.Commit()
 }
 
 func (s *Store) PinMessageForUser(messageID, userID, role string, pinned bool) error {
-	return s.withMessageChannelAccess(messageID, userID, role, func(tx *sql.Tx) error {
+	return s.pinMessageForUser(messageID, userID, role, "", "", nil, pinned)
+}
+
+// PinMessageForSession requires a current bound session for both pin and
+// unpin, in addition to the persisted channel and pin permission checks.
+func (s *Store) PinMessageForSession(messageID, userID, role, deviceID, sessionHash string, pinned bool) error {
+	if sessionHash == "" {
+		return ErrSessionAuthorityDenied
+	}
+	return s.pinMessageForUser(messageID, userID, role, deviceID, sessionHash, nil, pinned)
+}
+
+// PinMessageForMCPKey binds both pin directions to the current stored
+// credential and the existing persisted pin permission.
+func (s *Store) PinMessageForMCPKey(messageID, userID, role string, authority MCPMessageAuthority, pinned bool) error {
+	return s.pinMessageForUser(messageID, userID, role, "", "", &authority, pinned)
+}
+
+func (s *Store) pinMessageForUser(messageID, userID, role, deviceID, sessionHash string, mcpAuthority *MCPMessageAuthority, pinned bool) error {
+	return s.withMessageMutationAuthority(messageID, userID, role, deviceID, sessionHash, mcpAuthority, func(tx *sql.Tx) error {
+		// The channel ACL above used the caller's role snapshot. Require that
+		// snapshot to still match the active principal before mutating, and
+		// resolve the pin permission within this same transaction.
+		var currentRole, permissionsJSON string
+		var disabled int
+		err := tx.QueryRow(`SELECT role, permissions_json, disabled FROM users WHERE user_id = ?`, userID).Scan(&currentRole, &permissionsJSON, &disabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrChannelAccessDenied
+		}
+		if err != nil {
+			return err
+		}
+		if disabled != 0 || currentRole != role || !ResolveUserPermissions(currentRole, permissionsJSON).CanPinMessages {
+			return ErrChannelAccessDenied
+		}
 		value := 0
 		if pinned {
 			value = 1
 		}
-		res, err := tx.Exec(`UPDATE messages SET pinned = ? WHERE message_id = ? AND deleted = 0`, value, messageID)
+		res, err := tx.Exec(`UPDATE messages SET pinned = ? WHERE message_id = ? AND deleted = 0 AND is_system = 0`, value, messageID)
 		if err != nil {
 			return err
 		}
@@ -1479,9 +2244,41 @@ func (s *Store) PinMessageForUser(messageID, userID, role string, pinned bool) e
 }
 
 func (s *Store) EditMessageForUser(messageID, senderUserID, role, ciphertext, nonce string, editedAt int64) error {
-	return s.withMessageChannelAccess(messageID, senderUserID, role, func(tx *sql.Tx) error {
+	return s.editMessageForUser(messageID, senderUserID, role, "", "", nil, ciphertext, nonce, editedAt)
+}
+
+// EditMessageForSession preserves owner-only edits and checks the requesting
+// session (which may belong to a different device of the same owner).
+func (s *Store) EditMessageForSession(messageID, senderUserID, role, deviceID, sessionHash, ciphertext, nonce string, editedAt int64) error {
+	if sessionHash == "" {
+		return ErrSessionAuthorityDenied
+	}
+	return s.editMessageForUser(messageID, senderUserID, role, deviceID, sessionHash, nil, ciphertext, nonce, editedAt)
+}
+
+// EditMessageForMCPKey binds the current credential to the owner-only edit.
+func (s *Store) EditMessageForMCPKey(messageID, senderUserID, role string, authority MCPMessageAuthority, ciphertext, nonce string, editedAt int64) error {
+	return s.editMessageForUser(messageID, senderUserID, role, "", "", &authority, ciphertext, nonce, editedAt)
+}
+
+func (s *Store) editMessageForUser(messageID, senderUserID, role, deviceID, sessionHash string, mcpAuthority *MCPMessageAuthority, ciphertext, nonce string, editedAt int64) error {
+	return s.withMessageMutationAuthority(messageID, senderUserID, role, deviceID, sessionHash, mcpAuthority, func(tx *sql.Tx) error {
+		// Reject stale authority and resolve the edit grant in the same
+		// transaction as the channel ACL and owner-bound mutation.
+		var currentRole, permissionsJSON string
+		var disabled int
+		err := tx.QueryRow(`SELECT role, permissions_json, disabled FROM users WHERE user_id = ?`, senderUserID).Scan(&currentRole, &permissionsJSON, &disabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrChannelAccessDenied
+		}
+		if err != nil {
+			return err
+		}
+		if disabled != 0 || currentRole != role || !ResolveUserPermissions(currentRole, permissionsJSON).CanEditOwnMessages {
+			return ErrChannelAccessDenied
+		}
 		res, err := tx.Exec(
-			`UPDATE messages SET ciphertext = ?, nonce = ?, edited_at = ? WHERE message_id = ? AND sender_user_id = ? AND deleted = 0`,
+			`UPDATE messages SET ciphertext = ?, nonce = ?, edited_at = ? WHERE message_id = ? AND sender_user_id = ? AND deleted = 0 AND is_system = 0`,
 			ciphertext, nonce, editedAt, messageID, senderUserID,
 		)
 		if err != nil {
@@ -1499,12 +2296,69 @@ func (s *Store) EditMessageForUser(messageID, senderUserID, role, ciphertext, no
 }
 
 func (s *Store) DeleteMessageForUser(messageID, requesterUserID, role string) error {
-	return s.withMessageChannelAccess(messageID, requesterUserID, role, func(tx *sql.Tx) error {
-		query := `UPDATE messages SET ciphertext = '', nonce = '', deleted = 1 WHERE message_id = ? AND sender_user_id = ?`
-		args := []any{messageID, requesterUserID}
-		if role == "admin" {
-			query = `UPDATE messages SET ciphertext = '', nonce = '', deleted = 1 WHERE message_id = ?`
-			args = []any{messageID}
+	// This entry point has no caller permission snapshot. The persisted
+	// permissions checked inside the transaction remain the authority.
+	return s.DeleteMessageWithPerm(messageID, requesterUserID, role, true, true)
+}
+
+func (s *Store) DeleteMessageWithPerm(messageID, requesterUserID, role string, canDeleteOwn, canDeleteAny bool) error {
+	return s.deleteMessageWithPerm(messageID, requesterUserID, role, "", "", nil, canDeleteOwn, canDeleteAny)
+}
+
+// DeleteMessageForSession requires a current bound session in addition to
+// the existing owner/other permission snapshot and persisted channel policy.
+func (s *Store) DeleteMessageForSession(messageID, requesterUserID, role, deviceID, sessionHash string, canDeleteOwn, canDeleteAny bool) error {
+	if sessionHash == "" {
+		return ErrSessionAuthorityDenied
+	}
+	return s.deleteMessageWithPerm(messageID, requesterUserID, role, deviceID, sessionHash, nil, canDeleteOwn, canDeleteAny)
+}
+
+// DeleteMessageForMCPKey requires current credential authority as well as
+// the distinct persisted own-message and other-message deletion grants.
+func (s *Store) DeleteMessageForMCPKey(messageID, requesterUserID, role string, authority MCPMessageAuthority) error {
+	return s.DeleteMessageForMCPKeyWithPerm(messageID, requesterUserID, role, authority, true, true)
+}
+
+// DeleteMessageForMCPKeyWithPerm additionally intersects captured deletion
+// permissions with the current persisted grants; it never expands a snapshot.
+func (s *Store) DeleteMessageForMCPKeyWithPerm(messageID, requesterUserID, role string, authority MCPMessageAuthority, canDeleteOwn, canDeleteAny bool) error {
+	return s.deleteMessageWithPerm(messageID, requesterUserID, role, "", "", &authority, canDeleteOwn, canDeleteAny)
+}
+
+func (s *Store) deleteMessageWithPerm(messageID, requesterUserID, role, deviceID, sessionHash string, mcpAuthority *MCPMessageAuthority, canDeleteOwn, canDeleteAny bool) error {
+	if !canDeleteOwn && !canDeleteAny {
+		return ErrChannelAccessDenied
+	}
+	return s.withMessageMutationAuthority(messageID, requesterUserID, role, deviceID, sessionHash, mcpAuthority, func(tx *sql.Tx) error {
+		var currentRole, permissionsJSON string
+		var disabled int
+		err := tx.QueryRow(`SELECT role, permissions_json, disabled FROM users WHERE user_id = ?`, requesterUserID).Scan(&currentRole, &permissionsJSON, &disabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrChannelAccessDenied
+		}
+		if err != nil {
+			return err
+		}
+		if disabled != 0 || currentRole != role {
+			return ErrChannelAccessDenied
+		}
+		// Intersect the caller snapshot with current permissions; never
+		// expand a captured grant. Own and other-message grants are distinct.
+		perms := ResolveUserPermissions(currentRole, permissionsJSON)
+		own := canDeleteOwn && perms.CanDeleteOwnMessages
+		other := canDeleteAny && perms.CanDeleteAnyMessages
+		if !own && !other {
+			return ErrChannelAccessDenied
+		}
+		query := `UPDATE messages SET ciphertext = '', nonce = '', send_attempt_digest = NULL, deleted = 1 WHERE message_id = ? AND is_system = 0`
+		args := []any{messageID}
+		if !other {
+			query += " AND sender_user_id = ?"
+			args = append(args, requesterUserID)
+		} else if !own {
+			query += " AND sender_user_id <> ?"
+			args = append(args, requesterUserID)
 		}
 		res, err := tx.Exec(query, args...)
 		if err != nil {
@@ -1521,8 +2375,27 @@ func (s *Store) DeleteMessageForUser(messageID, requesterUserID, role string) er
 	})
 }
 
-func (s *Store) ToggleReactionForUser(messageID, userID, role, emoji string) (active bool, err error) {
-	err = s.withMessageChannelAccess(messageID, userID, role, func(tx *sql.Tx) error {
+func (s *Store) ToggleReactionForUser(messageID, userID, role, emoji string) (bool, error) {
+	return s.toggleReactionForUser(messageID, userID, role, "", "", nil, emoji)
+}
+
+// ToggleReactionForSession checks the actor's current session in the same
+// transaction as the channel ACL and actor-scoped reaction toggle.
+func (s *Store) ToggleReactionForSession(messageID, userID, role, deviceID, sessionHash, emoji string) (bool, error) {
+	if sessionHash == "" {
+		return false, ErrSessionAuthorityDenied
+	}
+	return s.toggleReactionForUser(messageID, userID, role, deviceID, sessionHash, nil, emoji)
+}
+
+// ToggleReactionForMCPKey binds the actor-scoped reaction toggle to the
+// current stored credential within the message mutation transaction.
+func (s *Store) ToggleReactionForMCPKey(messageID, userID, role string, authority MCPMessageAuthority, emoji string) (bool, error) {
+	return s.toggleReactionForUser(messageID, userID, role, "", "", &authority, emoji)
+}
+
+func (s *Store) toggleReactionForUser(messageID, userID, role, deviceID, sessionHash string, mcpAuthority *MCPMessageAuthority, emoji string) (active bool, err error) {
+	err = s.withMessageMutationAuthority(messageID, userID, role, deviceID, sessionHash, mcpAuthority, func(tx *sql.Tx) error {
 		res, err := tx.Exec(`DELETE FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?`, messageID, userID, emoji)
 		if err != nil {
 			return err
@@ -1541,11 +2414,33 @@ func (s *Store) ToggleReactionForUser(messageID, userID, role, emoji string) (ac
 		active = true
 		return nil
 	})
+	if (sessionHash != "" || mcpAuthority != nil) && err != nil {
+		return false, err
+	}
 	return active, err
 }
 
 func (s *Store) SetTodoCheckForUser(messageID string, itemIdx int, done bool, userID, role string) error {
-	return s.withMessageChannelAccess(messageID, userID, role, func(tx *sql.Tx) error {
+	return s.setTodoCheckForUser(messageID, itemIdx, done, userID, role, "", "", nil)
+}
+
+// SetTodoCheckForSession requires a current bound session for the shared
+// checklist mutation in addition to the persisted channel ACL.
+func (s *Store) SetTodoCheckForSession(messageID string, itemIdx int, done bool, userID, role, deviceID, sessionHash string) error {
+	if sessionHash == "" {
+		return ErrSessionAuthorityDenied
+	}
+	return s.setTodoCheckForUser(messageID, itemIdx, done, userID, role, deviceID, sessionHash, nil)
+}
+
+// SetTodoCheckForMCPKey binds the shared checklist mutation to the
+// current stored credential and channel ACL within the same transaction.
+func (s *Store) SetTodoCheckForMCPKey(messageID string, itemIdx int, done bool, userID, role string, authority MCPMessageAuthority) error {
+	return s.setTodoCheckForUser(messageID, itemIdx, done, userID, role, "", "", &authority)
+}
+
+func (s *Store) setTodoCheckForUser(messageID string, itemIdx int, done bool, userID, role, deviceID, sessionHash string, mcpAuthority *MCPMessageAuthority) error {
+	return s.withMessageMutationAuthority(messageID, userID, role, deviceID, sessionHash, mcpAuthority, func(tx *sql.Tx) error {
 		_, err := tx.Exec(
 			`INSERT INTO todo_checks (message_id, item_idx, done) VALUES (?, ?, ?)
 			 ON CONFLICT(message_id, item_idx) DO UPDATE SET done = excluded.done`,
@@ -1556,7 +2451,18 @@ func (s *Store) SetTodoCheckForUser(messageID string, itemIdx int, done bool, us
 }
 
 func (s *Store) UpsertReceiptForUser(messageID, userID, role string, deliveredAt, readAt *int64) error {
-	return s.withMessageChannelAccess(messageID, userID, role, func(tx *sql.Tx) error {
+	return s.upsertReceiptForUser(messageID, userID, role, "", "", deliveredAt, readAt)
+}
+
+func (s *Store) UpsertReceiptForSession(messageID, userID, role, deviceID, sessionHash string, deliveredAt, readAt *int64) error {
+	if sessionHash == "" {
+		return ErrSessionAuthorityDenied
+	}
+	return s.upsertReceiptForUser(messageID, userID, role, deviceID, sessionHash, deliveredAt, readAt)
+}
+
+func (s *Store) upsertReceiptForUser(messageID, userID, role, deviceID, sessionHash string, deliveredAt, readAt *int64) error {
+	return s.withMessageMutationAuthority(messageID, userID, role, deviceID, sessionHash, nil, func(tx *sql.Tx) error {
 		_, err := tx.Exec(
 			`INSERT INTO receipts (message_id, user_id, delivered_at, read_at)
 			 VALUES (?, ?, ?, ?)
@@ -1570,9 +2476,11 @@ func (s *Store) UpsertReceiptForUser(messageID, userID, role string, deliveredAt
 }
 
 func (s *Store) CreateChannel(c Channel) error {
+	kind := normalizeChannelKind(c.Kind)
+	maxP := normalizeMaxParticipants(kind, c.MaxParticipants)
 	_, err := s.DB.Exec(
-		`INSERT INTO channels (channel_id, name, created_by, created_at) VALUES (?, ?, ?, ?)`,
-		c.ChannelID, c.Name, c.CreatedBy, c.CreatedAt,
+		`INSERT INTO channels (channel_id, name, kind, max_participants, dm_peer_key, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		c.ChannelID, c.Name, kind, maxP, c.DMPeerKey, c.CreatedBy, c.CreatedAt,
 	)
 	return err
 }
@@ -1613,7 +2521,7 @@ func listMessagesAfterChannelsWith(queryer messageQueryExecutor, afterSeq int64,
 		args = append(args, channelID)
 	}
 	args = append(args, limit)
-	query := `SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, expires_at
+	query := `SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, is_system, system_type, expires_at
 		 FROM messages WHERE seq > ? AND channel_id IN (` + strings.Join(placeholders, ",") + `) ORDER BY seq ASC LIMIT ?`
 	rows, err := queryer.Query(query, args...)
 	if err != nil {
@@ -1624,8 +2532,8 @@ func listMessagesAfterChannelsWith(queryer messageQueryExecutor, afterSeq int64,
 	for rows.Next() {
 		var m Message
 		var editedAt, expiresAt sql.NullInt64
-		var deleted, pinned int
-		if err := rows.Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &editedAt, &deleted, &pinned, &expiresAt); err != nil {
+		var deleted, pinned, isSystem int
+		if err := rows.Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &editedAt, &deleted, &pinned, &isSystem, &m.SystemType, &expiresAt); err != nil {
 			return nil, err
 		}
 		if editedAt.Valid {
@@ -1638,6 +2546,7 @@ func listMessagesAfterChannelsWith(queryer messageQueryExecutor, afterSeq int64,
 		}
 		m.Deleted = deleted != 0
 		m.Pinned = pinned != 0
+		m.IsSystem = isSystem != 0
 		out = append(out, m)
 	}
 	if err := rows.Err(); err != nil {
@@ -1654,7 +2563,7 @@ func listMessagesAfterChannelWith(queryer messageQueryExecutor, channelID string
 		limit = 50
 	}
 	rows, err := queryer.Query(
-		`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, expires_at
+		`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, is_system, system_type, expires_at
 		 FROM messages WHERE channel_id = ? AND seq > ? AND deleted = 0 ORDER BY seq ASC LIMIT ?`,
 		channelID, afterSeq, limit+1,
 	)
@@ -1666,8 +2575,8 @@ func listMessagesAfterChannelWith(queryer messageQueryExecutor, channelID string
 	for rows.Next() {
 		var m Message
 		var editedAt, expiresAt sql.NullInt64
-		var deleted, pinned int
-		if err := rows.Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &editedAt, &deleted, &pinned, &expiresAt); err != nil {
+		var deleted, pinned, isSystem int
+		if err := rows.Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &editedAt, &deleted, &pinned, &isSystem, &m.SystemType, &expiresAt); err != nil {
 			return nil, false, err
 		}
 		if editedAt.Valid {
@@ -1680,6 +2589,7 @@ func listMessagesAfterChannelWith(queryer messageQueryExecutor, channelID string
 		}
 		m.Deleted = deleted != 0
 		m.Pinned = pinned != 0
+		m.IsSystem = isSystem != 0
 		out = append(out, m)
 	}
 	if err := rows.Err(); err != nil {
@@ -1717,6 +2627,118 @@ func (s *Store) ListMessagesAfterForUser(userID, role string, afterSeq int64, li
 	return messages, nil
 }
 
+// ListFileMessagesForUser returns encrypted file-bearing messages across all channels/DMs
+// accessible to the user (or one specific accessible channel when channelID != "").
+// It combines all indexed has_file=1 rows with a bounded recent-message scan so pre-v2.2
+// encrypted attachments are also discoverable client-side without storing filenames on server.
+func (s *Store) ListFileMessagesForUser(userID, role, channelID string, limit int) ([]Message, error) {
+	if limit <= 0 || limit > 400 {
+		limit = 200
+	}
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var channelIDs []string
+	if strings.TrimSpace(channelID) != "" {
+		allowed, err := channelAccessAllowed(tx, channelID, userID, role)
+		if err != nil {
+			return nil, err
+		}
+		if !allowed {
+			return nil, ErrChannelAccessDenied
+		}
+		channelIDs = []string{channelID}
+	} else {
+		channelIDs, err = listAccessibleChannelIDsWith(tx, userID, role)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(channelIDs) == 0 {
+		return []Message{}, nil
+	}
+	if len(channelIDs) > 1000 {
+		return nil, fmt.Errorf("too many accessible channels")
+	}
+
+	placeholders := make([]string, len(channelIDs))
+	inArgs := make([]any, 0, len(channelIDs)+1)
+	for i, cid := range channelIDs {
+		placeholders[i] = "?"
+		inArgs = append(inArgs, cid)
+	}
+	inClause := strings.Join(placeholders, ",")
+
+	scanQuery := func(whereExtra string, rowLimit int) ([]Message, error) {
+		args := make([]any, 0, len(inArgs)+1)
+		args = append(args, inArgs...)
+		args = append(args, rowLimit)
+		q := `SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, has_file, expires_at
+			FROM messages WHERE deleted = 0 AND channel_id IN (` + inClause + `)` + whereExtra + ` ORDER BY seq DESC LIMIT ?`
+		rows, err := tx.Query(q, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var list []Message
+		for rows.Next() {
+			var m Message
+			var editedAt, expiresAt sql.NullInt64
+			var deleted, pinned, hasFile int
+			if err := rows.Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &editedAt, &deleted, &pinned, &hasFile, &expiresAt); err != nil {
+				return nil, err
+			}
+			if editedAt.Valid {
+				v := editedAt.Int64
+				m.EditedAt = &v
+			}
+			if expiresAt.Valid {
+				v := expiresAt.Int64
+				m.ExpiresAt = &v
+			}
+			m.Deleted = deleted != 0
+			m.Pinned = pinned != 0
+			m.HasFile = hasFile != 0
+			list = append(list, m)
+		}
+		return list, rows.Err()
+	}
+
+	flagged, err := scanQuery(` AND has_file = 1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	recentFallback, err := scanQuery(` AND has_file = 0`, limit)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	seen := make(map[int64]bool, len(flagged)+len(recentFallback))
+	out := make([]Message, 0, len(flagged)+len(recentFallback))
+	for _, m := range flagged {
+		if !seen[m.Seq] {
+			seen[m.Seq] = true
+			out = append(out, m)
+		}
+	}
+	for _, m := range recentFallback {
+		if len(out) >= limit {
+			break
+		}
+		if !seen[m.Seq] {
+			seen[m.Seq] = true
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
 // ListMessagesAfterChannelForUser pages forward history after checking channel
 // access and reading messages from the same SQLite snapshot.
 func (s *Store) ListMessagesAfterChannelForUser(channelID, userID, role string, afterSeq int64, limit int) ([]Message, bool, error) {
@@ -1751,25 +2773,25 @@ func listMessagesBeforeWith(queryer messageQueryExecutor, channelID string, befo
 	fetchLimit := limit + 1
 	if channelID != "" && beforeSeq > 0 {
 		rows, err = queryer.Query(
-			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, expires_at
+			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, is_system, system_type, expires_at
 			 FROM messages WHERE channel_id = ? AND seq < ? AND deleted = 0 ORDER BY seq DESC LIMIT ?`,
 			channelID, beforeSeq, fetchLimit,
 		)
 	} else if channelID != "" {
 		rows, err = queryer.Query(
-			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, expires_at
+			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, is_system, system_type, expires_at
 			 FROM messages WHERE channel_id = ? AND deleted = 0 ORDER BY seq DESC LIMIT ?`,
 			channelID, fetchLimit,
 		)
 	} else if beforeSeq > 0 {
 		rows, err = queryer.Query(
-			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, expires_at
+			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, is_system, system_type, expires_at
 			 FROM messages WHERE seq < ? AND deleted = 0 ORDER BY seq DESC LIMIT ?`,
 			beforeSeq, fetchLimit,
 		)
 	} else {
 		rows, err = queryer.Query(
-			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, expires_at
+			`SELECT seq, message_id, channel_id, sender_user_id, sender_device_id, key_epoch, ciphertext, nonce, created_at, edited_at, deleted, pinned, is_system, system_type, expires_at
 			 FROM messages WHERE deleted = 0 ORDER BY seq DESC LIMIT ?`,
 			fetchLimit,
 		)
@@ -1782,8 +2804,8 @@ func listMessagesBeforeWith(queryer messageQueryExecutor, channelID string, befo
 	for rows.Next() {
 		var m Message
 		var editedAt, expiresAt sql.NullInt64
-		var deleted, pinned int
-		if err := rows.Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &editedAt, &deleted, &pinned, &expiresAt); err != nil {
+		var deleted, pinned, isSystem int
+		if err := rows.Scan(&m.Seq, &m.MessageID, &m.ChannelID, &m.SenderUserID, &m.SenderDeviceID, &m.KeyEpoch, &m.Ciphertext, &m.Nonce, &m.CreatedAt, &editedAt, &deleted, &pinned, &isSystem, &m.SystemType, &expiresAt); err != nil {
 			return nil, false, err
 		}
 		if editedAt.Valid {
@@ -1796,6 +2818,7 @@ func listMessagesBeforeWith(queryer messageQueryExecutor, channelID string, befo
 		}
 		m.Deleted = deleted != 0
 		m.Pinned = pinned != 0
+		m.IsSystem = isSystem != 0
 		out = append(out, m)
 	}
 	if err := rows.Err(); err != nil {
@@ -1839,6 +2862,51 @@ func (s *Store) ListMessagesBeforeForUser(channelID, userID, role string, before
 		return nil, false, err
 	}
 	return messages, hasMore, nil
+}
+
+// ListMessageHistoryForMCPKey reads the authorized page, reactions and
+// channel read states from the same SQLite snapshot as credential validation.
+func (s *Store) ListMessageHistoryForMCPKey(channelID, userID, role string, authority MCPMessageAuthority, seq int64, limit int, forward bool) ([]Message, bool, map[string]int64, error) {
+	if channelID == "" {
+		return nil, false, nil, ErrChannelAccessDenied
+	}
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return nil, false, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	expiry, err := mcpMessageAuthorityForScope(tx, userID, role, channelID, authority, "chat:read")
+	if err != nil {
+		return nil, false, nil, err
+	}
+	allowed, err := channelAccessAllowed(tx, channelID, userID, role)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	if !allowed {
+		return nil, false, nil, ErrChannelAccessDenied
+	}
+	var messages []Message
+	var hasMore bool
+	if forward {
+		messages, hasMore, err = listMessagesAfterChannelWith(tx, channelID, seq, limit)
+	} else {
+		messages, hasMore, err = listMessagesBeforeWith(tx, channelID, seq, limit)
+	}
+	if err != nil {
+		return nil, false, nil, err
+	}
+	readStates, err := listChannelReadsWith(tx, channelID)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	if expiry != nil && *expiry <= time.Now().Unix() {
+		return nil, false, nil, ErrMCPAuthorityDenied
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, nil, err
+	}
+	return messages, hasMore, readStates, nil
 }
 
 func (s *Store) attachReactions(msgs []Message) error {
@@ -2429,11 +3497,22 @@ func (s *Store) UpsertPushTokenWithInstallation(deviceID, userID, fcmToken, plat
 	if platform == "" {
 		platform = "android"
 	}
-	if installationID != "" {
-		// Remove stale push registrations for the same Firebase installation ID on re-login/re-install
-		_, _ = s.DB.Exec(`DELETE FROM push_tokens WHERE installation_id = ? AND device_id != ?`, installationID, deviceID)
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
 	}
-	_, err := s.DB.Exec(
+	defer func() { _ = tx.Rollback() }()
+	if installationID != "" {
+		// Remove stale push registrations for the SAME user's Firebase installation ID on re-login/re-install.
+		// Scoped strictly to user_id so another user cannot hijack/evict a victim's push token.
+		if _, err := tx.Exec(
+			`DELETE FROM push_tokens WHERE user_id = ? AND installation_id = ? AND device_id != ?`,
+			userID, installationID, deviceID,
+		); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(
 		`INSERT INTO push_tokens (device_id, user_id, fcm_token, platform, installation_id, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(device_id) DO UPDATE SET
@@ -2443,8 +3522,10 @@ func (s *Store) UpsertPushTokenWithInstallation(deviceID, userID, fcmToken, plat
 		   installation_id = excluded.installation_id,
 		   updated_at = excluded.updated_at`,
 		deviceID, userID, fcmToken, platform, installationID, time.Now().Unix(),
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) DeletePushToken(deviceID string) error {
@@ -2516,23 +3597,107 @@ func (s *Store) GetUserPresenceStatus(userID string) string {
 	return st
 }
 
-func (s *Store) UpsertChannelRead(channelID, userID string, upToSeq int64) error {
-	if channelID == "" || userID == "" || upToSeq <= 0 {
-		return nil
+// UpsertChannelReadForUser validates the current non-session actor and
+// channel ACL and returns the committed, monotonic cursor.
+func (s *Store) UpsertChannelReadForUser(channelID, userID, role string, upToSeq int64) (int64, error) {
+	return s.upsertChannelRead(channelID, userID, role, "", "", nil, upToSeq)
+}
+
+func (s *Store) UpsertChannelReadForSession(channelID, userID, role, deviceID, sessionHash string, upToSeq int64) (int64, error) {
+	if sessionHash == "" {
+		return 0, ErrSessionAuthorityDenied
 	}
-	_, err := s.DB.Exec(
+	return s.upsertChannelRead(channelID, userID, role, deviceID, sessionHash, nil, upToSeq)
+}
+
+// UpsertChannelReadForMCPKey binds the actor's cursor to the current
+// stored credential within the existing channel cursor transaction.
+func (s *Store) UpsertChannelReadForMCPKey(channelID, userID, role string, authority MCPMessageAuthority, upToSeq int64) (int64, error) {
+	return s.upsertChannelRead(channelID, userID, role, "", "", &authority, upToSeq)
+}
+
+func (s *Store) upsertChannelRead(channelID, userID, role, deviceID, sessionHash string, mcpAuthority *MCPMessageAuthority, upToSeq int64) (int64, error) {
+	if channelID == "" || userID == "" || upToSeq <= 0 {
+		return 0, ErrChannelAccessDenied
+	}
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var currentRole string
+	var expiresAt int64
+	var keyExpiry *int64
+	if mcpAuthority != nil {
+		keyExpiry, err = mcpMessageMutationAuthority(tx, userID, role, channelID, *mcpAuthority)
+		currentRole = role // The credential authority check verifies the persisted role.
+	} else if sessionHash != "" {
+		currentRole, expiresAt, err = sessionMessageAuthority(tx, sessionHash, userID, deviceID)
+	} else {
+		err = tx.QueryRow(`SELECT role FROM users WHERE user_id = ? AND disabled = 0`, userID).Scan(&currentRole)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, ErrChannelAccessDenied
+		}
+	}
+	if err != nil {
+		return 0, err
+	}
+	if currentRole != role {
+		return 0, ErrChannelAccessDenied
+	}
+	allowed, err := channelAccessAllowed(tx, channelID, userID, currentRole)
+	if err != nil {
+		return 0, err
+	}
+	if !allowed {
+		return 0, ErrChannelAccessDenied
+	}
+	// Sequences are global, but a channel cursor can only advance through
+	// that channel's retained history. Preserve an already committed cursor
+	// when expiration has removed its message; a stale request cannot
+	// advance it beyond the current channel maximum.
+	var channelMax, previousSeq int64
+	err = tx.QueryRow(`
+		SELECT COALESCE((SELECT MAX(seq) FROM messages WHERE channel_id = ?), 0),
+		       COALESCE((SELECT up_to_seq FROM channel_reads WHERE channel_id = ? AND user_id = ?), 0)`,
+		channelID, channelID, userID).Scan(&channelMax, &previousSeq)
+	if err != nil {
+		return 0, err
+	}
+	if upToSeq > channelMax && upToSeq > previousSeq {
+		return 0, ErrReadCursorOutOfRange
+	}
+	var committedSeq int64
+	err = tx.QueryRow(
 		`INSERT INTO channel_reads (channel_id, user_id, up_to_seq, updated_at)
 		 VALUES (?, ?, ?, ?)
 		 ON CONFLICT(channel_id, user_id) DO UPDATE SET
 		   up_to_seq = CASE WHEN excluded.up_to_seq > channel_reads.up_to_seq THEN excluded.up_to_seq ELSE channel_reads.up_to_seq END,
-		   updated_at = excluded.updated_at`,
+		   updated_at = excluded.updated_at
+		 RETURNING up_to_seq`,
 		channelID, userID, upToSeq, time.Now().Unix(),
-	)
-	return err
+	).Scan(&committedSeq)
+	if err != nil {
+		return 0, err
+	}
+	if sessionHash != "" && expiresAt <= time.Now().Unix() {
+		return 0, ErrSessionAuthorityDenied
+	}
+	if keyExpiry != nil && *keyExpiry <= time.Now().Unix() {
+		return 0, ErrMCPAuthorityDenied
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return committedSeq, nil
 }
 
 func (s *Store) ListChannelReads(channelID string) (map[string]int64, error) {
-	rows, err := s.DB.Query(`SELECT user_id, up_to_seq FROM channel_reads WHERE channel_id = ?`, channelID)
+	return listChannelReadsWith(s.DB, channelID)
+}
+
+func listChannelReadsWith(queryer messageQueryExecutor, channelID string) (map[string]int64, error) {
+	rows, err := queryer.Query(`SELECT user_id, up_to_seq FROM channel_reads WHERE channel_id = ?`, channelID)
 	if err != nil {
 		return nil, err
 	}
@@ -2541,9 +3706,10 @@ func (s *Store) ListChannelReads(channelID string) (map[string]int64, error) {
 	for rows.Next() {
 		var uid string
 		var seq int64
-		if err := rows.Scan(&uid, &seq); err == nil {
-			out[uid] = seq
+		if err := rows.Scan(&uid, &seq); err != nil {
+			return nil, err
 		}
+		out[uid] = seq
 	}
 	return out, rows.Err()
 }

@@ -36,7 +36,7 @@ import {
   type MCPScopePreset,
 } from "@/lib/mcp-admin";
 
-const BOT_AVATAR_COLORS = ["#22c55e", "#5865F2", "#06b6d4", "#eab308", "#ec4899", "#a855f7", "#ef4444"];
+const BOT_AVATAR_COLORS = ["#22c55e", "#6986a8", "#06b6d4", "#eab308", "#ec4899", "#a855f7", "#ef4444"];
 
 interface RevealedBotSecret {
   bot: BotRecord;
@@ -398,7 +398,7 @@ export function AdminBotsTab({
   return (
     <div className="space-y-5" data-testid="admin-bots-panel">
       {/* Header toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-700/80 bg-[#1e1f22] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-700/80 bg-[#1a1a1f] px-4 py-3">
         <div className="text-xs text-zinc-300">
           Всего ботов: <span className="font-bold text-white">{bots.length}</span>{" "}
           <span className="text-zinc-500">• Квота ботов не уменьшает лимит людей</span>
@@ -417,7 +417,7 @@ export function AdminBotsTab({
             data-testid="toggle-create-bot-btn"
             type="button"
             onClick={() => setShowCreateForm((v) => !v)}
-            className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+            className="flex items-center gap-1.5 rounded-lg bg-[#6986a8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#7b97b8]"
           >
             <Plus className="h-3.5 w-3.5" />
             {showCreateForm ? "Скрыть форму" : "Создать чат-бота"}
@@ -464,7 +464,7 @@ export function AdminBotsTab({
               <div className="text-[11px] font-semibold text-emerald-300">
                 Единый Zero-Knowledge E2EE ключ (URL + этот ключ; эпох выдано автоматически: {revealedSecret.e2eeEpochsGranted ?? 0})
               </div>
-              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/40 bg-[#1e1f22] px-3 py-2">
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/40 bg-[#1a1a1f] px-3 py-2">
                 <code
                   data-testid="bot-e2ee-secret-value"
                   className="flex-1 break-all font-mono text-xs text-emerald-300 select-all"
@@ -483,7 +483,7 @@ export function AdminBotsTab({
             </div>
           )}
 
-          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-[#1e1f22] px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-[#1a1a1f] px-3 py-2">
             <code
               data-testid="bot-secret-value"
               className="flex-1 break-all font-mono text-xs text-emerald-300 select-all"
@@ -507,7 +507,7 @@ export function AdminBotsTab({
                 type="button"
                 disabled={busyBotId === revealedSecret.bot.bot_id}
                 onClick={() => handleGrantRoomKeys(revealedSecret.bot)}
-                className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                className="rounded-lg bg-[#6986a8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#7b97b8] disabled:opacity-50"
               >
                 Выдать E2EE-ключ комнаты
               </button>
@@ -520,7 +520,7 @@ export function AdminBotsTab({
       {showCreateForm && (
         <form
           onSubmit={handleCreateBot}
-          className="rounded-xl border border-zinc-700/80 bg-[#1e1f22] p-4 space-y-4"
+          className="rounded-xl border border-zinc-700/80 bg-[#1a1a1f] p-4 space-y-4"
         >
           <h3 className="flex items-center gap-2 text-sm font-bold text-white">
             <Bot className="h-4 w-4 text-emerald-400" />
@@ -537,7 +537,7 @@ export function AdminBotsTab({
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="kanban_assistant"
                 maxLength={32}
-                className="w-full rounded-lg border border-zinc-700 bg-[#2b2d31] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-zinc-700 bg-[#242429] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-[#6986a8] focus:outline-none"
               />
             </div>
             <div>
@@ -549,7 +549,7 @@ export function AdminBotsTab({
                 onChange={(e) => setDisplayName(e.target.value)}
                 placeholder="Kanban Assistant"
                 maxLength={32}
-                className="w-full rounded-lg border border-zinc-700 bg-[#2b2d31] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-zinc-700 bg-[#242429] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-[#6986a8] focus:outline-none"
               />
             </div>
           </div>
@@ -563,7 +563,7 @@ export function AdminBotsTab({
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder="Автоматизация задач и уведомлений в чате"
                 maxLength={200}
-                className="w-full rounded-lg border border-zinc-700 bg-[#2b2d31] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-zinc-700 bg-[#242429] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-[#6986a8] focus:outline-none"
               />
             </div>
             <div>
@@ -601,7 +601,7 @@ export function AdminBotsTab({
                   className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
                     preset === p
                       ? "border-emerald-500 bg-emerald-600/20 text-emerald-200"
-                      : "border-zinc-700 bg-[#2b2d31] text-zinc-300 hover:border-zinc-500"
+                      : "border-zinc-700 bg-[#242429] text-zinc-300 hover:border-zinc-500"
                   }`}
                 >
                   {MCP_PRESET_META[p].label}
@@ -610,7 +610,7 @@ export function AdminBotsTab({
               <button
                 type="button"
                 onClick={() => setShowCreateScopes((v) => !v)}
-                className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-[#2b2d31] px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-500"
+                className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-[#242429] px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-500"
               >
                 Выбрать scopes ({scopes.length})
                 {showCreateScopes ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
@@ -618,7 +618,7 @@ export function AdminBotsTab({
             </div>
 
             {showCreateScopes && (
-              <div className="grid gap-3 rounded-lg border border-zinc-700/70 bg-[#2b2d31]/70 p-3 md:grid-cols-2">
+              <div className="grid gap-3 rounded-lg border border-zinc-700/70 bg-[#242429]/70 p-3 md:grid-cols-2">
                 {MCP_SCOPE_GROUPS.map((g) => (
                   <div key={g.id} className="space-y-1">
                     <div className="text-[11px] font-bold uppercase text-zinc-400">{g.label}</div>
@@ -671,7 +671,7 @@ export function AdminBotsTab({
                       className={`rounded-md border px-2 py-1 text-xs transition ${
                         selected
                           ? "border-emerald-500 bg-emerald-600/20 text-emerald-200"
-                          : "border-zinc-700 bg-[#2b2d31] text-zinc-300 hover:border-zinc-500"
+                          : "border-zinc-700 bg-[#242429] text-zinc-300 hover:border-zinc-500"
                       }`}
                     >
                       #{ch.name}
@@ -699,7 +699,7 @@ export function AdminBotsTab({
                   value={customIdentityPubkey}
                   onChange={(e) => setCustomIdentityPubkey(e.target.value)}
                   placeholder="Base64url X25519 (32 байта) — оставьте пустым для автогенерации"
-                  className="w-full rounded-lg border border-zinc-700 bg-[#2b2d31] px-3 py-2 font-mono text-xs text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                  className="w-full rounded-lg border border-zinc-700 bg-[#242429] px-3 py-2 font-mono text-xs text-white placeholder-zinc-500 focus:border-[#6986a8] focus:outline-none"
                 />
               </div>
             )}
@@ -726,11 +726,11 @@ export function AdminBotsTab({
         </h3>
 
         {loading && bots.length === 0 ? (
-          <div className="rounded-xl border border-zinc-700/80 bg-[#1e1f22] p-6 text-center text-xs text-zinc-400">
+          <div className="rounded-xl border border-zinc-700/80 bg-[#1a1a1f] p-6 text-center text-xs text-zinc-400">
             Загрузка чат-ботов...
           </div>
         ) : bots.length === 0 ? (
-          <div className="rounded-xl border border-zinc-700/80 bg-[#1e1f22] p-6 text-center text-xs text-zinc-400">
+          <div className="rounded-xl border border-zinc-700/80 bg-[#1a1a1f] p-6 text-center text-xs text-zinc-400">
             Чат-боты пока не созданы.
           </div>
         ) : (
@@ -742,7 +742,7 @@ export function AdminBotsTab({
                 <div
                   key={b.bot_id}
                   data-testid={`bot-card-${b.username}`}
-                  className="rounded-xl border border-zinc-700/80 bg-[#1e1f22] p-4 space-y-3"
+                  className="rounded-xl border border-zinc-700/80 bg-[#1a1a1f] p-4 space-y-3"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="flex items-start gap-3 min-w-0">
@@ -804,7 +804,7 @@ export function AdminBotsTab({
                           type="button"
                           disabled={busyBotId === b.bot_id}
                           onClick={() => handleGrantRoomKeys(b)}
-                          className="rounded-lg border border-indigo-500/40 bg-indigo-600/15 px-2.5 py-1 text-xs font-medium text-indigo-300 hover:bg-indigo-600/25 disabled:opacity-50"
+                          className="rounded-lg border border-[#6986a8]/40 bg-[#6986a8]/15 px-2.5 py-1 text-xs font-medium text-[#a4c3e8] hover:bg-[#6986a8]/25 disabled:opacity-50"
                         >
                           Выдать E2EE-ключ
                         </button>
@@ -889,7 +889,7 @@ export function AdminBotsTab({
                         {b.scopes.map((s) => (
                           <code
                             key={s}
-                            className="rounded bg-[#2b2d31] px-1.5 py-0.5 font-mono text-[10px] text-indigo-300"
+                            className="rounded bg-[#242429] px-1.5 py-0.5 font-mono text-[10px] text-[#a4c3e8]"
                           >
                             {s}
                           </code>
@@ -903,7 +903,7 @@ export function AdminBotsTab({
                           b.allowed_channels.map((chId) => (
                             <span
                               key={chId}
-                              className="rounded bg-[#2b2d31] px-1.5 py-0.5 text-[10px] text-emerald-300"
+                              className="rounded bg-[#242429] px-1.5 py-0.5 text-[10px] text-emerald-300"
                             >
                               #{channelMap.get(chId)?.name || chId}
                             </span>
@@ -915,7 +915,7 @@ export function AdminBotsTab({
 
                   {/* Inline edit form */}
                   {isEditing && (
-                    <div className="rounded-lg border border-zinc-700 bg-[#2b2d31] p-3.5 space-y-3">
+                    <div className="rounded-lg border border-zinc-700 bg-[#242429] p-3.5 space-y-3">
                       <div className="grid gap-3 md:grid-cols-2">
                         <div>
                           <label className="mb-1 block text-[11px] font-semibold uppercase text-zinc-400">Отображаемое имя</label>
@@ -924,7 +924,7 @@ export function AdminBotsTab({
                             value={editDisplayName}
                             onChange={(e) => setEditDisplayName(e.target.value)}
                             maxLength={32}
-                            className="w-full rounded-lg border border-zinc-600 bg-[#1e1f22] px-3 py-1.5 text-sm text-white"
+                            className="w-full rounded-lg border border-zinc-600 bg-[#1a1a1f] px-3 py-1.5 text-sm text-white"
                           />
                         </div>
                         <div>
@@ -952,7 +952,7 @@ export function AdminBotsTab({
                           value={editDescription}
                           onChange={(e) => setEditDescription(e.target.value)}
                           maxLength={200}
-                          className="w-full rounded-lg border border-zinc-600 bg-[#1e1f22] px-3 py-1.5 text-sm text-white"
+                          className="w-full rounded-lg border border-zinc-600 bg-[#1a1a1f] px-3 py-1.5 text-sm text-white"
                         />
                       </div>
 
@@ -964,7 +964,7 @@ export function AdminBotsTab({
                           type="text"
                           value={editIdentityPubkey}
                           onChange={(e) => setEditIdentityPubkey(e.target.value)}
-                          className="w-full rounded-lg border border-zinc-600 bg-[#1e1f22] px-3 py-1.5 font-mono text-xs text-white"
+                          className="w-full rounded-lg border border-zinc-600 bg-[#1a1a1f] px-3 py-1.5 font-mono text-xs text-white"
                         />
                       </div>
 
@@ -990,7 +990,7 @@ export function AdminBotsTab({
                                   className={`rounded border px-2 py-1 text-xs ${
                                     selected
                                       ? "border-emerald-500 bg-emerald-600/20 text-emerald-200"
-                                      : "border-zinc-600 bg-[#1e1f22] text-zinc-300"
+                                      : "border-zinc-600 bg-[#1a1a1f] text-zinc-300"
                                   }`}
                                 >
                                   #{ch.name}
@@ -1048,7 +1048,7 @@ export function AdminBotsTab({
                           type="button"
                           disabled={savingBotId === b.bot_id}
                           onClick={() => handleSaveEdit(b.bot_id)}
-                          className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                          className="rounded-lg bg-[#6986a8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#7b97b8] disabled:opacity-50"
                         >
                           {savingBotId === b.bot_id ? "Сохранение..." : "Сохранить"}
                         </button>

@@ -18,6 +18,7 @@ import (
 
 	"hypercord/server/internal/auth"
 	"hypercord/server/internal/e2ee"
+	"hypercord/server/internal/modules"
 	"hypercord/server/internal/store"
 )
 
@@ -30,22 +31,29 @@ func (s *Server) handleTurn(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	exp := time.Now().Add(time.Duration(s.cfg.TurnTTLHours) * time.Hour).Unix()
+	ttlHours := s.cfg.TurnTTLHours
+	if ttlHours <= 0 {
+		ttlHours = 12
+	}
+	exp := time.Now().Add(time.Duration(ttlHours) * time.Hour).Unix()
 	username := fmt.Sprintf("%d:%s", exp, userID)
 	mac := hmac.New(sha1.New, []byte(s.cfg.TurnSecret))
 	mac.Write([]byte(username))
 	credential := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	uris := []string{
+		"stun:stun.l.google.com:19302",
+		fmt.Sprintf("stun:%s:%d", s.cfg.TurnHost, s.cfg.TurnPort),
+		fmt.Sprintf("turn:%s:%d?transport=udp", s.cfg.TurnHost, s.cfg.TurnPort),
+		fmt.Sprintf("turn:%s:%d?transport=tcp", s.cfg.TurnHost, s.cfg.TurnPort),
+	}
+	if s.cfg.TurnTLSPort > 0 {
+		uris = append(uris, fmt.Sprintf("turns:%s:%d?transport=tcp", s.cfg.TurnHost, s.cfg.TurnTLSPort))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"username":   username,
 		"credential": credential,
-		"ttl":        s.cfg.TurnTTLHours * 3600,
-		"uris": []string{
-			"stun:stun.l.google.com:19302",
-			fmt.Sprintf("stun:%s:%d", s.cfg.TurnHost, s.cfg.TurnPort),
-			fmt.Sprintf("turn:%s:%d?transport=udp", s.cfg.TurnHost, s.cfg.TurnPort),
-			fmt.Sprintf("turn:%s:%d?transport=tcp", s.cfg.TurnHost, s.cfg.TurnPort),
-			fmt.Sprintf("turns:%s:%d?transport=tcp", s.cfg.TurnHost, s.cfg.TurnTLSPort),
-		},
+		"ttl":        ttlHours * 3600,
+		"uris":       uris,
 	})
 }
 
@@ -73,7 +81,8 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wsClients := len(s.hub.OnlineDeviceIDs())
-	loadHigh := goroutines > 500 || allocMB > 512
+	ram := readHostRAMMetrics()
+	loadHigh := goroutines > 500 || allocMB > 512 || (ram.Available && ram.Percent >= 90)
 	sshStats := s.getSSHFailureMetrics()
 	usedBytes, _ := s.store.TotalStoredBytesAt(time.Now().Unix())
 	botCount, _ := s.store.BotCount()
@@ -85,6 +94,8 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			activeMCPKeys++
 		}
 	}
+	sfuStats := s.hub.SFUMetrics()
+	tamagotchiEnabled := s.modules == nil || s.modules.IsEnabled("builtin.tamagotchi")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":                s.serverVersion(),
 		"uptime_sec":             int64(time.Since(serverStartedAt).Seconds()),
@@ -92,6 +103,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		"num_cpu":                runtime.NumCPU(),
 		"alloc_mb":               float64(int(allocMB*10)) / 10,
 		"sys_mb":                 float64(int(sysMB*10)) / 10,
+		"ram_available":          ram.Available,
+		"ram_used_mb":            ram.UsedMB,
+		"ram_total_mb":           ram.TotalMB,
+		"ram_percent":            ram.Percent,
 		"ws_clients":             wsClients,
 		"db_messages":            msgCount,
 		"legacy_bundle_accounts": legacyBundles,
@@ -104,6 +119,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		"fips140_enabled":        e2ee.FIPS140Enabled(),
 		"active_bots":            botCount,
 		"active_mcp_keys":        activeMCPKeys,
+		"sfu_rooms":              sfuStats.ActiveRooms,
+		"sfu_peers":              sfuStats.ActivePeers,
+		"sfu_forwarded_packets":  sfuStats.ForwardedPackets,
+		"tamagotchi_enabled":     tamagotchiEnabled,
 	})
 }
 
@@ -119,8 +138,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wsClients := len(s.hub.OnlineDeviceIDs())
-	loadHigh := goroutines > 500 || allocMB > 512
+	ram := readHostRAMMetrics()
+	loadHigh := goroutines > 500 || allocMB > 512 || (ram.Available && ram.Percent >= 90)
 	sshStats := s.getSSHFailureMetrics()
+	sfuStats := s.hub.SFUMetrics()
+	tamagotchiEnabled := s.modules == nil || s.modules.IsEnabled("builtin.tamagotchi")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":               s.serverVersion(),
 		"uptime_sec":            int64(time.Since(serverStartedAt).Seconds()),
@@ -128,6 +150,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"num_cpu":               runtime.NumCPU(),
 		"alloc_mb":              float64(int(allocMB*10)) / 10,
 		"sys_mb":                float64(int(sysMB*10)) / 10,
+		"ram_available":         ram.Available,
+		"ram_used_mb":           ram.UsedMB,
+		"ram_total_mb":          ram.TotalMB,
+		"ram_percent":           ram.Percent,
 		"ws_clients":            wsClients,
 		"db_messages":           msgCount,
 		"load_high":             loadHigh,
@@ -135,6 +161,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"ssh_failed_total":      sshStats.Total,
 		"ssh_log_available":     sshStats.Available,
 		"fips140_enabled":       e2ee.FIPS140Enabled(),
+		"sfu_rooms":             sfuStats.ActiveRooms,
+		"sfu_peers":             sfuStats.ActivePeers,
+		"tamagotchi_enabled":    tamagotchiEnabled,
 	})
 }
 
@@ -171,6 +200,18 @@ func (s *Server) handleListSoundpad(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUploadSoundpad(w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(ctxUserID).(string)
+	if _, perms, ok := s.currentUserPermissions(r); !ok || !perms.CanTriggerFX {
+		writeErr(w, http.StatusForbidden, "permission denied: can_trigger_fx")
+		return
+	}
+	if s.modules != nil {
+		if st, err := s.modules.Get(modules.PluginSoundpadID); err == nil {
+			if allow, ok := st.Settings["allow_custom_uploads"].(bool); ok && !allow {
+				writeErr(w, http.StatusForbidden, "soundpad uploads disabled by admin")
+				return
+			}
+		}
+	}
 	var req struct {
 		Name    string `json:"name"`
 		Mime    string `json:"mime"`
@@ -297,9 +338,27 @@ func (s *Server) handleCreateWebSocketTicket(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	sessionToken := strings.TrimSpace(strings.TrimPrefix(authorization, "Bearer "))
-	ticket, expiresAt, err := s.auth.NewWebSocketTicket(userID, deviceID, role, auth.HashString(sessionToken))
+	sessionHash := auth.HashString(sessionToken)
+	ticket, expiresAt, err := s.auth.NewWebSocketTicket(userID, deviceID, role, sessionHash, func() error {
+		if sessionToken == "" || userID == "" || deviceID == "" {
+			return auth.ErrWSTicketUnauthorized
+		}
+		actualUser, actualDevice, err := s.store.ValidateSession(sessionHash, time.Now().Unix())
+		if errors.Is(err, store.ErrNotFound) {
+			return auth.ErrWSTicketUnauthorized
+		}
+		if err != nil {
+			return err
+		}
+		if actualUser != userID || actualDevice != deviceID {
+			return auth.ErrWSTicketUnauthorized
+		}
+		return nil
+	})
 	if err != nil {
-		if errors.Is(err, auth.ErrWSTicketRateLimited) {
+		if errors.Is(err, auth.ErrWSTicketUnauthorized) {
+			writeErr(w, http.StatusUnauthorized, "unauthorized")
+		} else if errors.Is(err, auth.ErrWSTicketRateLimited) {
 			writeErr(w, http.StatusTooManyRequests, "websocket ticket requested too frequently")
 		} else {
 			s.log.Warn("create websocket ticket failed", "err", err)
@@ -338,12 +397,27 @@ func (s *Server) handleRegisterPushToken(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
+	fcmToken := strings.TrimSpace(req.FCMToken)
+	if len(fcmToken) > 4096 {
+		writeErr(w, http.StatusBadRequest, "fcm_token too long")
+		return
+	}
+	platform := strings.ToLower(strings.TrimSpace(req.Platform))
+	if platform == "" {
+		platform = "android"
+	}
+	switch platform {
+	case "android", "web", "ios":
+	default:
+		writeErr(w, http.StatusBadRequest, "unsupported push platform")
+		return
+	}
 	instID := strings.TrimSpace(req.InstallationID)
 	if len(instID) > 128 {
 		writeErr(w, http.StatusBadRequest, "invalid installation_id")
 		return
 	}
-	if err := s.store.UpsertPushTokenWithInstallation(deviceID, userID, strings.TrimSpace(req.FCMToken), strings.TrimSpace(req.Platform), instID); err != nil {
+	if err := s.store.UpsertPushTokenWithInstallation(deviceID, userID, fcmToken, platform, instID); err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to save push token")
 		return
 	}

@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hypercord.local/schemas/plugin-manifest-v2.0.json",
+  "title": "HyperCord Plugin Manifest v2.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "version", "kind", "api_version", "entrypoints"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9._-]{1,63}$",
+      "not": { "pattern": "^builtin\\." },
+      "description": "Unique plugin identifier (e.g. community.standup). Prefix 'builtin.' is reserved."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^v?(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$"
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 280
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["client", "server", "hybrid"]
+    },
+    "builtin": {
+      "type": "boolean",
+      "const": false
+    },
+    "api_version": {
+      "type": "string",
+      "pattern": "^v?2\\.(0|[1-9]\\d*)(?:\\.(0|[1-9]\\d*))?$"
+    },
+    "min_core_version": {
+      "type": "string"
+    },
+    "author": {
+      "type": "string",
+      "maxLength": 64
+    },
+    "icon": {
+      "type": "string",
+      "maxLength": 32
+    },
+    "category": {
+      "type": "string",
+      "enum": ["core_ext", "collaboration", "integration", "monitoring", "custom"]
+    },
+    "dependencies": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z][a-z0-9._-]{1,63}$" },
+          "version_range": { "type": "string" },
+          "optional": { "type": "boolean" }
+        }
+      }
+    },
+    "permissions": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "events:subscribe",
+          "events:emit",
+          "channels:read",
+          "channels:write",
+          "messages:read",
+          "messages:write",
+          "voice:read",
+          "files:read",
+          "files:write",
+          "ui:rail",
+          "ui:command_palette",
+          "ui:message_action",
+          "ui:settings_tab",
+          "storage:module",
+          "server:kv",
+          "server:routes",
+          "server:ws",
+          "server:webhook",
+          "mcp:tools",
+          "telemetry:read"
+        ]
+      }
+    },
+    "entrypoints": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "client": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "slot": {
+              "type": "string",
+              "enum": ["rail", "modal", "panel", "widget", "settings_tab", "background"]
+            },
+            "view_type": {
+              "type": "string",
+              "enum": ["declarative", "builtin"]
+            },
+            "builtin_view": { "type": "string" },
+            "title": { "type": "string", "maxLength": 64 },
+            "subtitle": { "type": "string", "maxLength": 120 },
+            "declarative_markdown": { "type": "string", "maxLength": 8192 },
+            "actions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "label"],
+                "properties": {
+                  "id": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,48}$" },
+                  "label": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "server_action": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,48}$" },
+                  "event_topic": { "type": "string" },
+                  "input_label": { "type": "string", "maxLength": 64 }
+                }
+              }
+            }
+          }
+        },
+        "server": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "routes": { "type": "array", "items": { "type": "string" } },
+            "ws_events": { "type": "array", "items": { "type": "string" } },
+            "actions": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{1,48}$" }
+            },
+            "webhook_url": { "type": "string", "format": "uri" },
+            "kv_namespaces": {
+              "type": "array",
+              "maxItems": 32,
+              "items": { "type": "string" }
+            },
+            "allow_member_emit": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "settings_schema": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "type", "label"],
+        "properties": {
+          "key": { "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,47}$" },
+          "type": { "type": "string", "enum": ["boolean", "string", "number", "select"] },
+          "label": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "description": { "type": "string", "maxLength": 280 },
+          "default": {},
+          "min": { "type": "number" },
+          "max": { "type": "number" },
+          "options": { "type": "array", "items": { "type": "string" } },
+          "secret": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

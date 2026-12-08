@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -86,7 +85,7 @@ func (s *Server) CreateBot(ownerUserID string, p CreateBotParams) (store.Bot, st
 	if err != nil {
 		return store.Bot{}, "", err
 	}
-	var idPub []byte
+	idPub := []byte{}
 	hasClientE2EEKey := false
 	if strings.TrimSpace(p.IdentityPubkey) != "" {
 		idPub, err = decodeB64Any(strings.TrimSpace(p.IdentityPubkey))
@@ -94,12 +93,6 @@ func (s *Server) CreateBot(ownerUserID string, p CreateBotParams) (store.Bot, st
 			return store.Bot{}, "", fmt.Errorf("%w: identity_pubkey must decode to 32 bytes", errInvalidParams)
 		}
 		hasClientE2EEKey = true
-	} else {
-		priv, err := ecdh.X25519().GenerateKey(rand.Reader)
-		if err != nil {
-			return store.Bot{}, "", err
-		}
-		idPub = priv.PublicKey().Bytes()
 	}
 
 	rawKey, prefix, hash, err := auth.NewMCPAPIKey()
@@ -204,6 +197,13 @@ func (s *Server) RotateBotKey(botID, issuedBy string) (store.MCPAPIKey, string, 
 	}
 	if err := s.store.RotateBotAPIKey(botID, k, now); err != nil {
 		return store.MCPAPIKey{}, "", err
+	}
+	if s.auth != nil {
+		s.auth.RevokeWebSocketTicketsForUser(bot.UserID)
+	}
+	if s.hub != nil {
+		s.hub.DisconnectUser(bot.UserID)
+		s.hub.DisconnectDevice("bot-" + bot.BotID)
 	}
 	return k, rawKey, nil
 }
@@ -342,6 +342,7 @@ func (s *Server) registerBotTools() {
 				"enabled":          map[string]any{"type": "boolean"},
 				"allowed_channels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"scopes":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"identity_pubkey":  map[string]any{"type": "string"},
 			},
 		},
 		Handler: func(ctx context.Context, actor *Actor, args map[string]any) (any, error) {
@@ -393,17 +394,27 @@ func (s *Server) registerBotTools() {
 				}
 				patch.Scopes = &resolved
 			}
+			if v, has, err := optString(args, "identity_pubkey"); err != nil {
+				return nil, err
+			} else if has {
+				pub, err := decodeB64Any(strings.TrimSpace(v))
+				if err != nil || len(pub) != 32 {
+					return nil, fmt.Errorf("%w: identity_pubkey must decode to 32 bytes", errInvalidParams)
+				}
+				patch.IdentityPubkey = &pub
+			}
 
 			updated, err := s.store.UpdateBot(botID, patch, time.Now().Unix())
 			if err != nil {
 				return nil, err
 			}
-			if !updated.Enabled {
+			if !updated.Enabled || patch.AllowedChannels != nil || patch.Scopes != nil {
 				if s.auth != nil {
 					s.auth.RevokeWebSocketTicketsForUser(updated.UserID)
 				}
 				if s.hub != nil {
 					s.hub.DisconnectUser(updated.UserID)
+					s.hub.DisconnectDevice("bot-" + updated.BotID)
 				}
 			}
 			s.broadcastEvent("user.profile", map[string]any{
@@ -487,6 +498,7 @@ func (s *Server) registerBotTools() {
 				"bot_id":     map[string]any{"type": "string"},
 				"message_id": map[string]any{"type": "string"},
 				"channel_id": map[string]any{"type": "string"},
+				"channel":    map[string]any{"type": "string"},
 				"key_epoch":  map[string]any{"type": "integer", "minimum": 1},
 				"ciphertext": map[string]any{"type": "string"},
 				"nonce":      map[string]any{"type": "string"},
@@ -509,13 +521,6 @@ func (s *Server) registerBotTools() {
 			if !bot.Enabled {
 				return nil, fmt.Errorf("%w: bot %q is disabled", errForbidden, botID)
 			}
-			channelID, hasCh, err := optString(args, "channel_id")
-			if err != nil {
-				return nil, err
-			}
-			if !hasCh || channelID == "" {
-				channelID = "general"
-			}
 			botActor := &Actor{
 				KeyID:           actor.KeyID,
 				KeyPrefix:       actor.KeyPrefix,
@@ -525,9 +530,9 @@ func (s *Server) registerBotTools() {
 				Role:            "bot",
 				BotID:           bot.BotID,
 				Scopes:          newScopeMap(bot.Scopes),
-				AllowedChannels: newChannelMap(intersectStrings(sliceFromSet(actor.AllowedChannels), bot.AllowedChannels)),
+				AllowedChannels: intersectChannelGrants(actor.AllowedChannels, newChannelMap(bot.AllowedChannels)),
 			}
-			return s.sendMessageAs(botActor, bot.UserID, "bot-"+bot.BotID, "bot", args)
+			return s.sendMessageAs(actor, botActor, bot.UserID, "bot-"+bot.BotID, "bot", args)
 		},
 	})
 
@@ -563,6 +568,9 @@ func (s *Server) registerBotTools() {
 			if err != nil {
 				return nil, err
 			}
+			if !bot.HasClientE2EEKey || len(bot.IdentityPubkey) != 32 {
+				return nil, fmt.Errorf("%w: bot has no client-generated 32-byte E2EE identity_pubkey", errInvalidParams)
+			}
 			rawKeys, ok := args["keys"].([]any)
 			if !ok || len(rawKeys) == 0 {
 				return nil, fmt.Errorf("%w: keys array is required", errInvalidParams)
@@ -597,15 +605,4 @@ func (s *Server) registerBotTools() {
 			return map[string]any{"ok": true, "bot_id": botID, "count": len(toSave)}, nil
 		},
 	})
-}
-
-func sliceFromSet(m map[string]struct{}) []string {
-	if len(m) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	return out
 }

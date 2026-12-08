@@ -1,13 +1,13 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { b64uDecode, b64uEncode, decryptMessage, randomBytes, sealRoomKey, type UserKeyBundle } from "@/lib/crypto";
+import { b64uDecode, b64uEncode, decryptMessage, encryptBundle, randomBytes, sealRoomKey, type UserKeyBundle } from "@/lib/crypto";
 import { getAndroidBridge, requestNotifyPermission, showBrowserNotification, soundManager } from "@/lib/sound";
 import { upsertOrderedChatMessage } from "@/lib/chat-message-order";
 import { MAX_CHAT_MESSAGES_PER_CHANNEL } from "@/lib/chat-message-window";
 import type { ChatMessage, Member, PollVote } from "@/lib/chat-types";
 import { loadChannelNotifyModes, shouldNotifyForChannelMessage, textMentionsUser } from "@/lib/channel-notifications";
-import { upsertEncryptedSearchEntries } from "@/lib/encrypted-search-index";
+import { deleteEncryptedSearchEntry, upsertEncryptedSearchEntries } from "@/lib/encrypted-search-index";
 import { getWebSocketReconnectDelay } from "@/lib/reconnect-backoff";
 import {
   WS_DISCONNECT_BANNER_GRACE_MS,
@@ -30,6 +30,10 @@ export interface ServerMetricsState {
   num_cpu: number;
   alloc_mb: number;
   sys_mb: number;
+  ram_available?: boolean;
+  ram_used_mb?: number;
+  ram_total_mb?: number;
+  ram_percent?: number;
   ws_clients: number;
   db_messages: number;
   load_high: boolean;
@@ -41,6 +45,9 @@ export interface ServerMetricsState {
   active_bots?: number;
   active_mcp_keys?: number;
   fips140_enabled?: boolean;
+  sfu_rooms?: number;
+  sfu_peers?: number;
+  tamagotchi_enabled?: boolean;
 }
 
 export interface WbRemoteEventState {
@@ -86,11 +93,17 @@ export interface UseWebSocketConnectionParams {
   restoreOutboxForUser: (userId: string) => void;
   flushOutbox: (ws: WebSocket | null) => void;
   markMessageDelivered: (msgId: string, seq?: number) => void;
+  reconcileDeliveredMessages?: (persisted: Array<{ message_id: string; seq?: number }>) => void;
   markMessageFailed: (msgId: string) => void;
   handleIncomingTyping: (channelId: string, userId: string, active: boolean) => void;
   clearPeerTyping: (channelId: string, userId: string) => void;
   handleIncomingCallSignal: (payload: Record<string, unknown>, sess: SessionData) => void;
+  handleIncomingCallClaimed?: (payload: Record<string, unknown>) => void;
   handleIncomingSfuEvent?: (eventType: string, payload: Record<string, unknown>) => void;
+  handleIncomingVoiceEvent?: (eventType: string, payload: Record<string, unknown>) => void;
+  onWsReconnected?: () => void;
+  handleModuleWsEvent?: (eventType: string, payload: Record<string, unknown>) => void;
+  isSoundpadEnabledRef?: React.MutableRefObject<boolean>;
   setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
   setMembers: React.Dispatch<React.SetStateAction<Member[]>>;
   setHasMoreByChannel: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
@@ -142,11 +155,17 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     restoreOutboxForUser,
     flushOutbox,
     markMessageDelivered,
+    reconcileDeliveredMessages,
     markMessageFailed,
     handleIncomingTyping,
     clearPeerTyping,
     handleIncomingCallSignal,
+    handleIncomingCallClaimed,
     handleIncomingSfuEvent,
+    handleIncomingVoiceEvent,
+    onWsReconnected,
+    handleModuleWsEvent,
+    isSoundpadEnabledRef,
     setMessages,
     setMembers,
     setHasMoreByChannel,
@@ -175,6 +194,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
   const [myPresenceStatus, setMyPresenceStatus] = useState<"online" | "idle" | "dnd">("online");
 
   const myPresenceStatusRef = useRef<"online" | "idle" | "dnd">("online");
+  const hydratedPresenceRef = useRef(false);
   const lastWsPongRef = useRef<number>(Date.now());
   const lastWsProbeRef = useRef<number>(0);
   const wbSeqRef = useRef(0);
@@ -182,6 +202,12 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
   useEffect(() => {
     myPresenceStatusRef.current = myPresenceStatus;
   }, [myPresenceStatus]);
+
+  useEffect(() => {
+    if (!session) {
+      hydratedPresenceRef.current = false;
+    }
+  }, [session]);
 
   useEffect(() => {
     if (wsConnected) {
@@ -350,12 +376,17 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     decodeWireMessage,
     flushOutbox,
     handleIncomingCallSignal,
+    handleIncomingCallClaimed,
     handleIncomingSfuEvent,
     handleIncomingTyping,
+    handleIncomingVoiceEvent,
+    onWsReconnected,
+    handleModuleWsEvent,
     loadChannelMessages,
     markMessageDelivered,
     markMessageFailed,
     persistSession,
+    reconcileDeliveredMessages,
     refreshChannels,
     refreshMembers,
     restoreOutboxForUser,
@@ -369,12 +400,17 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     decodeWireMessage,
     flushOutbox,
     handleIncomingCallSignal,
+    handleIncomingCallClaimed,
     handleIncomingSfuEvent,
     handleIncomingTyping,
+    handleIncomingVoiceEvent,
+    onWsReconnected,
+    handleModuleWsEvent,
     loadChannelMessages,
     markMessageDelivered,
     markMessageFailed,
     persistSession,
+    reconcileDeliveredMessages,
     refreshChannels,
     refreshMembers,
     restoreOutboxForUser,
@@ -432,6 +468,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
           reconnectAttempts = 0;
           setWsConnected(true);
           wsHandlersRef.current.flushOutbox(ws);
+          wsHandlersRef.current.onWsReconnected?.();
           wsHandlersRef.current.loadChannelMessages(activeChannelRef.current, 0, session.token).catch(() => {});
         };
 
@@ -476,6 +513,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
                 .map((r) => wsHandlersRef.current.decodeWireMessage(r, sess.bundle))
                 .filter(Boolean) as ChatMessage[];
               setMessages(decoded);
+              wsHandlersRef.current.reconcileDeliveredMessages?.(decoded);
               break;
             }
             case "msg.new": {
@@ -527,11 +565,27 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
                 if (m.channel_id === activeChannelRef.current) {
                   if (m.sender_user_id === sess.userId || isAtBottomRef.current) {
                     setTimeout(() => {
-                      if (feedRef.current) {
-                        feedRef.current.scrollTop = feedRef.current.scrollHeight;
+                      const feed = feedRef.current;
+                      if (feed) {
+                        const useSmooth =
+                          typeof document !== "undefined" &&
+                          document.documentElement.dataset.smoothScroll === "true" &&
+                          !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+                        if (typeof feed.scrollTo === "function") {
+                          try {
+                            feed.scrollTo({
+                              top: feed.scrollHeight,
+                              behavior: useSmooth ? "smooth" : ("instant" as ScrollBehavior),
+                            });
+                          } catch {
+                            feed.scrollTop = feed.scrollHeight;
+                          }
+                        } else {
+                          feed.scrollTop = feed.scrollHeight;
+                        }
                         wsHandlersRef.current.syncVisibleReadReceipts();
                       }
-                    }, 40);
+                    }, 20);
                   } else {
                     setUnreadBelow((n) => n + 1);
                   }
@@ -548,7 +602,9 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
                     if (clientSettingsRef.current.messageSounds || isMentioned) soundManager.playMessage();
                     if (document.hidden || !document.hasFocus()) {
                       if (isMentioned) {
-                        showBrowserNotification(`Упоминание от ${m.sender_user_id}`, m.text);
+                        const senderObj = membersRef.current.find((u) => u.user_id === m.sender_user_id);
+                        const senderLabel = senderObj?.display_name || senderObj?.username || m.sender_user_id;
+                        showBrowserNotification(`Упоминание от ${senderLabel}`, m.text);
                       } else {
                         showBrowserNotification("Новое сообщение в HyperCord", m.text);
                       }
@@ -672,7 +728,20 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
                       String(p.ciphertext),
                       String(p.nonce),
                     );
-                    return { ...m, text: String(body.text || m.text), edited_at: Number(p.edited_at || 0) };
+                    const nextText = String(body.text || m.text);
+                    if (sess.kekB64) {
+                      void upsertEncryptedSearchEntries(b64uDecode(sess.kekB64), [
+                        {
+                          message_id: m.message_id,
+                          channel_id: m.channel_id,
+                          sender_user_id: m.sender_user_id,
+                          created_at: m.created_at,
+                          text: nextText,
+                          file_name: m.file_name,
+                        },
+                      ]).catch(() => {});
+                    }
+                    return { ...m, text: nextText, edited_at: Number(p.edited_at || 0) };
                   } catch {
                     return m;
                   }
@@ -681,6 +750,9 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
               break;
             }
             case "msg.delete":
+              if (p.message_id) {
+                void deleteEncryptedSearchEntry(String(p.message_id)).catch(() => {});
+              }
               setMessages((prev) => prev.filter((m) => m.message_id !== p.message_id));
               break;
             case "msg.pin":
@@ -735,9 +807,18 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
               break;
             }
             case "presence":
-            case "presence.snapshot":
               wsHandlersRef.current.refreshMembers(sess.token).catch(() => {});
               break;
+            case "presence.snapshot": {
+              const selfSt = p.self_status;
+              if (selfSt === "online" || selfSt === "idle" || selfSt === "dnd") {
+                hydratedPresenceRef.current = true;
+                myPresenceStatusRef.current = selfSt;
+                setMyPresenceStatus(selfSt);
+              }
+              wsHandlersRef.current.refreshMembers(sess.token).catch(() => {});
+              break;
+            }
             case "channel.updated":
               wsHandlersRef.current.refreshChannels(sess.token).catch(() => {});
               break;
@@ -772,7 +853,10 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
               );
               break;
             case "fx.trigger":
+              // Strict DND: silence Soundpad audio and visual FX notifications completely while in DND.
+              if (myPresenceStatusRef.current === "dnd") break;
               if (p.effect === "soundpad" && p.sound_id) {
+                if (isSoundpadEnabledRef && !isSoundpadEnabledRef.current) break;
                 playSoundpadEffect(String(p.sound_id), sess.token);
                 break;
               }
@@ -824,39 +908,59 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
             }
             case "room.member_joined":
               if (sess.role === "admin" && p.user_id && p.identity_pubkey) {
-                const pub = b64uDecode(String(p.identity_pubkey));
-                const existingEpochs = Object.keys(sess.bundle.room_keys).map(Number);
-                const maxEpoch = existingEpochs.length > 0 ? Math.max(...existingEpochs) : 0;
-                const nextEpoch = maxEpoch + 1;
-                const newKey = randomBytes(32);
-                const newKeyB64 = b64uEncode(newKey);
-                const updatedBundle: UserKeyBundle = {
-                  ...sess.bundle,
-                  room_keys: { ...sess.bundle.room_keys, [String(nextEpoch)]: newKeyB64 },
-                };
-                wsHandlersRef.current.persistSession({ ...sess, bundle: updatedBundle });
+                void (async () => {
+                  try {
+                    const pub = b64uDecode(String(p.identity_pubkey));
+                    const existingEpochs = Object.keys(sess.bundle.room_keys).map(Number);
+                    const maxEpoch = existingEpochs.length > 0 ? Math.max(...existingEpochs) : 0;
+                    const nextEpoch = maxEpoch + 1;
+                    const newKey = randomBytes(32);
+                    const newKeyB64 = b64uEncode(newKey);
+                    const updatedBundle: UserKeyBundle = {
+                      ...sess.bundle,
+                      room_keys: { ...sess.bundle.room_keys, [String(nextEpoch)]: newKeyB64 },
+                    };
 
-                const keys: Array<{ epoch: number; user_id: unknown; encrypted_room_key: string }> = Object.entries(
-                  sess.bundle.room_keys,
-                ).map(([ep, rkB64]) => ({
-                  epoch: Number(ep),
-                  user_id: p.user_id,
-                  encrypted_room_key: sealRoomKey(b64uDecode(rkB64), pub),
-                }));
-                keys.push({ epoch: nextEpoch, user_id: p.user_id, encrypted_room_key: sealRoomKey(newKey, pub) });
-                for (const m of membersRef.current) {
-                  if (m.user_id !== p.user_id && m.identity_pubkey) {
-                    keys.push({
-                      epoch: nextEpoch,
-                      user_id: m.user_id,
-                      encrypted_room_key: sealRoomKey(newKey, b64uDecode(m.identity_pubkey)),
-                    });
-                  }
-                }
-                wsHandlersRef.current
-                  .apiFetch("/api/room/keys", { method: "POST", body: JSON.stringify({ keys }) }, sess.token)
-                  .catch(() => {});
+                    const keys: Array<{ epoch: number; user_id: unknown; encrypted_room_key: string }> = Object.entries(
+                      sess.bundle.room_keys,
+                    ).map(([ep, rkB64]) => ({
+                      epoch: Number(ep),
+                      user_id: p.user_id,
+                      encrypted_room_key: sealRoomKey(b64uDecode(rkB64), pub),
+                    }));
+                    keys.push({ epoch: nextEpoch, user_id: p.user_id, encrypted_room_key: sealRoomKey(newKey, pub) });
+                    for (const m of membersRef.current) {
+                      if (m.user_id !== p.user_id && m.identity_pubkey) {
+                        keys.push({
+                          epoch: nextEpoch,
+                          user_id: m.user_id,
+                          encrypted_room_key: sealRoomKey(newKey, b64uDecode(m.identity_pubkey)),
+                        });
+                      }
+                    }
+                    await wsHandlersRef.current.apiFetch(
+                      "/api/room/keys",
+                      { method: "POST", body: JSON.stringify({ keys }) },
+                      sess.token,
+                    );
+                    // Persist updated admin bundle only AFTER server accepts POST /api/room/keys.
+                    wsHandlersRef.current.persistSession({ ...sess, bundle: updatedBundle });
+                    const encB = encryptBundle(updatedBundle, b64uDecode(sess.kekB64));
+                    await wsHandlersRef.current.apiFetch(
+                      "/api/users/me/bundle",
+                      {
+                        method: "PUT",
+                        body: JSON.stringify({ enc_key_bundle: encB, bundle_version: sess.bundleVersion || 1 }),
+                      },
+                      sess.token,
+                    );
+                  } catch {}
+                })();
               }
+              wsHandlersRef.current.refreshMembers(sess.token).catch(() => {});
+              break;
+            case "room.members_changed":
+            case "user.permissions_updated":
               wsHandlersRef.current.refreshMembers(sess.token).catch(() => {});
               break;
             case "room.key_updated":
@@ -864,6 +968,32 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
               break;
             case "signal": {
               wsHandlersRef.current.handleIncomingCallSignal(p, sess);
+              break;
+            }
+            case "call.claimed": {
+              wsHandlersRef.current.handleIncomingCallClaimed?.(p);
+              break;
+            }
+            case "voice.snapshot":
+            case "voice.room_update":
+            case "voice.speaking":
+            case "voice.key_dist":
+            case "voice.key_request":
+            case "voice.evicted":
+            case "voice.error": {
+              wsHandlersRef.current.handleIncomingVoiceEvent?.(env.t, p);
+              break;
+            }
+            case "sfu.track_meta":
+            case "sfu.telemetry":
+            case "sfu.evicted":
+            case "sfu.rejoin_required": {
+              wsHandlersRef.current.handleIncomingSfuEvent?.(env.t, p);
+              break;
+            }
+            case "module.updated":
+            case "module.event": {
+              wsHandlersRef.current.handleModuleWsEvent?.(env.t, p);
               break;
             }
           }
@@ -965,6 +1095,8 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
 
   const changePresenceStatus = useCallback(
     (st: "online" | "idle" | "dnd") => {
+      hydratedPresenceRef.current = true;
+      myPresenceStatusRef.current = st;
       setMyPresenceStatus(st);
       sendWsEvent(wsRef.current, "presence.status", { status: st });
     },
@@ -977,6 +1109,7 @@ export function useWebSocketConnection(params: UseWebSocketConnectionParams) {
     pingMs,
     serverMetrics,
     myPresenceStatus,
+    myPresenceStatusRef,
     changePresenceStatus,
   };
 }

@@ -61,5 +61,26 @@
   "Message": "Port web client to Next.js, implement 16 features, E2E tests, and Caddy HTTPS",
   "Tags": [],
   "Fingerprint": "a8f3eaa26294c3c020de5428e17adad30ec2d2f2:server/internal/api/handlers.go:generic-api-key:829"
+ },
+ {
+  "RuleID": "generic-api-key",
+  "Description": "Detected a Generic API Key, potentially exposing access to various services and sensitive operations.",
+  "StartLine": 1531,
+  "EndLine": 1531,
+  "StartColumn": 139,
+  "EndColumn": 184,
+  "Match": "nSec-WebSocket-Key: REDACTED\\r",
+  "Secret": "REDACTED",
+  "File": "server/internal/ws/sfu_ice_delivery_test.go",
+  "SymlinkFile": "",
+  "Commit": "1734a160286def9880eeb5252015157322bef20b",
+  "Link": "https://github.com/Forexpuk/hypercord/blob/1734a160286def9880eeb5252015157322bef20b/server/internal/ws/sfu_ice_delivery_test.go#L1531",
+  "Entropy": 4.168296,
+  "Author": "Forexpuk",
+  "Email": "362463852+Forexpuk@users.noreply.github.com",
+  "Date": "2026-12-08T13:20:27Z",
+  "Message": "fix(server): scope SFU disconnect cleanup to captured peer",
+  "Tags": [],
+  "Fingerprint": "1734a160286def9880eeb5252015157322bef20b:server/internal/ws/sfu_ice_delivery_test.go:generic-api-key:1531"
  }
 ]

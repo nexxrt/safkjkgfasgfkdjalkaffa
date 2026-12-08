@@ -21,6 +21,7 @@ public sealed class MainForm : Form
     private const int HotkeyPttId = 0x4802;       // Ctrl+Shift+V
     private const uint ModControl = 0x0002;
     private const uint ModShift = 0x0004;
+    private const uint ModNoRepeat = 0x4000;
     private const uint VkM = 0x4D;
     private const uint VkV = 0x56;
     private const int WmHotkey = 0x0312;
@@ -37,6 +38,7 @@ public sealed class MainForm : Form
     private bool _isPipMode;
     private bool _pttPressed;
     private int _unreadCount;
+    private IntPtr _currentIconHandle;
     private Rectangle _savedBounds;
     private FormWindowState _savedWindowState = FormWindowState.Normal;
 
@@ -55,6 +57,10 @@ public sealed class MainForm : Form
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
     [StructLayout(LayoutKind.Sequential)]
     private struct FLASHWINFO
     {
@@ -72,7 +78,7 @@ public sealed class MainForm : Form
         Text = "HyperCord";
         MinimumSize = new Size(420, 600);
         BackColor = Color.FromArgb(30, 31, 34); // #1E1F22
-        Icon = CreateAppIcon(0);
+        Icon = CreateAppIcon(0, out _currentIconHandle);
 
         ApplySavedWindowBounds();
         EnableDarkTitleBar();
@@ -121,7 +127,15 @@ public sealed class MainForm : Form
         };
         ResizeEnd += (_, _) => SaveWindowBounds();
         FormClosing += OnMainFormClosing;
-        FormClosed += (_, _) => UnregisterGlobalHotkeys();
+        FormClosed += (_, _) =>
+        {
+            UnregisterGlobalHotkeys();
+            if (_currentIconHandle != IntPtr.Zero)
+            {
+                DestroyIcon(_currentIconHandle);
+                _currentIconHandle = IntPtr.Zero;
+            }
+        };
     }
 
     private void ApplySavedWindowBounds()
@@ -178,6 +192,7 @@ public sealed class MainForm : Form
     private void SwitchServer(string url)
     {
         if (!UrlPolicy.TryNormalizeServerUrl(url, out var normalized)) return;
+        _pttPressed = false;
         _config.ServerUrl = normalized!.ToString().TrimEnd('/');
         _config.Save();
         _webView.CoreWebView2?.Navigate(_config.ServerUrl);
@@ -223,8 +238,8 @@ public sealed class MainForm : Form
     {
         try
         {
-            RegisterHotKey(Handle, HotkeyToggleMicId, ModControl | ModShift, VkM);
-            RegisterHotKey(Handle, HotkeyPttId, ModControl | ModShift, VkV);
+            RegisterHotKey(Handle, HotkeyToggleMicId, ModControl | ModShift | ModNoRepeat, VkM);
+            RegisterHotKey(Handle, HotkeyPttId, ModControl | ModShift | ModNoRepeat, VkV);
         }
         catch
         {
@@ -278,10 +293,12 @@ public sealed class MainForm : Form
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
             var tag = doc.RootElement.TryGetProperty("tag_name", out var tEl) ? tEl.GetString() ?? "" : "";
             var htmlUrl = doc.RootElement.TryGetProperty("html_url", out var uEl) ? uEl.GetString() ?? "" : "";
-            var curVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.5.0";
-            var latestClean = tag.TrimStart('v');
+            var asm = Assembly.GetExecutingAssembly();
+            var infoVer = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            var curVer = (!string.IsNullOrWhiteSpace(infoVer) ? infoVer.Split('+')[0] : asm.GetName().Version?.ToString(3)) ?? "1.6.0";
+            var latestClean = tag.TrimStart('v', 'V');
 
-            if (!string.IsNullOrEmpty(latestClean) && latestClean != curVer)
+            if (UrlPolicy.IsNewerSemver(latestClean, curVer))
             {
                 var choice = MessageBox.Show(
                     this,
@@ -310,10 +327,18 @@ public sealed class MainForm : Form
         unread = Math.Max(0, unread);
         if (unread == _unreadCount) return;
         _unreadCount = unread;
-        var nextIcon = CreateAppIcon(unread);
+        var prevIcon = Icon;
+        var prevHandle = _currentIconHandle;
+        var nextIcon = CreateAppIcon(unread, out var nextHandle);
+        _currentIconHandle = nextHandle;
         Icon = nextIcon;
         _trayIcon.Icon = nextIcon;
         _trayIcon.Text = unread > 0 ? $"HyperCord ({unread})" : "HyperCord";
+        prevIcon?.Dispose();
+        if (prevHandle != IntPtr.Zero)
+        {
+            DestroyIcon(prevHandle);
+        }
     }
 
     private void EnableDarkTitleBar()
@@ -566,7 +591,7 @@ public sealed class MainForm : Form
         }
     }
 
-    private static Icon CreateAppIcon(int unreadCount)
+    private static Icon CreateAppIcon(int unreadCount, out IntPtr hIcon)
     {
         using var bmp = new Bitmap(64, 64);
         using (var g = Graphics.FromImage(bmp))
@@ -598,6 +623,7 @@ public sealed class MainForm : Form
                 g.DrawString(label, font, whiteBrush, 48 - sz.Width / 2f, 16 - sz.Height / 2f);
             }
         }
-        return Icon.FromHandle(bmp.GetHicon());
+        hIcon = bmp.GetHicon();
+        return Icon.FromHandle(hIcon);
     }
 }

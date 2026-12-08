@@ -258,11 +258,12 @@ func TestMCPAuthSecurityAndHTTPGuards(t *testing.T) {
 	}
 
 	// 12. MCP_ENABLED=false disables /mcp cleanly (404)
+	validBootstrap := "hc_test_bootstrap_9f8e7d6c5b4a3210_ZyXwVu"
 	disabledEnv := newTestEnv(t, func(c *config.Config) {
 		c.MCPEnabled = false
-		c.MCPBootstrapKey = strings.Repeat("a", 32)
+		c.MCPBootstrapKey = validBootstrap
 	})
-	if rec := callHTTP(t, disabledEnv.srv, http.MethodPost, "/mcp", strings.Repeat("a", 32), rpcBody(t, 1, "ping", nil), ""); rec.Code != http.StatusNotFound {
+	if rec := callHTTP(t, disabledEnv.srv, http.MethodPost, "/mcp", validBootstrap, rpcBody(t, 1, "ping", nil), ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("disabled MCP status = %d, want 404", rec.Code)
 	}
 
@@ -439,7 +440,7 @@ func TestMCPKanbanConcurrencyAndRegression(t *testing.T) {
 }
 
 func TestMCPNoSecretLeakageAndBotsLifecycle(t *testing.T) {
-	bootstrap := strings.Repeat("b", 40)
+	bootstrap := "hc_test_bootstrap_9f8e7d6c5b4a3210_ZyXwVuTs"
 	env := newTestEnv(t, func(c *config.Config) {
 		c.MCPBootstrapKey = bootstrap
 	})

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   b64uDecode,
   b64uEncode,
@@ -100,6 +100,56 @@ async function readResponseTextBounded(response: Response, maxBytes = 512): Prom
   }
 }
 
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+function scrollElementInstant(el: HTMLElement | null, top: number) {
+  if (!el) return;
+  if (typeof el.scrollTo === "function") {
+    try {
+      el.scrollTo({ top, behavior: "instant" as ScrollBehavior });
+      return;
+    } catch {}
+  }
+  el.scrollTop = top;
+}
+
+function shouldUseSmoothScroll(): boolean {
+  if (typeof document === "undefined" || typeof window === "undefined") return false;
+  if (document.documentElement.dataset.smoothScroll !== "true") return false;
+  return !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+}
+
+function scrollElementToBottomLive(el: HTMLElement | null) {
+  if (!el) return;
+  const behavior: ScrollBehavior = shouldUseSmoothScroll() ? "smooth" : ("instant" as ScrollBehavior);
+  if (typeof el.scrollTo === "function") {
+    try {
+      el.scrollTo({ top: el.scrollHeight, behavior });
+      return;
+    } catch {}
+  }
+  el.scrollTop = el.scrollHeight;
+}
+
+interface SavedChannelScroll {
+  atBottom?: boolean;
+  scrollTop?: number;
+  anchorMessageId?: string;
+  anchorOffset?: number;
+}
+
+function readSavedChannelScroll(channelId: string): SavedChannelScroll | null {
+  if (typeof window === "undefined" || !channelId) return null;
+  try {
+    const raw = localStorage.getItem(`hc_scroll_${channelId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedChannelScroll;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface UseChatMessagesParams {
   session: SessionData | null;
   sessionRef: React.MutableRefObject<SessionData | null>;
@@ -121,6 +171,7 @@ export interface UseChatMessagesParams {
   setShowFilesDrawer: React.Dispatch<React.SetStateAction<boolean>>;
   setCipherEmojis: React.Dispatch<React.SetStateAction<string[] | null>>;
   onClearComposer: () => void;
+  onMessagesLoaded?: (decoded: ChatMessage[]) => void;
   setTypingStateForPeerClear?: never;
 }
 
@@ -148,6 +199,7 @@ export function useChatMessages({
   setShowFilesDrawer,
   setCipherEmojis,
   onClearComposer,
+  onMessagesLoaded,
 }: Omit<UseChatMessagesParams, "setTypingStateForPeerClear">) {
   const [channels, setChannels] = useState<Channel[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
@@ -177,6 +229,9 @@ export function useChatMessages({
   const lastSentReadSeqRef = useRef<Record<string, number>>({});
   const historyLoadsRef = useRef(new Set<string>());
   const needInitialScrollRef = useRef(true);
+  const prevChannelIdRef = useRef<string>(activeChannelId);
+  const restoringScrollRef = useRef(false);
+  const suppressScrollSaveUntilRef = useRef(0);
   const isAtBottomRef = useRef(true);
   const feedRef = useRef<HTMLDivElement | null>(null);
   const feedContentRef = useRef<HTMLDivElement | null>(null);
@@ -185,19 +240,17 @@ export function useChatMessages({
   const msgRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   useEffect(() => {
-    activeChannelRef.current = activeChannelId;
-    needInitialScrollRef.current = true;
     try {
       if (activeChannelId) localStorage.setItem("hc_last_channel_id", activeChannelId);
     } catch {}
-  }, [activeChannelId, activeChannelRef]);
+  }, [activeChannelId]);
 
   useEffect(() => {
     const content = feedContentRef.current;
     if (!content || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
       if (isAtBottomRef.current && feedRef.current) {
-        feedRef.current.scrollTop = feedRef.current.scrollHeight;
+        scrollElementInstant(feedRef.current, feedRef.current.scrollHeight);
       }
     });
     ro.observe(content);
@@ -206,32 +259,86 @@ export function useChatMessages({
     };
   }, [session, activeChannelId]);
 
-  useEffect(() => {
+  const restoreChannelScrollInstant = useCallback(
+    (channelId: string) => {
+      const feed = feedRef.current;
+      if (!feed) return;
+      restoringScrollRef.current = true;
+      // Suppress synthetic scroll events fired by layout/DM CSS grid-template-columns transition (~165ms)
+      suppressScrollSaveUntilRef.current = (typeof performance !== "undefined" ? performance.now() : Date.now()) + 260;
+      const releaseRestore = () => {
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            restoringScrollRef.current = false;
+          });
+        } else {
+          restoringScrollRef.current = false;
+        }
+      };
+
+      const saved = readSavedChannelScroll(channelId);
+      if (saved && saved.atBottom === false) {
+        let targetTop: number | null = null;
+        if (saved.anchorMessageId && msgRefs.current[saved.anchorMessageId]) {
+          const node = msgRefs.current[saved.anchorMessageId]!;
+          const feedRect = feed.getBoundingClientRect();
+          const nodeRect = node.getBoundingClientRect();
+          targetTop = Math.max(0, feed.scrollTop + (nodeRect.top - feedRect.top) - (saved.anchorOffset || 0));
+        } else if (typeof saved.scrollTop === "number") {
+          targetTop = Math.max(0, saved.scrollTop);
+        }
+        if (targetTop !== null) {
+          const maxScroll = Math.max(0, feed.scrollHeight - feed.clientHeight);
+          const clampedTop = Math.min(targetTop, maxScroll);
+          scrollElementInstant(feed, clampedTop);
+          const nowAtBottom = maxScroll - clampedTop <= 48;
+          isAtBottomRef.current = nowAtBottom;
+          setIsAtBottom(nowAtBottom);
+          if (nowAtBottom) setUnreadBelow(0);
+          releaseRestore();
+          return;
+        }
+      }
+      scrollElementInstant(feed, feed.scrollHeight);
+      isAtBottomRef.current = true;
+      setIsAtBottom(true);
+      setUnreadBelow(0);
+      releaseRestore();
+    },
+    [],
+  );
+
+  const activeChannelMsgCount = useMemo(
+    () => messages.reduce((acc, m) => (m.channel_id === activeChannelId ? acc + 1 : acc), 0),
+    [messages, activeChannelId],
+  );
+
+  // Use layout effect so channel/DM switch detection & scroll positioning run synchronously BEFORE browser paint!
+  useIsomorphicLayoutEffect(() => {
     if (!session) {
       needInitialScrollRef.current = true;
+      prevChannelIdRef.current = activeChannelId;
+      lastSentReadSeqRef.current = {};
       return;
     }
+    if (prevChannelIdRef.current !== activeChannelId) {
+      prevChannelIdRef.current = activeChannelId;
+      activeChannelRef.current = activeChannelId;
+      needInitialScrollRef.current = true;
+      suppressScrollSaveUntilRef.current = (typeof performance !== "undefined" ? performance.now() : Date.now()) + 260;
+    }
     if (needInitialScrollRef.current && !initialLoading && feedRef.current) {
-      const scrollDown = () => {
-        if (!feedRef.current) return;
-        feedRef.current.scrollTop = feedRef.current.scrollHeight;
-        isAtBottomRef.current = true;
-        setIsAtBottom(true);
-        setUnreadBelow(0);
-      };
-      scrollDown();
-      requestAnimationFrame(scrollDown);
-      setTimeout(scrollDown, 80);
+      restoreChannelScrollInstant(activeChannelId);
       needInitialScrollRef.current = false;
     }
-  }, [session, activeChannelId, initialLoading, messages.length]);
+  }, [session, activeChannelId, activeChannelRef, initialLoading, activeChannelMsgCount, restoreChannelScrollInstant]);
 
   useEffect(() => {
     const vv = typeof window !== "undefined" ? window.visualViewport : null;
     if (!vv) return;
     const onResize = () => {
       if (isAtBottomRef.current && feedRef.current) {
-        feedRef.current.scrollTop = feedRef.current.scrollHeight;
+        scrollElementInstant(feedRef.current, feedRef.current.scrollHeight);
       }
     };
     vv.addEventListener("resize", onResize);
@@ -413,9 +520,11 @@ export function useChatMessages({
       seq: Number(raw.seq || 0),
       message_id: String(raw.message_id),
       channel_id: String(raw.channel_id || "general"),
-      sender_user_id: String(raw.sender_user_id),
-      sender_device_id: String(raw.sender_device_id),
+      sender_user_id: raw.sender_user_id ? String(raw.sender_user_id) : "",
+      sender_device_id: String(raw.sender_device_id || ""),
       key_epoch: epoch,
+      is_system: Boolean(raw.is_system),
+      system_type: typeof raw.system_type === "string" && raw.system_type ? raw.system_type : undefined,
       text,
       reply_to,
       thread_root_id,
@@ -481,6 +590,9 @@ export function useChatMessages({
         );
         const arr = (res.messages || []) as Record<string, unknown>[];
         const decoded = arr.map((r) => decodeWireMessage(r, sess.bundle)).filter(Boolean) as ChatMessage[];
+        if (decoded.length > 0) {
+          onMessagesLoaded?.(decoded);
+        }
         if (decoded.length > 0 && sess.kekB64) {
           void upsertEncryptedSearchEntries(
             b64uDecode(sess.kekB64),
@@ -559,7 +671,7 @@ export function useChatMessages({
           }
           requestAnimationFrame(() => {
             if (feedRef.current) {
-              feedRef.current.scrollTop = feedRef.current.scrollHeight;
+              scrollElementInstant(feedRef.current, feedRef.current.scrollHeight);
               isAtBottomRef.current = true;
               setIsAtBottom(true);
             }
@@ -574,25 +686,8 @@ export function useChatMessages({
             [channelId]: initialCacheDisjoint,
           }));
           requestAnimationFrame(() => {
-            if (feedRef.current) {
-              let restored = false;
-              try {
-                const raw = localStorage.getItem(`hc_scroll_${channelId}`);
-                if (raw) {
-                  const saved = JSON.parse(raw) as { atBottom?: boolean; scrollTop?: number };
-                  if (saved && saved.atBottom === false && typeof saved.scrollTop === "number") {
-                    feedRef.current.scrollTop = saved.scrollTop;
-                    isAtBottomRef.current = false;
-                    setIsAtBottom(false);
-                    restored = true;
-                  }
-                }
-              } catch {}
-              if (!restored) {
-                feedRef.current.scrollTop = feedRef.current.scrollHeight;
-                isAtBottomRef.current = true;
-                setIsAtBottom(true);
-              }
+            if (activeChannelRef.current === channelId) {
+              restoreChannelScrollInstant(channelId);
             }
           });
         }
@@ -693,12 +788,33 @@ export function useChatMessages({
           alert("Нет ключа комнаты для эпохи этого сообщения.");
           return;
         }
+        const editBody: Record<string, unknown> = {
+          text: finalText,
+          ...(editingMsg.reply_to ? { reply_to: editingMsg.reply_to } : {}),
+          ...(editingMsg.thread_root_id ? { thread_root_id: editingMsg.thread_root_id } : {}),
+          ...(editingMsg.poll ? { poll: editingMsg.poll } : {}),
+          ...(editingMsg.file_blob_id
+            ? {
+                file_blob_id: editingMsg.file_blob_id,
+                file_name: editingMsg.file_name,
+                file_size: editingMsg.file_size,
+                ...(editingMsg.file_width && editingMsg.file_height
+                  ? { file_width: editingMsg.file_width, file_height: editingMsg.file_height }
+                  : {}),
+                file_key: editingMsg.file_key,
+                file_encryption_version: editingMsg.file_encryption_version,
+                file_id: editingMsg.file_id,
+                file_chunk_size: editingMsg.file_chunk_size,
+                file_chunk_count: editingMsg.file_chunk_count,
+              }
+            : {}),
+        };
         const { ciphertext, nonce } = encryptMessage(
           b64uDecode(epochKeyB64),
           editingMsg.message_id,
           editingMsg.sender_device_id || session.deviceId,
           editingMsg.key_epoch,
-          { text: finalText, ...(editingMsg.reply_to ? { reply_to: editingMsg.reply_to } : {}) },
+          editBody,
         );
         if (!sendWsEvent(wsRef.current, "msg.edit", { message_id: editingMsg.message_id, ciphertext, nonce })) {
           forceReconnectRef.current?.();
@@ -767,7 +883,7 @@ export function useChatMessages({
       }
       outboxDeps.sendOutboxItemOverWs(ws, outboxItem);
       setReplyingTo(null);
-      setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: "smooth" }), 50);
+      setTimeout(() => scrollElementToBottomLive(feedRef.current), 40);
     },
     [
       activeChannelId,
@@ -962,16 +1078,25 @@ export function useChatMessages({
         try {
           await uploadFileV3Resumable(file, fileKey, fileId, new Set(), sendOneChunk, onChunkProgress);
         } catch (firstErr) {
-          // Resumable v3 retry: query received_chunks from server and resume only remaining chunks
-          try {
-            const statusRes = (await apiFetch(
-              `/api/files/${uploadId}/status`,
-              { method: "GET" },
-              uploadSession.token,
-            )) as unknown as ResumableUploadStatus;
-            const received = new Set<number>(Array.isArray(statusRes?.received_chunks) ? statusRes.received_chunks : []);
-            await uploadFileV3Resumable(file, fileKey, fileId, received, sendOneChunk, onChunkProgress);
-          } catch {
+          // Resumable v3 retry with backoff: query received_chunks from server and resume only remaining chunks
+          let resumed = false;
+          for (const backoffMs of [500, 1500]) {
+            await new Promise((r) => setTimeout(r, backoffMs));
+            try {
+              const statusRes = (await apiFetch(
+                `/api/files/${uploadId}/status`,
+                { method: "GET" },
+                uploadSession.token,
+              )) as unknown as ResumableUploadStatus;
+              const received = new Set<number>(
+                Array.isArray(statusRes?.received_chunks) ? statusRes.received_chunks : [],
+              );
+              await uploadFileV3Resumable(file, fileKey, fileId, received, sendOneChunk, onChunkProgress);
+              resumed = true;
+              break;
+            } catch {}
+          }
+          if (!resumed) {
             throw firstErr;
           }
         }
@@ -1028,6 +1153,7 @@ export function useChatMessages({
               key_epoch: roomKey.epoch,
               ciphertext,
               nonce,
+              has_file: true,
               ...(isSilentMsg ? { silent: true } : {}),
             },
             msgId,
@@ -1334,7 +1460,21 @@ export function useChatMessages({
           try {
             await writable?.abort?.();
           } catch {}
-          if ((error as Error)?.name === "AbortError") return;
+          if ((error as Error)?.name === "AbortError") {
+            updateFileTransfer(m.message_id, null);
+            return;
+          }
+          updateFileTransfer(m.message_id, {
+            id: m.message_id,
+            direction: "download",
+            fileName: filename,
+            phase: "error",
+            loadedBytes: 0,
+            totalBytes: m.file_size ?? 0,
+            percent: 0,
+            error: error instanceof Error ? error.message : "Ошибка скачивания",
+          });
+          setTimeout(() => updateFileTransfer(m.message_id, null), 4000);
           throw error;
         } finally {
           fileKey.fill(0);
@@ -1478,6 +1618,102 @@ export function useChatMessages({
   const pinnedMsgs = useMemo(() => channelMsgs.filter((m) => m.pinned), [channelMsgs]);
   const availableDays = useMemo(() => new Set(channelMsgs.map((m) => dayKeyFromUnix(m.created_at))), [channelMsgs]);
 
+  const loadAllFileMessages = useCallback(
+    async (channelFilter?: string | null): Promise<ChatMessage[]> => {
+      const sess = sessionRef.current;
+      if (!sess) return [];
+      const params = new URLSearchParams({ limit: "300" });
+      if (channelFilter) params.set("channel_id", channelFilter);
+      try {
+        const res = (await apiFetch(`/api/messages/files?${params.toString()}`, {}, sess.token)) as {
+          messages?: Record<string, unknown>[];
+        };
+        const rawList = Array.isArray(res?.messages) ? res.messages : [];
+        const byId = new Map<string, ChatMessage>();
+        // Include any locally cached file messages first
+        for (const m of messagesRef.current) {
+          if (m.file_blob_id && m.file_name && (!channelFilter || m.channel_id === channelFilter)) {
+            byId.set(m.message_id, m);
+          }
+        }
+        // Merge & decrypt server file messages across all accessible channels/DMs
+        for (const raw of rawList) {
+          const decoded = decodeWireMessage(raw, sess.bundle);
+          if (decoded && decoded.file_blob_id && decoded.file_name) {
+            byId.set(decoded.message_id, { ...decoded, delivery_status: "sent" });
+          }
+        }
+        return Array.from(byId.values()).sort((a, b) => b.created_at - a.created_at);
+      } catch {
+        return messagesRef.current.filter(
+          (m) => m.file_blob_id && m.file_name && (!channelFilter || m.channel_id === channelFilter),
+        );
+      }
+    },
+    [apiFetch, decodeWireMessage, messagesRef, sessionRef],
+  );
+
+  const readSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handleFeedScroll = useCallback(() => {
+    const feed = feedRef.current;
+    const chId = activeChannelRef.current;
+    if (!feed || !chId) return;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (restoringScrollRef.current || now < suppressScrollSaveUntilRef.current) {
+      return;
+    }
+    const distFromBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
+    const atBottom = distFromBottom <= 48;
+    isAtBottomRef.current = atBottom;
+    setIsAtBottom(atBottom);
+    if (atBottom) setUnreadBelow(0);
+    // Persist exact scroll position + first visible message anchor for instant channel switch restore
+    try {
+      let anchorMessageId: string | undefined;
+      let anchorOffset = 0;
+      if (!atBottom) {
+        const containerRect = feed.getBoundingClientRect();
+        const nodes = feed.querySelectorAll<HTMLElement>("[data-message-id]");
+        for (const node of nodes) {
+          const rect = node.getBoundingClientRect();
+          if (rect.bottom > containerRect.top + 8) {
+            anchorMessageId = node.dataset.messageId || undefined;
+            anchorOffset = Math.round(rect.top - containerRect.top);
+            break;
+          }
+        }
+      }
+      localStorage.setItem(
+        `hc_scroll_${chId}`,
+        JSON.stringify({ atBottom, scrollTop: Math.round(feed.scrollTop), anchorMessageId, anchorOffset }),
+      );
+    } catch {}
+    // Throttled viewport read receipt sync as user scrolls through unread messages
+    if (!readSyncTimerRef.current) {
+      readSyncTimerRef.current = setTimeout(() => {
+        readSyncTimerRef.current = null;
+        syncVisibleReadReceipts();
+      }, 150);
+    }
+  }, [activeChannelRef, syncVisibleReadReceipts]);
+
+  useEffect(() => {
+    if (!session || initialLoading || !activeChannelId) return;
+    const raf = requestAnimationFrame(() => {
+      syncVisibleReadReceipts();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [activeChannelId, channelMsgs.length, initialLoading, session, syncVisibleReadReceipts]);
+
+  useEffect(() => {
+    return () => {
+      if (readSyncTimerRef.current) {
+        clearTimeout(readSyncTimerRef.current);
+        readSyncTimerRef.current = null;
+      }
+    };
+  }, []);
+
   return {
     channels,
     setChannels,
@@ -1502,6 +1738,7 @@ export function useChatMessages({
     setInitialLoading,
     uploadingFile,
     activeUploadProgress,
+    dismissUploadProgress: useCallback(() => setActiveUploadProgress(null), []),
     fileTransfers,
     unreadBelow,
     setUnreadBelow,
@@ -1532,6 +1769,8 @@ export function useChatMessages({
     toggleTodoItem,
     toggleReaction,
     loadChannelMessages,
+    loadAllFileMessages,
+    handleFeedScroll,
     sendChannelRead,
     syncVisibleReadReceipts,
     sendTextMessage,

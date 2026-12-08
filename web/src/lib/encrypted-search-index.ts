@@ -148,6 +148,22 @@ export async function searchEncryptedIndex(
   }
 }
 
+export async function deleteEncryptedSearchEntry(messageId: string): Promise<void> {
+  if (!messageId) return;
+  const db = await openIndexDB();
+  if (!db) return;
+  try {
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      tx.objectStore(STORE_NAME).delete(messageId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } finally {
+    db.close();
+  }
+}
+
 export async function clearEncryptedSearchIndex(): Promise<void> {
   const db = await openIndexDB();
   if (!db) return;

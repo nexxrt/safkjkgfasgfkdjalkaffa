@@ -32,12 +32,14 @@ type serviceAccount struct {
 
 // Sender sends push notifications via Firebase Cloud Messaging HTTP v1 API.
 type Sender struct {
-	sa     serviceAccount
-	rsaKey *rsa.PrivateKey
-	client *http.Client
-	log    *slog.Logger
+	sa           serviceAccount
+	rsaKey       *rsa.PrivateKey
+	client       *http.Client
+	log          *slog.Logger
+	endpointBase string
 
 	mu          sync.Mutex
+	refreshMu   sync.Mutex
 	accessToken string
 	expiresAt   time.Time
 }
@@ -74,22 +76,36 @@ func NewSender(credentialsFile string, log *slog.Logger) (*Sender, error) {
 		return nil, fmt.Errorf("private key is not RSA")
 	}
 	return &Sender{
-		sa:     sa,
-		rsaKey: rsaKey,
-		client: &http.Client{Timeout: 10 * time.Second},
-		log:    log,
+		sa:           sa,
+		rsaKey:       rsaKey,
+		client:       &http.Client{Timeout: 10 * time.Second},
+		log:          log,
+		endpointBase: "https://fcm.googleapis.com",
 	}, nil
 }
 
 func (s *Sender) getAccessToken(ctx context.Context) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	s.mu.Lock()
 	if s.accessToken != "" && time.Now().Add(60*time.Second).Before(s.expiresAt) {
-		return s.accessToken, nil
+		tok := s.accessToken
+		s.mu.Unlock()
+		return tok, nil
 	}
+	s.mu.Unlock()
+
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+
+	s.mu.Lock()
+	if s.accessToken != "" && time.Now().Add(60*time.Second).Before(s.expiresAt) {
+		tok := s.accessToken
+		s.mu.Unlock()
+		return tok, nil
+	}
+	s.mu.Unlock()
 
 	now := time.Now().Unix()
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
@@ -138,12 +154,19 @@ func (s *Sender) getAccessToken(ctx context.Context) (string, error) {
 	if err := json.Unmarshal(body, &tokResp); err != nil {
 		return "", err
 	}
+	if strings.TrimSpace(tokResp.AccessToken) == "" || tokResp.ExpiresIn <= 0 {
+		return "", errors.New("invalid oauth token response: empty access_token or non-positive expires_in")
+	}
+	s.mu.Lock()
 	s.accessToken = tokResp.AccessToken
 	s.expiresAt = time.Now().Add(time.Duration(tokResp.ExpiresIn) * time.Second)
-	return s.accessToken, nil
+	s.mu.Unlock()
+	return tokResp.AccessToken, nil
 }
 
-// Send sends an FCM notification + data payload to a device token.
+// Send sends an FCM payload to a device token.
+// For incoming calls ("call"), it sends a high-priority data-only message so Android always invokes
+// HyperCordFirebaseService.onMessageReceived (even when backgrounded) to raise CallNotificationService.
 func (s *Sender) Send(ctx context.Context, fcmToken, title, body, kind string) error {
 	if s == nil || fcmToken == "" {
 		return nil
@@ -155,37 +178,43 @@ func (s *Sender) Send(ctx context.Context, fcmToken, title, body, kind string) e
 	if err != nil {
 		return err
 	}
-	channelID := "hypercord_messages"
-	if kind == "call" {
-		channelID = "hypercord_calls_v3"
-	}
-	payload := map[string]any{
-		"message": map[string]any{
-			"token": fcmToken,
-			"notification": map[string]string{
-				"title": title,
-				"body":  body,
-			},
-			"data": map[string]string{
-				"title": title,
-				"body":  body,
-				"kind":  kind,
-			},
-			"android": map[string]any{
-				"priority": "HIGH",
-				"ttl":      "60s",
-				"notification": map[string]any{
-					"channel_id":              channelID,
-					"sound":                   "default",
-					"default_vibrate_timings": true,
-					"notification_priority":   "PRIORITY_MAX",
-					"visibility":              "PUBLIC",
-				},
-			},
+	msg := map[string]any{
+		"token": fcmToken,
+		"data": map[string]string{
+			"title": title,
+			"body":  body,
+			"kind":  kind,
 		},
 	}
+	if kind == "call" {
+		msg["android"] = map[string]any{
+			"priority": "HIGH",
+			"ttl":      "45s",
+		}
+	} else {
+		msg["notification"] = map[string]string{
+			"title": title,
+			"body":  body,
+		}
+		msg["android"] = map[string]any{
+			"priority": "HIGH",
+			"ttl":      "60s",
+			"notification": map[string]any{
+				"channel_id":              "hypercord_messages",
+				"sound":                   "default",
+				"default_vibrate_timings": true,
+				"notification_priority":   "PRIORITY_MAX",
+				"visibility":              "PUBLIC",
+			},
+		}
+	}
+	payload := map[string]any{"message": msg}
 	raw, _ := json.Marshal(payload)
-	endpoint := fmt.Sprintf("https://fcm.googleapis.com/v1/projects/%s/messages:send", s.sa.ProjectID)
+	base := strings.TrimRight(s.endpointBase, "/")
+	if base == "" {
+		base = "https://fcm.googleapis.com"
+	}
+	endpoint := fmt.Sprintf("%s/v1/projects/%s/messages:send", base, s.sa.ProjectID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
 		return err

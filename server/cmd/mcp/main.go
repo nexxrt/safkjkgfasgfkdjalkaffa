@@ -287,6 +287,7 @@ func (b *bridge) refreshRoomKeys() error {
 	if b.actorDeviceID == "" && devID != "" {
 		b.actorDeviceID = devID
 	}
+	unsealed := 0
 	for _, item := range rawKeys {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -297,20 +298,31 @@ func (b *bridge) refreshRoomKeys() error {
 			continue
 		}
 		ep := int(epF)
+		// Defense-in-depth: never overwrite an already-unsealed room-key epoch in memory.
+		if _, exists := b.roomKeys[ep]; exists {
+			unsealed++
+			if ep > b.latestEpoch {
+				b.latestEpoch = ep
+			}
+			continue
+		}
 		encKey, _ := m["encrypted_room_key"].(string)
 		if encKey == "" {
 			continue
 		}
-		rk, unsealErr := e2ee.UnsealRoomKey(encKey, b.cfg.IdentityPriv)
+		rk, unsealErr := e2ee.UnsealRoomKeyAny(encKey, b.cfg.IdentityPriv, nil)
 		if unsealErr != nil {
 			continue
 		}
 		b.roomKeys[ep] = rk
+		unsealed++
 		if ep > b.latestEpoch {
 			b.latestEpoch = ep
 		}
 	}
-	b.keysLoaded = true
+	if unsealed > 0 {
+		b.keysLoaded = true
+	}
 	return nil
 }
 
@@ -347,16 +359,27 @@ func (b *bridge) getLatestRoomKey() ([]byte, int, string, error) {
 		return nil, 0, "", fmt.Errorf("failed to load E2EE room keys: %w", err)
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	rk, ok := b.roomKeys[b.latestEpoch]
+	epoch := b.latestEpoch
+	devID := b.actorDeviceID
+	b.mu.Unlock()
 	if !ok || len(rk) != e2ee.KeySize {
 		return nil, 0, "", errors.New("no unsealed E2EE room keys available for this key (grant room keys in HyperCord Admin UI)")
 	}
-	devID := b.actorDeviceID
+	if devID == "" {
+		if whoami, wErr := b.callToolInternal("mcp_whoami", nil); wErr == nil {
+			if srvDev, _ := whoami["device_id"].(string); srvDev != "" {
+				devID = srvDev
+				b.mu.Lock()
+				b.actorDeviceID = devID
+				b.mu.Unlock()
+			}
+		}
+	}
 	if devID == "" {
 		devID = "mcp-stdio"
 	}
-	return rk, b.latestEpoch, devID, nil
+	return rk, epoch, devID, nil
 }
 
 func (b *bridge) handleLine(line []byte) ([]byte, bool) {
@@ -479,19 +502,29 @@ func (b *bridge) rewriteToolsList(rawResp []byte) ([]byte, bool) {
 		}
 		switch name {
 		case "chat_send_message":
-			tool["description"] = "Send an end-to-end encrypted message into a channel (pass plain 'text' and optional 'channel' name/ID; encrypted locally)"
+			tool["description"] = "Send an end-to-end encrypted message into a channel (pass plain 'text' and optional 'channel' name/ID; room key & epoch are managed automatically)"
 			schema["required"] = []string{"text"}
 			props["text"] = map[string]any{"type": "string", "description": "Plaintext message (encrypted locally with Zero-Knowledge E2EE)"}
 			props["channel"] = map[string]any{"type": "string", "description": "Channel name (e.g. '#general') or channel_id"}
+			delete(props, "ciphertext")
+			delete(props, "nonce")
+			delete(props, "key_epoch")
+			delete(props, "sender_device_id")
 		case "bots_send_message":
-			tool["description"] = "Send an end-to-end encrypted message on behalf of a chatbot (pass 'bot_id', 'text', and optional 'channel'; encrypted locally)"
+			tool["description"] = "Send an end-to-end encrypted message on behalf of a chatbot (pass 'bot_id', 'text', and optional 'channel'; room key & epoch are managed automatically)"
 			schema["required"] = []string{"bot_id", "text"}
 			props["text"] = map[string]any{"type": "string", "description": "Plaintext message (encrypted locally with Zero-Knowledge E2EE)"}
 			props["channel"] = map[string]any{"type": "string", "description": "Channel name (e.g. '#general') or channel_id"}
+			delete(props, "ciphertext")
+			delete(props, "nonce")
+			delete(props, "key_epoch")
+			delete(props, "sender_device_id")
 		case "chat_edit_message":
-			tool["description"] = "Edit an existing E2EE message (pass 'message_id' and new 'text'; re-encrypted locally using original epoch/AAD)"
+			tool["description"] = "Edit an existing E2EE message (pass 'message_id' and new 'text'; re-encrypted locally using original epoch/AAD automatically)"
 			schema["required"] = []string{"message_id", "text"}
 			props["text"] = map[string]any{"type": "string", "description": "Updated plaintext message (encrypted locally with Zero-Knowledge E2EE)"}
+			delete(props, "ciphertext")
+			delete(props, "nonce")
 		}
 	}
 	out, err := json.Marshal(rpcResp)
@@ -538,17 +571,23 @@ func (b *bridge) encryptToolArguments(toolName string, args map[string]any) erro
 	}
 
 	// For chat_edit_message, look up original (key_epoch, sender_device_id) so the AAD matches!
+	// Fail closed on lookup errors instead of overwriting ciphertext with mismatched AAD/epoch.
 	if toolName == "chat_edit_message" {
-		if orig, err := b.callToolInternal("chat_get_message", map[string]any{"message_id": messageID}); err == nil {
-			if msgObj, ok := orig["message"].(map[string]any); ok {
-				if origEp, ok := msgObj["key_epoch"].(float64); ok && int(origEp) >= 1 {
-					epoch = int(origEp)
-				}
-				if origDev, ok := msgObj["sender_device_id"].(string); ok && origDev != "" {
-					deviceID = origDev
-				}
-			}
+		orig, err := b.callToolInternal("chat_get_message", map[string]any{"message_id": messageID})
+		if err != nil {
+			return fmt.Errorf("chat_edit_message requires chat:read to preserve original key_epoch/AAD: %w", err)
 		}
+		msgObj, ok := orig["message"].(map[string]any)
+		if !ok {
+			return errors.New("chat_edit_message: original message metadata missing")
+		}
+		origEp, okEp := msgObj["key_epoch"].(float64)
+		origDev, _ := msgObj["sender_device_id"].(string)
+		if !okEp || int(origEp) < 1 || origDev == "" {
+			return errors.New("chat_edit_message: original message missing key_epoch or sender_device_id")
+		}
+		epoch = int(origEp)
+		deviceID = origDev
 	}
 
 	if deviceID == "" {
@@ -610,7 +649,7 @@ func (b *bridge) decryptMessageMap(m map[string]any) {
 	if msgID == "" || ct == "" || nonce == "" {
 		return
 	}
-	if plain, err := e2ee.DecryptMessage(rk, msgID, devID, ep, ct, nonce); err == nil {
+	if plain, err := e2ee.DecryptMessageAny(rk, msgID, devID, ep, ct, nonce); err == nil {
 		m["decrypted"] = plain
 	}
 }

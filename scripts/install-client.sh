@@ -15,14 +15,19 @@ INSTALL_DIR="${HOME}/.local/bin"
 INSTALL_DESKTOP=true
 INSTALL_MCP=false
 
+log() { printf '[hypercord-client] %s\n' "$*"; }
+die() { printf '[hypercord-client] ERROR: %s\n' "$*" >&2; exit 1; }
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version)
-      TAG="${2:-}"
+      [[ $# -ge 2 && -n "${2:-}" ]] || die "--version requires a release tag (e.g. v1.6.0)."
+      TAG="$2"
       shift 2
       ;;
     --dir)
-      INSTALL_DIR="${2:-}"
+      [[ $# -ge 2 && -n "${2:-}" ]] || die "--dir requires a directory path."
+      INSTALL_DIR="$2"
       shift 2
       ;;
     --mcp)
@@ -45,11 +50,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-log() { printf '[hypercord-client] %s\n' "$*"; }
-die() { printf '[hypercord-client] ERROR: %s\n' "$*" >&2; exit 1; }
-
 command -v curl >/dev/null 2>&1 || die "curl is required."
 command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required."
+command -v install >/dev/null 2>&1 || die "install is required."
+if [[ "$INSTALL_DESKTOP" == true ]]; then
+  command -v tar >/dev/null 2>&1 || die "tar is required."
+fi
 
 ARCH_RAW="$(uname -m)"
 case "$ARCH_RAW" in
@@ -62,9 +68,11 @@ if [[ -z "$TAG" ]]; then
   log "Resolving latest HyperCord release..."
   release_json="$(curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/${REPO}/releases/latest")"
   TAG="$(printf '%s\n' "$release_json" \
-    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | awk 'NR==1 { print }')"
-  [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Could not determine latest release tag (got: '${TAG}')."
+    | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' \
+    | head -n 1 \
+    | sed -E 's/.*"([^"]*)"$/\1/')"
 fi
+[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Invalid or unresolved release tag (got: '${TAG}')."
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT

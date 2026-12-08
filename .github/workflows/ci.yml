@@ -47,6 +47,9 @@ jobs:
       - name: Verify required executable file modes
         run: python3 -m unittest discover -s scripts/tests -p 'test_repository_file_modes.py' -v
 
+      - name: Test one-line client and server installers
+        run: python3 -m unittest discover -s scripts/tests -p 'test_installers.py' -v
+
   pull-request-title:
     name: Pull request / Conventional title
     runs-on: ubuntu-latest
@@ -139,6 +142,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -150,6 +154,19 @@ jobs:
       - name: Install locked dependencies
         working-directory: web
         run: npm ci
+
+      - name: Set up Go for architecture source scanner
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.26.11
+          cache: false
+
+      - name: Check architecture boundaries and regression tests
+        env:
+          ARCHITECTURE_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          node --test scripts/architecture/check-boundaries.test.mjs
+          node scripts/architecture/check-boundaries.mjs
 
       - name: TypeScript typecheck
         working-directory: web
@@ -199,8 +216,20 @@ jobs:
           name: hypercord-web-static
           path: web/out
 
-      - name: Run server protocol E2E tests
+      - name: Set up Node.js for live browser E2E
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Verify live browser E2E prerequisites
+        run: |
+          firefox --version
+          geckodriver --version
+
+      - name: Run server protocol and live browser E2E tests
         working-directory: server
+        env:
+          HC_RUN_BROWSER_E2E: '1'
         run: go test -race ./e2e
 
   android:

@@ -32,9 +32,11 @@ if [[ -z "$TAG" ]]; then
   log "Resolving latest stable release from GitHub API..."
   release_json="$(curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/${REPO}/releases/latest")"
   TAG="$(printf '%s\n' "$release_json" \
-    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | awk 'NR==1 { print }')"
-  [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Could not determine latest stable release tag (got: '${TAG}'). Set HYPERCORD_VERSION=vX.Y.Z."
+    | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' \
+    | head -n 1 \
+    | sed -E 's/.*"([^"]*)"$/\1/')"
 fi
+[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Invalid or unresolved release tag (got: '${TAG}'). Set HYPERCORD_VERSION=vX.Y.Z."
 
 if [[ -z "$DOMAIN" ]]; then
   if [[ -t 0 ]]; then
@@ -44,22 +46,28 @@ if [[ -z "$DOMAIN" ]]; then
     DOMAIN="localhost"
   fi
 fi
-DOMAIN="$(printf '%s' "$DOMAIN" | tr -d '[:space:]')"
-[[ -n "$DOMAIN" ]] || die "HYPERCORD_DOMAIN must not be empty."
+DOMAIN="$(printf '%s' "$DOMAIN" | tr -d ' \t\r\n')"
+[[ "$DOMAIN" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ ]] || die "Invalid HYPERCORD_DOMAIN '${DOMAIN}'."
 
 log "Preparing installation directory: ${INSTALL_DIR} (release ${TAG})"
 mkdir -p "${INSTALL_DIR}/deploy/coturn"
-chmod 750 "${INSTALL_DIR}"
+chmod 755 "${INSTALL_DIR}"
+
+TMP_FETCH="$(mktemp -d)"
+trap 'rm -rf "$TMP_FETCH"' EXIT
 
 RAW_BASE="https://raw.githubusercontent.com/${REPO}/${TAG}"
 for rel in deploy/docker-compose.yml deploy/Caddyfile deploy/coturn/turnserver.conf .env.example; do
   log "Fetching ${rel}..."
-  curl --proto '=https' --tlsv1.2 -fsSL "${RAW_BASE}/${rel}" -o "${INSTALL_DIR}/${rel}"
+  tmp_file="${TMP_FETCH}/$(basename "$rel")"
+  curl --proto '=https' --tlsv1.2 -fsSL "${RAW_BASE}/${rel}" -o "$tmp_file"
+  mv -f "$tmp_file" "${INSTALL_DIR}/${rel}"
 done
 
 if [[ ! -f "${INSTALL_DIR}/firebase-sa.json" ]]; then
   printf '{}\n' > "${INSTALL_DIR}/firebase-sa.json"
-  chmod 600 "${INSTALL_DIR}/firebase-sa.json"
+  # Container runs as non-root UID 10001; placeholder {} must be readable by it.
+  chmod 644 "${INSTALL_DIR}/firebase-sa.json"
 fi
 
 if [[ ! -f "${INSTALL_DIR}/.env" ]]; then
@@ -79,6 +87,9 @@ TURN_SECRET=${TURN_SECRET}
 TURN_PORT=3478
 TURN_TLS_PORT=5349
 TURN_TTL_HOURS=12
+SFU_UDP_PORT=50000
+SFU_TCP_PORT=50000
+SFU_NAT_1TO1_IP=auto
 STORAGE_QUOTA_GB=20
 MAX_FILE_GB=4
 FILE_TTL_DAYS=30

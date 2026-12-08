@@ -1,0 +1,45 @@
+{
+  "id": "plugin.soundpad",
+  "name": "Soundpad (Звуки)",
+  "version": "2.0.0",
+  "description": "Общие звуковые эффекты и загружаемые аудио-сэмплы для комнаты и звонков.",
+  "kind": "hybrid",
+  "builtin": false,
+  "api_version": "2.0",
+  "min_core_version": "2.0.0",
+  "author": "HyperCord",
+  "icon": "music",
+  "category": "collaboration",
+  "permissions": [
+    "events:subscribe",
+    "events:emit",
+    "files:read",
+    "files:write",
+    "ui:rail",
+    "ui:command_palette",
+    "server:routes",
+    "server:ws",
+    "storage:module"
+  ],
+  "entrypoints": {
+    "client": {
+      "slot": "modal",
+      "view_type": "builtin",
+      "builtin_view": "soundpad",
+      "title": "Soundpad"
+    },
+    "server": {
+      "routes": ["/api/soundpad", "/api/soundpad/{id}"],
+      "ws_events": ["soundpad.trigger"],
+      "actions": ["status", "sounds.list"]
+    }
+  },
+  "settings_schema": [
+    {
+      "key": "allow_custom_uploads",
+      "type": "boolean",
+      "label": "Разрешить загрузку пользовательских звуков",
+      "default": true
+    }
+  ]
+}

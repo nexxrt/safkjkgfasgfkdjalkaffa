@@ -70,11 +70,8 @@ pub fn is_allowed_navigation(value: &str, configured_server_url: Option<&str>) -
     if trimmed.eq_ignore_ascii_case("about:blank") {
         return true;
     }
-    if let Some(rest) = trimmed
-        .strip_prefix("blob:")
-        .or_else(|| trimmed.strip_prefix("BLOB:"))
-    {
-        return is_trusted_app_origin(rest, configured_server_url);
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("blob:") {
+        return is_trusted_app_origin(&trimmed[5..], configured_server_url);
     }
     false
 }
@@ -168,6 +165,8 @@ mod tests {
         assert!(is_allowed_navigation("https://hc.nexxrt.com/messages", None));
         assert!(is_allowed_navigation("about:blank", None));
         assert!(is_allowed_navigation("blob:https://hc.nexxrt.com/9f0a2b", None));
+        assert!(is_allowed_navigation("Blob:https://hc.nexxrt.com/9f0a2b", None));
+        assert!(is_allowed_navigation("BLOB:https://hc.nexxrt.com/9f0a2b", None));
 
         assert!(!is_allowed_navigation("about:srcdoc", None));
         assert!(!is_allowed_navigation("blob:null/9f0a2b", None));
@@ -198,5 +197,16 @@ mod tests {
         assert!(!verify_sha256_sums(&sums, "hypercord-linux.deb", &"c".repeat(64)));
         assert!(!verify_sha256_sums(&sums, "missing.deb", &h2));
         assert!(!verify_sha256_sums(&sums, "hypercord-linux.deb", "short"));
+    }
+
+    #[test]
+    fn hashes_file_on_disk_and_verifies_sums() {
+        let tmp = std::env::temp_dir().join("hypercord-linux-sha256-test.bin");
+        std::fs::write(&tmp, b"hypercord-v1.6.0-payload").expect("write tmp");
+        let digest = sha256_file_hex(&tmp).expect("hash file");
+        assert_eq!(digest.len(), 64);
+        let sums = format!("{digest}  hypercord-linux-sha256-test.bin\n");
+        assert!(verify_sha256_sums(&sums, "hypercord-linux-sha256-test.bin", &digest));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -1,14 +1,42 @@
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import net from "node:net";
+import { generateKeyPairSync } from "node:crypto";
+import { signWidgetPackage } from "../../../plugins/sdk/sign-widget-package.mjs";
 
 const here = resolve(fileURLToPath(new URL(".", import.meta.url)));
 const webRoot = resolve(here, "../..");
 const distRoot = resolve(webRoot, ".e2e-client-flows");
+// Generate the data independently after the browser bundle is built. Only
+// this isolated test server exposes the fixture; no product loader is added.
+const presentation = spawnSync(process.execPath, [
+  resolve(webRoot, "../plugins/packages/tamagotchi/build.mjs"), "--renderable",
+], {timeout: 10_000, maxBuffer: 128 * 1024});
+if (presentation.error || presentation.status !== 0 || !presentation.stdout.length) {
+  throw new Error("Independent widget fixture build failed");
+}
+await writeFile(resolve(distRoot, "widget-presentation-fixture.json"), presentation.stdout);
+// Independent signing after the test bundle build. The fixture key is ephemeral
+// and is not a production trust root or a user signing credential.
+const {publicKey, privateKey} = generateKeyPairSync("ed25519");
+const normalizedSignedManifest = JSON.stringify({
+  id: "community.signed-widget-browser", name: "Signed synthetic widget", version: "1.0.0",
+  description: "", kind: "client", builtin: false, api_version: "2.0",
+  icon: "puzzle", category: "custom", permissions: ["ui:rail", "telemetry:read"],
+  entrypoints: {client: {slot: "widget", view_type: "declarative", title: "Signed synthetic widget"}},
+});
+await writeFile(resolve(distRoot, "signed-widget-fixture.json"),
+  signWidgetPackage(normalizedSignedManifest, presentation.stdout.toString("utf8"), privateKey));
+await writeFile(resolve(distRoot, "signed-widget-update-fixture.json"),
+  signWidgetPackage(JSON.stringify({...JSON.parse(normalizedSignedManifest), version: "1.0.1"}),
+    presentation.stdout.toString("utf8"), privateKey));
+await writeFile(resolve(distRoot, "signed-widget-test-trust.json"),
+  JSON.stringify({pinnedPublicKey: Buffer.from(publicKey.export({format:"jwk"}).x,"base64url").toString("hex")}));
+
 const gecko =
   process.env.GECKODRIVER ||
   spawnSync("which", ["geckodriver"], { encoding: "utf8" }).stdout.trim() ||
@@ -43,6 +71,7 @@ const mimeTypes = {
   ".css": "text/css; charset=utf-8",
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
 };
 const staticServer = createServer(async (request, response) => {
   try {

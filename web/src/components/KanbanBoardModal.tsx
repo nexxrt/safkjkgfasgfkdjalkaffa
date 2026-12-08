@@ -17,7 +17,15 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { b64uDecode, b64uEncode, randomBytes, safeUUID } from "@/lib/crypto";
+import {
+  b64uDecode,
+  b64uEncode,
+  decryptAeadBytes,
+  deriveSubkey,
+  encryptAeadBytes,
+  randomBytes,
+  safeUUID,
+} from "@/lib/crypto";
 import {
   FILE_V2_PLAIN_CHUNK_BYTES,
   decryptFileV2ToBytes,
@@ -27,6 +35,38 @@ import {
 } from "@/lib/file-transfer-v2";
 import { formatBytes } from "@/lib/app-types";
 
+const kanbanEnc = new TextEncoder();
+
+export function sealKanbanFileKey(
+  roomKey: Uint8Array,
+  fileKey: Uint8Array,
+  blobId: string,
+  fileId: string,
+  epoch: number,
+): string {
+  const wrapKey = deriveSubkey(roomKey, "hc_kan01", 1);
+  const aad = kanbanEnc.encode(`hypercord-kanban-att|${blobId}|${fileId}|${epoch}`);
+  const packet = encryptAeadBytes(wrapKey, fileKey, aad);
+  wrapKey.fill(0);
+  return b64uEncode(packet);
+}
+
+export function unsealKanbanFileKey(
+  roomKey: Uint8Array,
+  sealedFileKeyB64: string,
+  blobId: string,
+  fileId: string,
+  epoch: number,
+): Uint8Array {
+  const wrapKey = deriveSubkey(roomKey, "hc_kan01", 1);
+  try {
+    const aad = kanbanEnc.encode(`hypercord-kanban-att|${blobId}|${fileId}|${epoch}`);
+    return decryptAeadBytes(wrapKey, b64uDecode(sealedFileKeyB64), aad);
+  } finally {
+    wrapKey.fill(0);
+  }
+}
+
 export interface KanbanChecklistItem {
   id: string;
   text: string;
@@ -35,12 +75,14 @@ export interface KanbanChecklistItem {
 
 export interface KanbanAttachmentRef {
   blob_id: string;
-  name: string;
-  size: number;
-  file_key?: string;
+  file_name: string;
+  file_size: number;
   file_id?: string;
-  chunk_count?: number;
-  chunk_size?: number;
+  file_encryption_version?: number;
+  file_chunk_count?: number;
+  file_chunk_size?: number;
+  sealed_file_key?: string;
+  key_epoch?: number;
 }
 
 export interface KanbanComment {
@@ -101,6 +143,10 @@ function toDateInputValue(unix?: number | null): string {
 export function KanbanBoardModal({
   isOpen,
   token,
+  selfUserId,
+  selfRole,
+  currentRoomKey,
+  roomKeysByEpoch,
   members,
   syncNonce,
   focusTaskId,
@@ -110,6 +156,10 @@ export function KanbanBoardModal({
 }: {
   isOpen: boolean;
   token: string;
+  selfUserId?: string;
+  selfRole?: string;
+  currentRoomKey?: { epoch: number; key: Uint8Array } | null;
+  roomKeysByEpoch?: Record<string, string>;
   members: KanbanMember[];
   syncNonce: number;
   focusTaskId?: string | null;
@@ -198,7 +248,7 @@ export function KanbanBoardModal({
     } else {
       setComments([]);
     }
-  }, [editing?.task_id, editing?.isNew, loadComments]);
+  }, [editing?.task_id, editing?.isNew, syncNonce, loadComments]);
 
   const allTags = useMemo(() => {
     const s = new Set<string>();
@@ -300,15 +350,24 @@ export function KanbanBoardModal({
 
   const handleDeleteComment = async (commentId: string) => {
     if (!editing?.task_id) return;
-    await fetch(`/api/kanban/${encodeURIComponent(editing.task_id)}/comments/${encodeURIComponent(commentId)}`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    setComments((prev) => prev.filter((c) => c.comment_id !== commentId));
+    const res = await fetch(
+      `/api/kanban/${encodeURIComponent(editing.task_id)}/comments/${encodeURIComponent(commentId)}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      },
+    );
+    if (res.ok) {
+      setComments((prev) => prev.filter((c) => c.comment_id !== commentId));
+    }
   };
 
   const handleUploadAttachment = async (file: File) => {
     if (!token || !editing) return;
+    if (!currentRoomKey?.key) {
+      alert("Нет ключа комнаты для шифрования вложения задачи.");
+      return;
+    }
     setUploadingAtt(true);
     const fileKey = randomBytes(32);
     try {
@@ -335,14 +394,23 @@ export function KanbanBoardModal({
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!completeRes.ok) throw new Error("Upload complete failed");
+      const sealedFileKey = sealKanbanFileKey(
+        currentRoomKey.key,
+        fileKey,
+        uploadId,
+        fileId,
+        currentRoomKey.epoch,
+      );
       const att: KanbanAttachmentRef = {
         blob_id: uploadId,
-        name: file.name,
-        size: file.size,
-        file_key: b64uEncode(fileKey),
+        file_name: file.name,
+        file_size: file.size,
         file_id: fileId,
-        chunk_count: chunkCount,
-        chunk_size: FILE_V2_PLAIN_CHUNK_BYTES,
+        file_encryption_version: 2,
+        file_chunk_count: chunkCount,
+        file_chunk_size: FILE_V2_PLAIN_CHUNK_BYTES,
+        sealed_file_key: sealedFileKey,
+        key_epoch: currentRoomKey.epoch,
       };
       setEditing((cur) => (cur ? { ...cur, attachments: [...(cur.attachments || []), att] } : cur));
     } catch {
@@ -354,9 +422,17 @@ export function KanbanBoardModal({
   };
 
   const handleDownloadAttachment = async (att: KanbanAttachmentRef) => {
-    if (!token || !att.blob_id || !att.file_key) return;
-    const key = b64uDecode(att.file_key);
+    if (!token || !att.blob_id || !att.sealed_file_key) return;
+    const epoch = att.key_epoch || currentRoomKey?.epoch || 1;
+    const rkB64 = roomKeysByEpoch?.[String(epoch)];
+    const roomKey = rkB64 ? b64uDecode(rkB64) : currentRoomKey?.epoch === epoch ? currentRoomKey.key : null;
+    if (!roomKey) {
+      alert("Нет ключа комнаты для расшифровки этого вложения.");
+      return;
+    }
+    let key: Uint8Array | null = null;
     try {
+      key = unsealKanbanFileKey(roomKey, att.sealed_file_key, att.blob_id, att.file_id || "", epoch);
       const res = await fetch(`/api/files/${encodeURIComponent(att.blob_id)}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -366,38 +442,44 @@ export function KanbanBoardModal({
         key,
         {
           fileId: att.file_id || "",
-          fileSize: att.size,
-          chunkCount: att.chunk_count || fileV2ChunkCount(att.size),
-          chunkSize: att.chunk_size || FILE_V2_PLAIN_CHUNK_BYTES,
+          fileSize: att.file_size,
+          chunkCount: att.file_chunk_count || fileV2ChunkCount(att.file_size),
+          chunkSize: att.file_chunk_size || FILE_V2_PLAIN_CHUNK_BYTES,
         },
         128 * 1024 * 1024,
       );
       const url = URL.createObjectURL(new Blob([plain as unknown as BlobPart]));
       const a = document.createElement("a");
       a.href = url;
-      a.download = att.name || "attachment.bin";
+      a.download = att.file_name || "attachment.bin";
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 30_000);
       plain.fill(0);
     } catch {
       alert("Не удалось скачать и расшифровать вложение.");
     } finally {
-      key.fill(0);
+      key?.fill(0);
     }
   };
 
   return (
     <div
       data-testid="kanban-modal"
+      data-theme="graphite"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Доска задач (Kanban)"
       onClick={onClose}
-      className="animate-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-2 sm:p-4"
+      className="animate-backdrop-in fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4"
+      style={{ background: "#07070875", backdropFilter: "blur(2px)" }}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="animate-modal-in flex h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-zinc-700 bg-[#2b2d31] shadow-2xl"
+        className="animate-modal-in flex h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-[14px] border border-white/10 bg-[#202021]/95 shadow-2xl"
+        style={{ backdropFilter: "blur(21px) saturate(115%)" }}
       >
         {/* Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-[#232428] px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#18181a] px-4 py-3">
           <div className="flex items-center gap-2">
             <KanbanSquare className="h-5 w-5 text-indigo-400" />
             <h2 className="text-base font-bold text-white">Доска задач</h2>
@@ -890,7 +972,7 @@ export function KanbanBoardModal({
                         className="flex items-center justify-between rounded bg-[#2b2d31] px-2 py-1 text-xs"
                       >
                         <span className="truncate text-zinc-200">
-                          {att.name} ({formatBytes(att.size)})
+                          {att.file_name} ({formatBytes(att.file_size)})
                         </span>
                         <div className="flex items-center gap-1">
                           <button
@@ -935,13 +1017,15 @@ export function KanbanBoardModal({
                             <span className="font-semibold text-indigo-300">
                               {author?.display_name || author?.username || c.author_user_id}
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteComment(c.comment_id)}
-                              className="text-zinc-500 hover:text-rose-400"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
+                            {(!selfUserId || c.author_user_id === selfUserId || selfRole === "admin") && (
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteComment(c.comment_id)}
+                                className="text-zinc-500 hover:text-rose-400"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            )}
                           </div>
                           <div className="mt-0.5 whitespace-pre-wrap text-zinc-200">{c.body}</div>
                         </div>

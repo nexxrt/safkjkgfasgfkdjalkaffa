@@ -1,45 +1,41 @@
 "use client";
 
-import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import packageJson from "../../package.json";
-import { Check, Copy, Download, Hash, Minimize2, Phone, PhoneOff, Pin, Search, Video, X, ZoomIn, ZoomOut } from "lucide-react";
-import { b64uDecode, b64uEncode, encryptBundle, randomBytes, safetyCode, sealRoomKey, type UserKeyBundle } from "@/lib/crypto";
-import { copyToClipboard, getAndroidBridge } from "@/lib/sound";
+import { Minimize2, ZoomIn, ZoomOut } from "lucide-react";
+import {
+  b64uDecode,
+  b64uEncode,
+  encryptBundle,
+  encryptMessage,
+  randomBytes,
+  safetyCode,
+  sealRoomKey,
+  type UserKeyBundle,
+} from "@/lib/crypto";
+import { getAndroidBridge } from "@/lib/sound";
 import { stripProfileSettings } from "@/lib/profile-settings";
-import { getRecentEmojis, pushRecentEmoji } from "@/lib/emoji-recents";
-import { normalizeSharedMediaURL, type SharedMediaQueueItem, type SharedMediaState } from "@/lib/shared-media-types";
+import type { SharedMediaState } from "@/lib/shared-media-types";
 import { sendWsEvent } from "@/lib/ws-send";
 import {
-  dayKeyFromUnix,
   DEFAULT_CLIENT_SETTINGS,
   formatDuration,
+  isImageName,
   type Channel,
 } from "@/lib/app-types";
-import type { ChatMessage, Member } from "@/lib/chat-types";
-import { VirtualizedMessageList } from "@/components/VirtualizedMessageList";
+import type { ChatMessage } from "@/lib/chat-types";
 import { FxOverlay } from "@/components/FxOverlay";
 import { OnboardingView } from "@/components/OnboardingView";
-import type { ClientSettings, SettingsTab } from "@/components/SettingsModal";
+import type { ClientSettings } from "@/components/SettingsModal";
 import type { BoardStroke } from "@/components/WhiteboardModal";
 import { VideoTile } from "@/components/call/MediaTiles";
 import { TotpResetSetupModal } from "@/components/auth/TotpResetSetupModal";
-import { UserProfileModal } from "@/components/modals/UserProfileModal";
-import { ChannelSettingsModal } from "@/components/modals/ChannelSettingsModal";
-import { MobileMessageSheet } from "@/components/chat/MobileMessageSheet";
-import { MessageContextMenu } from "@/components/chat/MessageContextMenu";
-import { ChatComposer, type ChatComposerHandle } from "@/components/chat/ChatComposer";
-import { TypingIndicatorBar } from "@/components/chat/TypingIndicatorBar";
-import { AppSidebar } from "@/components/sidebar/AppSidebar";
 import { ServerMonitorModal, type TelemetryPoint } from "@/components/ServerMonitorModal";
-import { ChatHeader } from "@/components/chat/ChatHeader";
-import { FilesPanel } from "@/components/chat/FilesPanel";
-import { EncryptedSearchDrawer } from "@/components/chat/EncryptedSearchDrawer";
-import { ThreadDrawer } from "@/components/chat/ThreadDrawer";
-import { CallStage } from "@/components/call/CallStage";
-import { MessageRow } from "@/components/chat/MessageRow";
-import { loadChannelNotifyModes, saveChannelNotifyMode, type ChannelNotifyMode } from "@/lib/channel-notifications";
-import { useDragResize } from "@/hooks/useDragResize";
+import { TemplateWorkspace } from "@/components/template/TemplateWorkspace";
+import { BUILTIN_MODULE_IDS, useModules } from "@/modules/registry";
+import { createBuiltinClientAdapters } from "@/modules/builtin-adapters";
+import { createTamagotchiAdapter } from "@/composition/official-widgets";
 import { useTypingIndicator } from "@/hooks/useTypingIndicator";
 import { useOutboxAndSync } from "@/hooks/useOutboxAndSync";
 import { useAuthSession } from "@/hooks/useAuthSession";
@@ -52,16 +48,6 @@ import {
   type WbRemoteEventState,
 } from "@/hooks/useWebSocketConnection";
 
-const DateCalendarModal = dynamic(
-  () => import("@/components/DateCalendarModal").then((m) => m.DateCalendarModal),
-  { ssr: false },
-);
-const EmojiPicker = dynamic(() => import("@/components/EmojiPicker").then((m) => m.EmojiPicker), { ssr: false });
-const SettingsModal = dynamic(() => import("@/components/SettingsModal").then((m) => m.SettingsModal), { ssr: false });
-const SharedMediaPlayer = dynamic(
-  () => import("@/components/SharedMediaPlayer").then((m) => m.SharedMediaPlayer),
-  { ssr: false },
-);
 const SoundpadModal = dynamic(() => import("@/components/SoundpadModal").then((m) => m.SoundpadModal), { ssr: false });
 const WhiteboardModal = dynamic(
   () => import("@/components/WhiteboardModal").then((m) => m.WhiteboardModal),
@@ -80,98 +66,36 @@ export default function HyperCordPage() {
   const activeChannelRef = useRef(activeChannelId);
   activeChannelRef.current = activeChannelId;
   const [callError, setCallError] = useState<string | null>(null);
-  const isStagingHost =
-    typeof window !== "undefined" && window.location.hostname === "gazenwagen.nexxrt.com";
 
-  // Layout & UI state
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchMatchIdx, setSearchMatchIdx] = useState(0);
-  const [emojiPickerMsgId, setEmojiPickerMsgId] = useState<string | null>(null);
-  const [recentEmojis, setRecentEmojis] = useState<string[]>(() => getRecentEmojis().slice(0, 5));
-  const [sidebarSide, setSidebarSide] = useState<"left" | "right">(() => {
-    if (typeof window === "undefined") return "left";
-    return localStorage.getItem("hc_sidebar_side") === "right" ? "right" : "left";
-  });
-  const [sidebarOrder, setSidebarOrder] = useState<("channels" | "members" | "tamagotchi")[]>(() => {
-    if (typeof window === "undefined") return ["channels", "members", "tamagotchi"];
-    try {
-      const raw = localStorage.getItem("hc_sidebar_order");
-      if (raw) {
-        const arr = JSON.parse(raw);
-        if (Array.isArray(arr) && arr.length === 3) return arr;
-      }
-    } catch {}
-    return ["channels", "members", "tamagotchi"];
-  });
-  const [dragSection, setDragSection] = useState<"channels" | "members" | "tamagotchi" | null>(null);
-  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
-    if (typeof window === "undefined") return 256;
-    const v = Number(localStorage.getItem("hc_sidebar_width"));
-    return v >= 200 && v <= 480 ? v : 256;
-  });
-  const [callStageHeight, setCallStageHeight] = useState<number>(() => {
-    if (typeof window === "undefined") return 240;
-    const v = Number(localStorage.getItem("hc_call_stage_height"));
-    return v >= 140 && v <= 520 ? v : 240;
-  });
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [showCalendar, setShowCalendar] = useState(false);
-  const [showSettings, setShowSettings] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("profile");
-  const [showPinnedModal, setShowPinnedModal] = useState(false);
-  const [inviteModalCode, setInviteModalCode] = useState<string | null>(null);
-  const [inviteCopied, setInviteCopied] = useState(false);
-  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
-  const [showMonitor, setShowMonitor] = useState(false);
+  // Feature modal & overlay state (all core Settings/Files/Monitor live inside unified Graphite dialogs)
   const [telemetryHistory, setTelemetryHistory] = useState<TelemetryPoint[]>([]);
   const [cipherEmojis, setCipherEmojis] = useState<string[] | null>(null);
   const [showSoundpad, setShowSoundpad] = useState(false);
   const [showBoard, setShowBoard] = useState(false);
   const [showKanban, setShowKanban] = useState(false);
+  const [showServerMonitor, setShowServerMonitor] = useState(false);
   const [kanbanFocusTaskId, setKanbanFocusTaskId] = useState<string | null>(null);
   const [kanbanInitialDraft, setKanbanInitialDraft] = useState<{ title?: string; description?: string } | null>(null);
   const [kanbanSyncNonce, setKanbanSyncNonce] = useState(0);
-  const [showEncryptedSearch, setShowEncryptedSearch] = useState(false);
-  const [activeThreadRootId, setActiveThreadRootId] = useState<string | null>(null);
-  const [channelNotifyModes, setChannelNotifyModes] = useState<Record<string, ChannelNotifyMode>>(() =>
-    loadChannelNotifyModes(),
-  );
   const [wbRemoteEvent, setWbRemoteEvent] = useState<WbRemoteEventState | null>(null);
   const [wbRemoteCursors, setWbRemoteCursors] = useState<WbRemoteCursorsState>({});
   const [incomingStroke, setIncomingStroke] = useState<BoardStroke | null>(null);
   const [boardClearSignal, setBoardClearSignal] = useState(0);
-  const [showFilesDrawer, setShowFilesDrawer] = useState(false);
-  const [filesSearch, setFilesSearch] = useState("");
-  const [filesFilter, setFilesFilter] = useState<"all" | "image" | "doc" | "media">("all");
-  const [filesViewMode, setFilesViewMode] = useState<"list" | "grid">("list");
-  const [showMediaPlayer, setShowMediaPlayer] = useState(false);
-  const [sharedMedia, setSharedMedia] = useState<SharedMediaState | null>(null);
-  const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
-  const [quickSwitcherQuery, setQuickSwitcherQuery] = useState("");
+  const [, setSharedMedia] = useState<SharedMediaState | null>(null);
+  const noopSetBool = useCallback((_v: React.SetStateAction<boolean>) => {}, []);
   const [peeActive, setPeeActive] = useState(false);
   const [doodooActive, setDoodooActive] = useState(false);
   const [megadoodooActive, setMegadoodooActive] = useState(false);
   const [goydaActive, setGoydaActive] = useState(false);
-  const [dragging, setDragging] = useState(false);
   const [silentSend, setSilentSend] = useState(false);
-  const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
-  const [editChannelName, setEditChannelName] = useState("");
-  const [editChannelAllowed, setEditChannelAllowed] = useState<string[]>([]);
-  const [profileModalUser, setProfileModalUser] = useState<Member | null>(null);
-  const [mobileMsgSheet, setMobileMsgSheet] = useState<ChatMessage | null>(null);
-  const [mobileSheetLinkUrl, setMobileSheetLinkUrl] = useState<string | null>(null);
-  const [audioContextMenu, setAudioContextMenu] = useState<{
-    x: number;
-    y: number;
-    targetId: string;
-    label: string;
-  } | null>(null);
-  const [contextMenu, setContextMenu] = useState<
-    | { x: number; y: number; kind: "message"; msg: ChatMessage; linkUrl?: string }
-    | { x: number; y: number; kind: "member"; member: Member }
-    | { x: number; y: number; kind: "channel"; channel: Channel }
-    | null
-  >(null);
+
+  // Inline decrypted image object URLs keyed by file_blob_id
+  const [inlineImageUrls, setInlineImageUrls] = useState<Record<string, string>>({});
+  const inlineImageUrlsRef = useRef<Record<string, string>>(inlineImageUrls);
+  inlineImageUrlsRef.current = inlineImageUrls;
+  const inlineImageLoadingRef = useRef<Set<string>>(new Set());
+
+  // Fullscreen stream gesture state
   const [fsZoom, setFsZoom] = useState(1);
   const [fsPan, setFsPan] = useState({ x: 0, y: 0 });
   const fsGestureRef = useRef<{
@@ -184,12 +108,6 @@ export default function HyperCordPage() {
     origZoom: number;
     lastTap: number;
   }>({ mode: "none", startX: 0, startY: 0, origPanX: 0, origPanY: 0, startDist: 0, origZoom: 1, lastTap: 0 });
-  const dragCounterRef = useRef(0);
-  const mobileSheetOpenedAtRef = useRef(0);
-  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const touchStartRef = useRef<{ x: number; y: number; msgId: string } | null>(null);
-  const composerRef = useRef<ChatComposerHandle | null>(null);
-  const startDragResize = useDragResize();
 
   const [clientSettings, setClientSettings] = useState<ClientSettings>(() => {
     if (typeof window === "undefined") return DEFAULT_CLIENT_SETTINGS;
@@ -216,24 +134,34 @@ export default function HyperCordPage() {
     onInitialChannelRestored: (channelId) => setActiveChannelId(channelId),
     onLogoutCleanup: () => logoutCleanupRef.current(),
   });
+
+  // Transitional trusted bindings live at the composition root, not in the Shell context.
+  // The runtime guards each contributed action; modal mounting remains gated below.
+  const builtinAdapters = useMemo(() => [...createBuiltinClientAdapters({
+    openWhiteboard: () => setShowBoard(true),
+    openKanban: () => setShowKanban(true),
+    openSoundpad: () => setShowSoundpad(true),
+    createKanbanFromMessage: (draft) => {
+      setKanbanFocusTaskId(null);
+      setKanbanInitialDraft(draft);
+      setShowKanban(true);
+    },
+  }), createTamagotchiAdapter(() => setShowServerMonitor(true))], []);
+  const modulesMgr = useModules({
+    token: auth.session?.token ?? null,
+    userId: auth.session?.userId ?? null,
+    apiFetch: auth.apiFetch,
+    adapters: builtinAdapters,
+  });
+
   const typing = useTypingIndicator();
   const p2p = useP2PFileTransfer({
     currentRoomKey: auth.currentRoomKey,
     currentRoomKeyRef: auth.currentRoomKeyRef,
     setCallError,
   });
-  const call = useCallManager({
-    sessionRef: auth.sessionRef,
-    wsRef,
-    currentRoomKey: auth.currentRoomKey,
-    clientSettingsRef,
-    setClientSettings,
-    setCallError,
-    apiFetch: auth.apiFetch,
-    fileDcRef: p2p.fileDcRef,
-    setupFileDataChannel: p2p.setupFileDataChannel,
-    resetP2POnCallCleanup: p2p.resetP2POnCallCleanup,
-  });
+
+  const reconcileRef = useRef<((persisted: Array<{ message_id: string; seq?: number }>) => void) | null>(null);
   const chat = useChatMessages({
     session: auth.session,
     sessionRef: auth.sessionRef,
@@ -248,19 +176,51 @@ export default function HyperCordPage() {
     apiFetch: auth.apiFetch,
     setCallError,
     silentSend,
-    setShowMediaPlayer,
+    setShowMediaPlayer: noopSetBool,
     setShowSoundpad,
     setShowBoard,
     setShowKanban,
-    setShowFilesDrawer,
+    setShowFilesDrawer: noopSetBool,
     setCipherEmojis,
-    onClearComposer: () => composerRef.current?.clear(),
+    onClearComposer: () => {},
+    onMessagesLoaded: (decoded) => reconcileRef.current?.(decoded),
   });
+
   const outbox = useOutboxAndSync({
     wsRef,
     forceReconnectRef,
     setMessages: chat.setMessages,
   });
+  reconcileRef.current = outbox.reconcileDeliveredMessages;
+
+  const myPresenceStatusRef = useRef<"online" | "idle" | "dnd">("online");
+
+  const call = useCallManager({
+    sessionRef: auth.sessionRef,
+    wsRef,
+    currentRoomKey: auth.currentRoomKey,
+    clientSettingsRef,
+    setClientSettings,
+    setCallError,
+    apiFetch: auth.apiFetch,
+    fileDcRef: p2p.fileDcRef,
+    setupFileDataChannel: p2p.setupFileDataChannel,
+    resetP2POnCallCleanup: p2p.resetP2POnCallCleanup,
+    membersRef: chat.membersRef,
+    myPresenceStatusRef,
+  });
+
+  const revokeInlineImages = useCallback(() => {
+    for (const url of Object.values(inlineImageUrlsRef.current)) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+    }
+    inlineImageLoadingRef.current.clear();
+    setInlineImageUrls({});
+  }, []);
+
+  useEffect(() => () => revokeInlineImages(), [revokeInlineImages]);
 
   logoutCleanupRef.current = () => {
     typing.resetTyping();
@@ -269,8 +229,12 @@ export default function HyperCordPage() {
     chat.setChannels([]);
     chat.setMembers([]);
     call.cleanupCall(false);
+    revokeInlineImages();
     void chat.clearLocalSearchIndex().catch(() => {});
   };
+
+  const soundpadEnabledRef = useRef<boolean>(false);
+  soundpadEnabledRef.current = modulesMgr.isModuleEnabled(BUILTIN_MODULE_IDS.SOUNDPAD);
 
   const wsConn = useWebSocketConnection({
     session: auth.session,
@@ -297,11 +261,17 @@ export default function HyperCordPage() {
     restoreOutboxForUser: outbox.restoreOutboxForUser,
     flushOutbox: outbox.flushOutbox,
     markMessageDelivered: outbox.markMessageDelivered,
+    reconcileDeliveredMessages: outbox.reconcileDeliveredMessages,
     markMessageFailed: outbox.markMessageFailed,
     handleIncomingTyping: typing.handleIncomingTyping,
     clearPeerTyping: typing.clearPeerTyping,
     handleIncomingCallSignal: call.handleIncomingCallSignal,
+    handleIncomingCallClaimed: call.handleIncomingCallClaimed,
     handleIncomingSfuEvent: call.handleIncomingSfuEvent,
+    handleIncomingVoiceEvent: call.handleIncomingVoiceEvent,
+    onWsReconnected: call.handleWsReconnected,
+    handleModuleWsEvent: modulesMgr.handleModuleWsEvent,
+    isSoundpadEnabledRef: soundpadEnabledRef,
     setMessages: chat.setMessages,
     setMembers: chat.setMembers,
     setHasMoreByChannel: chat.setHasMoreByChannel,
@@ -312,7 +282,7 @@ export default function HyperCordPage() {
     setAllFilesDeleted: chat.setAllFilesDeleted,
     setDeletedBlobIds: chat.setDeletedBlobIds,
     setSharedMedia,
-    setShowMediaPlayer,
+    setShowMediaPlayer: noopSetBool,
     setIncomingStroke,
     setBoardClearSignal,
     setWbRemoteEvent,
@@ -323,35 +293,7 @@ export default function HyperCordPage() {
     setMegadoodooActive,
     setGoydaActive,
   });
-
-  // Fetch active shared media state on channel switch for late joiners
-  useEffect(() => {
-    const tok = auth.sessionRef.current?.token;
-    if (tok && activeChannelId) {
-      fetch(`/api/media/state?channel_id=${encodeURIComponent(activeChannelId)}`, {
-        headers: { Authorization: `Bearer ${tok}` },
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d) => {
-          if (!d || !d.state || activeChannelRef.current !== activeChannelId) return;
-          const st = d.state as Record<string, unknown>;
-          const mediaURL = normalizeSharedMediaURL(String(st.url || ""));
-          if (!mediaURL) return;
-          const action = String(st.action || "");
-          if (action === "close") return;
-          setSharedMedia({
-            url: mediaURL,
-            title: String(st.title || mediaURL).slice(0, 512),
-            playing: action === "load" || action === "play" || action === "seek",
-            time: Number(st.time ?? 0),
-            updatedAt: Date.now(),
-            fromUser: String(st.from_user_id || ""),
-            queue: Array.isArray(st.queue) ? (st.queue as SharedMediaQueueItem[]) : [],
-          });
-        })
-        .catch(() => {});
-    }
-  }, [activeChannelId, auth.sessionRef]);
+  myPresenceStatusRef.current = wsConn.myPresenceStatus;
 
   // Register static-only PWA Service Worker + Android Share Sheet text handoff
   useEffect(() => {
@@ -362,8 +304,7 @@ export default function HyperCordPage() {
     const w = window as unknown as { __hcNativeShareText?: (text: string) => void };
     w.__hcNativeShareText = (sharedText: string) => {
       if (typeof sharedText === "string" && sharedText.trim()) {
-        composerRef.current?.appendText(sharedText);
-        composerRef.current?.focus();
+        window.dispatchEvent(new CustomEvent("hc-native-share-text", { detail: sharedText }));
       }
     };
     return () => {
@@ -371,71 +312,25 @@ export default function HyperCordPage() {
     };
   }, []);
 
-  // Global keyboard shortcuts: Ctrl+K quick switcher, Esc closes lightbox/quick switcher
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setShowQuickSwitcher((v) => !v);
-        setQuickSwitcherQuery("");
-        return;
-      }
-      if (e.key === "Escape") {
-        if (lightboxUrl) setLightboxUrl(null);
-        if (showQuickSwitcher) setShowQuickSwitcher(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [lightboxUrl, showQuickSwitcher]);
-
-  useEffect(() => {
-    if (!audioContextMenu && !contextMenu) return;
-    const close = () => {
-      setAudioContextMenu(null);
-      setContextMenu(null);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") close();
-    };
-    window.addEventListener("click", close);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("click", close);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [audioContextMenu, contextMenu]);
-
-  const deferredSearchQuery = useDeferredValue(searchQuery);
-  const normalizedSearchQuery = deferredSearchQuery.trim().toLowerCase();
-  const searchMatches = useMemo(
-    () =>
-      normalizedSearchQuery ? chat.channelMsgs.filter((m) => m.text.toLowerCase().includes(normalizedSearchQuery)) : [],
-    [chat.channelMsgs, normalizedSearchQuery],
-  );
-  const pendingSearchJumpRef = useRef(false);
-  const jumpToMessageRef = useRef(chat.jumpToMessage);
-  jumpToMessageRef.current = chat.jumpToMessage;
-  useEffect(() => {
-    if (!pendingSearchJumpRef.current || deferredSearchQuery !== searchQuery) return;
-    pendingSearchJumpRef.current = false;
-    const latestMatch = searchMatches[searchMatches.length - 1];
-    if (latestMatch) jumpToMessageRef.current(latestMatch.message_id);
-  }, [deferredSearchQuery, searchMatches, searchQuery]);
-
+  // Telemetry history sampling for ServerMonitorModal
   const telemetryLatestRef = useRef({ pingMs: 0, wsConnected: false, packetLossPct: 0 });
+  const telemetryHasConnectedRef = useRef(false);
+  if (wsConnected) telemetryHasConnectedRef.current = true;
   telemetryLatestRef.current = {
     pingMs: wsConn.pingMs,
     wsConnected,
     packetLossPct: call.packetLossPct,
   };
+  const sessionUserId = auth.session?.userId ?? null;
   useEffect(() => {
-    if (!auth.session) {
+    if (!sessionUserId) {
+      telemetryHasConnectedRef.current = false;
       setTelemetryHistory([]);
       return;
     }
     const sample = () => {
       const cur = telemetryLatestRef.current;
+      if (!cur.wsConnected && !telemetryHasConnectedRef.current) return;
       const point: TelemetryPoint = {
         ts: Date.now(),
         pingMs: cur.wsConnected ? cur.pingMs : 0,
@@ -447,7 +342,179 @@ export default function HyperCordPage() {
     sample();
     const timer = setInterval(sample, 5000);
     return () => clearInterval(timer);
-  }, [auth.session]);
+  }, [sessionUserId]);
+
+  const handleEnsureInlineImage = useCallback(
+    (msg: ChatMessage) => {
+      const blobId = msg.file_blob_id;
+      if (!blobId || !isImageName(msg.file_name)) return;
+      if (inlineImageUrlsRef.current[blobId] || inlineImageLoadingRef.current.has(blobId)) return;
+      if (chat.allFilesDeleted || chat.deletedBlobIds.has(blobId)) return;
+      inlineImageLoadingRef.current.add(blobId);
+      void chat
+        .fetchDecryptedFile(msg, 24 * 1024 * 1024, false)
+        .then((bytes) => {
+          if (!bytes) return;
+          const lower = (msg.file_name || "").toLowerCase();
+          const mime = lower.endsWith(".png")
+            ? "image/png"
+            : lower.endsWith(".webp")
+            ? "image/webp"
+            : lower.endsWith(".gif")
+            ? "image/gif"
+            : "image/jpeg";
+          const url = URL.createObjectURL(new Blob([bytes as unknown as BlobPart], { type: mime }));
+          bytes.fill(0);
+          setInlineImageUrls((prev) => (prev[blobId] ? prev : { ...prev, [blobId]: url }));
+        })
+        .catch(() => {})
+        .finally(() => {
+          inlineImageLoadingRef.current.delete(blobId);
+        });
+    },
+    [chat],
+  );
+
+  const handleSelectChannel = useCallback(
+    (channelId: string) => {
+      setActiveChannelId(channelId);
+      chat.setUnreadBelow(0);
+      chat.setUnreadByChannel((prev) => ({ ...prev, [channelId]: 0 }));
+      auth.bcRef.current?.postMessage({ type: "channel", channelId });
+      chat.loadChannelMessages(channelId, 0).catch(() => {});
+    },
+    [auth.bcRef, chat],
+  );
+
+  const handleCreateChannel = useCallback(
+    async (name: string, kind: "text" | "voice", maxParticipants: number) => {
+      const res = await auth.apiFetch("/api/channels", {
+        method: "POST",
+        body: JSON.stringify({
+          name: name.trim(),
+          kind,
+          ...(kind === "voice" ? { max_participants: maxParticipants } : {}),
+        }),
+      });
+      await chat.refreshChannels();
+      const createdId = typeof res.channel_id === "string" ? res.channel_id : null;
+      if (createdId && kind === "text") {
+        handleSelectChannel(createdId);
+      }
+    },
+    [auth, chat, handleSelectChannel],
+  );
+
+  const handleOpenOrCreateDM = useCallback(
+    async (peerUserId: string) => {
+      const res = await auth.apiFetch("/api/channels/dm", {
+        method: "POST",
+        body: JSON.stringify({ user_id: peerUserId }),
+      });
+      const channel = (res.channel as Channel | undefined) || (res as unknown as Channel);
+      const cid = channel?.channel_id;
+      await chat.refreshChannels();
+      if (cid) handleSelectChannel(cid);
+    },
+    [auth, chat, handleSelectChannel],
+  );
+
+  const handleSaveEditMessage = useCallback(
+    async (msg: ChatMessage, newText: string) => {
+      const sess = auth.sessionRef.current;
+      if (!sess) return;
+      const epochKeyB64 = sess.bundle.room_keys[String(msg.key_epoch)];
+      if (!epochKeyB64) {
+        setCallError("Нет ключа комнаты для эпохи этого сообщения.");
+        return;
+      }
+      const editBody: Record<string, unknown> = {
+        text: newText,
+        ...(msg.reply_to ? { reply_to: msg.reply_to } : {}),
+        ...(msg.thread_root_id ? { thread_root_id: msg.thread_root_id } : {}),
+        ...(msg.poll ? { poll: msg.poll } : {}),
+        ...(msg.file_blob_id
+          ? {
+              file_blob_id: msg.file_blob_id,
+              file_name: msg.file_name,
+              file_size: msg.file_size,
+              ...(msg.file_width && msg.file_height
+                ? { file_width: msg.file_width, file_height: msg.file_height }
+                : {}),
+              file_key: msg.file_key,
+              file_encryption_version: msg.file_encryption_version,
+              file_id: msg.file_id,
+              file_chunk_size: msg.file_chunk_size,
+              file_chunk_count: msg.file_chunk_count,
+            }
+          : {}),
+      };
+      const { ciphertext, nonce } = encryptMessage(
+        b64uDecode(epochKeyB64),
+        msg.message_id,
+        msg.sender_device_id || sess.deviceId,
+        msg.key_epoch,
+        editBody,
+      );
+      if (!sendWsEvent(wsRef.current, "msg.edit", { message_id: msg.message_id, ciphertext, nonce })) {
+        forceReconnectRef.current?.();
+        setCallError("Нет соединения с сервером. Попробуйте сохранить чуть позже.");
+        return;
+      }
+      chat.setMessages((prev) =>
+        prev.map((m) =>
+          m.message_id === msg.message_id ? { ...m, text: newText, edited_at: Math.floor(Date.now() / 1000) } : m,
+        ),
+      );
+      chat.setEditingMsg(null);
+    },
+    [auth.sessionRef, chat],
+  );
+
+  const handleSaveProfile = useCallback(
+    async (patch: {
+      display_name: string;
+      bio: string;
+      avatar_color: string;
+      avatar_url: string;
+      status_text: string;
+      status_color: string;
+    }) => {
+      await auth.apiFetch("/api/users/me/profile", {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      });
+      await chat.refreshMembers(auth.sessionRef.current?.token);
+    },
+    [auth, chat],
+  );
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await auth.apiFetch("/api/auth/logout", { method: "POST" });
+    } catch {}
+    auth.persistSession(null);
+  }, [auth]);
+
+  const handleUpdateClientSettings = useCallback(
+    (next: ClientSettings) => {
+      const prev = clientSettingsRef.current;
+      setClientSettings(next);
+      try {
+        localStorage.setItem("hc_client_settings", JSON.stringify(next));
+      } catch {}
+      call.applyLiveCallSettings(prev, next);
+    },
+    [call],
+  );
+
+  const typingTimerRef = useRef<number>(0);
+  const handleComposerTyping = useCallback(() => {
+    const now = Date.now();
+    if (now - typingTimerRef.current < 2500) return;
+    typingTimerRef.current = now;
+    sendWsEvent(wsRef.current, "typing", { channel_id: activeChannelRef.current, active: true });
+  }, []);
 
   if (!auth.session) {
     return (
@@ -455,6 +522,7 @@ export default function HyperCordPage() {
         error={auth.authError}
         pendingTotp={auth.pendingTotp}
         onLogin={auth.handleLogin}
+        onPasskeyLogin={auth.handlePasskeyLogin}
         onStartRegister={auth.handleStartRegister}
         onStartSetup={auth.handleStartSetup}
         onVerifyTotp={auth.handleVerifyTotp}
@@ -468,45 +536,291 @@ export default function HyperCordPage() {
   }
 
   const session = auth.session;
-  const lastMessageAt = chat.messages.length > 0 ? chat.messages[chat.messages.length - 1].created_at : 0;
-  const typingNames = typing.getActiveTypingNames(activeChannelId, session.userId, chat.memberMap);
+  const typingUserIds = typing.getActiveTypingUserIds(activeChannelId, session.userId);
+  const whiteboardEnabled = modulesMgr.isModuleEnabled(BUILTIN_MODULE_IDS.WHITEBOARD);
+  const kanbanEnabled = modulesMgr.isModuleEnabled(BUILTIN_MODULE_IDS.KANBAN);
+  const soundpadEnabled = modulesMgr.isModuleEnabled(BUILTIN_MODULE_IDS.SOUNDPAD);
 
   return (
-    <div
-      onContextMenu={(e) => {
-        const tag = (e.target as HTMLElement)?.tagName;
-        if (tag !== "INPUT" && tag !== "TEXTAREA") e.preventDefault();
-      }}
-      className={`flex h-screen w-screen overflow-hidden bg-[#313338] text-zinc-100 ${
-        sidebarSide === "right" ? "flex-row-reverse" : "flex-row"
-      }`}
-      onDragEnter={(e) => {
-        if (e.dataTransfer?.types?.includes("Files")) {
-          e.preventDefault();
-          dragCounterRef.current += 1;
-          setDragging(true);
+    <>
+      <FxOverlay pee={peeActive} doodoo={doodooActive} megadoodoo={megadoodooActive} goyda={goydaActive} />
+
+      <TemplateWorkspace
+        session={session}
+        wsConnected={wsConnected}
+        showReconnectingBanner={wsConn.showReconnectingBanner}
+        pingMs={wsConn.pingMs}
+        myPresenceStatus={wsConn.myPresenceStatus}
+        onChangePresenceStatus={wsConn.changePresenceStatus}
+        apiFetch={auth.apiFetch}
+        channels={chat.channels}
+        activeChannelId={activeChannelId}
+        onSelectChannel={handleSelectChannel}
+        onCreateChannel={handleCreateChannel}
+        onOpenOrCreateDM={handleOpenOrCreateDM}
+        members={chat.members}
+        unreadByChannel={chat.unreadByChannel}
+        messages={chat.channelMsgs}
+        feedRef={chat.feedRef}
+        feedContentRef={chat.feedContentRef}
+        msgRefs={chat.msgRefs}
+        onFeedScroll={chat.handleFeedScroll}
+        hasMore={Boolean(chat.hasMoreByChannel[activeChannelId])}
+        loadingOlder={chat.loadingOlder}
+        onLoadOlder={() => {
+          const oldestSeq = chat.channelMsgs[0]?.seq;
+          if (oldestSeq && oldestSeq > 0) {
+            chat.loadChannelMessages(activeChannelId, oldestSeq).catch(() => {});
+          }
+        }}
+        replyingTo={chat.replyingTo}
+        setReplyingTo={chat.setReplyingTo}
+        editingMsg={chat.editingMsg}
+        setEditingMsg={chat.setEditingMsg}
+        silentSend={silentSend}
+        setSilentSend={setSilentSend}
+        onSendMessage={async (text) => {
+          await chat.sendTextMessage(text, outbox);
+        }}
+        onSaveEditMessage={handleSaveEditMessage}
+        onDeleteMessage={(msgId) => {
+          sendWsEvent(wsRef.current, "msg.delete", { message_id: msgId });
+        }}
+        onPinMessage={(msgId, pinned) => {
+          sendWsEvent(wsRef.current, "msg.pin", { message_id: msgId, pinned });
+        }}
+        onToggleReaction={chat.toggleReaction}
+        onToggleTodoItem={chat.toggleTodoItem}
+        onVotePoll={(msgId, idx) => void chat.votePoll(msgId, idx)}
+        onRetryMessage={outbox.retryOutboxMessage}
+        onDeleteFailedMessage={outbox.deleteOutboxMessage}
+        onUploadFile={async (file, caption) => chat.uploadEncryptedFile(file, caption)}
+        uploadingFile={chat.uploadingFile}
+        onDownloadFile={chat.saveFileAs}
+        inlineImageUrls={inlineImageUrls}
+        onEnsureInlineImage={handleEnsureInlineImage}
+        typingUserIds={typingUserIds}
+        onComposerTyping={handleComposerTyping}
+        readUpToByPeer={chat.readUpToByChannelPeer[activeChannelId] || {}}
+        voiceRooms={call.voiceRooms}
+        activeVoiceChannelId={call.activeVoiceChannelId}
+        callStatus={call.callStatus}
+        callTopology={call.callTopology}
+        callConnectedAt={call.callConnectedAt}
+        iceState={call.iceState}
+        mediaE2eeActive={call.mediaE2eeActive}
+        callError={callError}
+        voiceNotice={call.voiceNotice}
+        micOn={call.micOn}
+        deafened={call.deafened}
+        localSpeaking={call.localSpeaking}
+        remoteSpeaking={call.remoteSpeaking}
+        camOn={call.camOn}
+        screenOn={call.screenOn}
+        localStream={call.localStream}
+        screenStream={call.screenStream}
+        remoteStreams={call.remoteStreams}
+        remoteStreamMeta={call.remoteStreamMeta}
+        streamAudioPrefs={call.streamAudioPrefs}
+        setStreamAudioPrefs={call.setStreamAudioPrefs}
+        streamStats={call.streamStats}
+        packetLossPct={call.packetLossPct}
+        audioDiagnostics={call.audioDiagnostics}
+        showStreamSettings={call.showStreamSettings}
+        setShowStreamSettings={call.setShowStreamSettings}
+        callInputDevices={call.callInputDevices}
+        callDeviceError={call.callDeviceError}
+        onChangeCallInputDevice={(kind, deviceId) => void call.changeCallInputDevice(kind, deviceId)}
+        onApplyLiveCallSettings={(next) => {
+          const prev = clientSettingsRef.current;
+          void call.applyLiveCallSettings(prev, next || prev);
+        }}
+        peerUserId={call.peerUserIdRef.current}
+        incomingCall={call.incomingCall}
+        disconnectedCallPeer={call.disconnectedCallPeer}
+        onJoinVoiceChannel={(cid) => void call.joinVoiceChannel(cid)}
+        onLeaveVoiceChannel={call.leaveVoiceChannel}
+        onStartP2PCall={(uid, video) => void call.startCall(uid, video)}
+        onAcceptIncomingP2P={(video, autoEnableE2EE) => void call.acceptCall(video, Boolean(autoEnableE2EE))}
+        onRejectIncomingP2P={call.rejectCall}
+        onReconnectCall={() => void call.reconnectCall()}
+        onDismissReconnect={call.dismissDisconnectedCallPeer}
+        onHangupCall={() => {
+          if (call.activeVoiceChannelId) call.leaveVoiceChannel();
+          else call.cleanupCall(true);
+        }}
+        onToggleMic={call.toggleMic}
+        onToggleDeafen={call.toggleDeafen}
+        onToggleCam={() => void call.toggleCam()}
+        onToggleScreen={() => void call.toggleScreenShare()}
+        onFullscreenStream={(s) => call.setFullscreenStream(s)}
+        onOpenStreamSettings={() => {}}
+        p2pStatus={p2p.p2pStatus}
+        p2pSendProgress={p2p.p2pSendProgress}
+        p2pRecvProgress={p2p.p2pRecvProgress}
+        p2pPendingOffer={p2p.p2pPendingOffer}
+        pendingFileP2PConnect={call.pendingFileP2PConnect}
+        onAcceptFileP2PConnect={() => void call.acceptIncomingFileP2P()}
+        onRejectFileP2PConnect={call.rejectIncomingFileP2P}
+        p2pReceivedFiles={p2p.p2pReceivedFiles}
+        onP2PDecision={(accept) => p2p.p2pReceiverDecisionRef.current?.(accept)}
+        onRemoveP2PFile={(fileId) =>
+          p2p.setP2pReceivedFiles((existing) => existing.filter((file) => file.id !== fileId))
         }
-      }}
-      onDragOver={(e) => {
-        if (e.dataTransfer?.types?.includes("Files")) e.preventDefault();
-      }}
-      onDragLeave={() => {
-        dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
-        if (dragCounterRef.current === 0) setDragging(false);
-      }}
-      onDrop={async (e) => {
-        dragCounterRef.current = 0;
-        if (!e.dataTransfer?.types?.includes("Files") || e.dataTransfer.files.length === 0) {
-          setDragging(false);
-          return;
-        }
-        e.preventDefault();
-        setDragging(false);
-        for (const f of Array.from(e.dataTransfer.files)) {
-          await chat.uploadEncryptedFile(f);
-        }
-      }}
-    >
+        onSendP2PFile={(file) => void p2p.sendP2PFile(file)}
+        onSendGroupP2PFile={async (targetUserId, targetDeviceId, file) => {
+          const ok = await call.ensureGroupP2PFileChannel(targetUserId, targetDeviceId);
+          if (ok) {
+            await p2p.sendP2PFile(file);
+          }
+        }}
+        onCancelP2P={p2p.cancelP2PTransfer}
+        modules={modulesMgr.modules}
+        localDisabledIds={modulesMgr.localDisabledIds}
+        onSetModuleLocallyDisabled={modulesMgr.setModuleLocallyDisabled}
+        registryState={modulesMgr.registryState}
+        registryError={modulesMgr.registryError}
+        localRegistryIssue={modulesMgr.localRegistryIssue}
+        onReloadLocalPlugins={modulesMgr.reloadLocalPlugins}
+        onRefreshModules={modulesMgr.refreshModules}
+        isModuleEnabled={modulesMgr.isModuleEnabled}
+        resolveModuleContributions={modulesMgr.resolveContributions}
+        onSetModuleEnabled={modulesMgr.setModuleEnabled}
+        onInstallModule={modulesMgr.installModule}
+        onInstallLocalModule={modulesMgr.installLocalClientModule}
+        onUpdateModule={modulesMgr.updateModule}
+        onUninstallModule={modulesMgr.uninstallModule}
+        onUpdateModuleSettings={modulesMgr.updateModuleSettings}
+        onInvokeModuleAction={modulesMgr.invokeModuleAction}
+        onEmitModuleEvent={modulesMgr.emitModuleEvent}
+        clientSettings={clientSettings}
+        onUpdateClientSettings={handleUpdateClientSettings}
+        onSaveProfile={handleSaveProfile}
+        onLogout={() => void handleLogout()}
+        onOpenFullSettings={() => {}}
+        onOpenFilesDrawer={() => {}}
+        onOpenKanbanTask={(taskId) => {
+          if (!kanbanEnabled) return;
+          setKanbanFocusTaskId(taskId);
+          setShowKanban(true);
+        }}
+        onSendThreadReply={async (rootMessageId, text) => {
+          await chat.sendThreadReply(rootMessageId, text, outbox);
+        }}
+        soundpadEnabled={soundpadEnabled}
+        activeUploadProgress={chat.activeUploadProgress}
+        onDismissUploadProgress={chat.dismissUploadProgress}
+        fileTransfers={chat.fileTransfers}
+        allFilesDeleted={chat.allFilesDeleted}
+        deletedBlobIds={chat.deletedBlobIds}
+        onFetchDecryptedFile={chat.fetchDecryptedFile}
+        onLoadAllFiles={chat.loadAllFileMessages}
+        safetyCodeStr={auth.currentRoomKey ? safetyCode(auth.currentRoomKey.key) : ""}
+        currentEpoch={auth.currentRoomKey?.epoch || 1}
+        onMembersChanged={async () => {
+          await chat.refreshMembers(session.token);
+        }}
+        onGrantMcpKeyRoomKeys={async (keyId, e2eePubkeyB64) => {
+          const pubBytes = b64uDecode(e2eePubkeyB64);
+          if (pubBytes.length !== 32) {
+            throw new Error("Некорректный X25519 e2ee_pubkey MCP-ключа");
+          }
+          const entries = Object.entries(session.bundle.room_keys)
+            .map(([epochStr, rkB64]) => ({ epoch: Number(epochStr), rkB64 }))
+            .filter((item) => Number.isInteger(item.epoch) && item.epoch > 0 && Boolean(item.rkB64));
+          if (entries.length === 0) {
+            throw new Error("Локальные ключи комнаты отсутствуют");
+          }
+          const keysPayload = entries.map(({ epoch, rkB64 }) => ({
+            epoch,
+            encrypted_room_key: sealRoomKey(b64uDecode(rkB64), pubBytes),
+          }));
+          await auth.apiFetch(`/api/admin/mcp-keys/${encodeURIComponent(keyId)}/room-keys`, {
+            method: "POST",
+            body: JSON.stringify({ keys: keysPayload }),
+          });
+          return keysPayload.length;
+        }}
+        onGrantBotRoomKeys={async (botUserId, identityPubkeyB64) => {
+          const pubBytes = b64uDecode(identityPubkeyB64);
+          if (pubBytes.length !== 32) {
+            throw new Error("Некорректный X25519 identity_pubkey бота");
+          }
+          const entries = Object.entries(session.bundle.room_keys)
+            .map(([epochStr, rkB64]) => ({ epoch: Number(epochStr), rkB64 }))
+            .filter((item) => Number.isInteger(item.epoch) && item.epoch > 0 && Boolean(item.rkB64));
+          if (entries.length === 0) {
+            throw new Error("Локальные ключи комнаты отсутствуют");
+          }
+          const keysPayload = entries.map(({ epoch, rkB64 }) => ({
+            epoch,
+            user_id: botUserId,
+            encrypted_room_key: sealRoomKey(b64uDecode(rkB64), pubBytes),
+          }));
+          await auth.apiFetch("/api/room/keys", {
+            method: "POST",
+            body: JSON.stringify({ keys: keysPayload }),
+          });
+          return keysPayload.length;
+        }}
+        onReissueRoomKey={async () => {
+          const nextEpoch = (auth.currentRoomKey?.epoch || 0) + 1;
+          const newKey = randomBytes(32);
+          const nextBundle: UserKeyBundle = {
+            ...session.bundle,
+            room_keys: { ...session.bundle.room_keys, [String(nextEpoch)]: b64uEncode(newKey) },
+          };
+          const keysPayload = chat.members.map((m) => ({
+            epoch: nextEpoch,
+            user_id: m.user_id,
+            encrypted_room_key: sealRoomKey(newKey, b64uDecode(m.identity_pubkey)),
+          }));
+          await auth.apiFetch("/api/room/keys", { method: "POST", body: JSON.stringify({ keys: keysPayload }) });
+          try {
+            const membersRes = await auth.apiFetch("/api/room/members");
+            const activeE2EEKeys: Array<{ key_id: string; e2ee_pubkey: string }> = Array.isArray(
+              membersRes?.e2ee_mcp_keys,
+            )
+              ? membersRes.e2ee_mcp_keys
+              : [];
+            for (const mk of activeE2EEKeys) {
+              if (!mk?.key_id || !mk?.e2ee_pubkey) continue;
+              const pub = b64uDecode(mk.e2ee_pubkey);
+              if (pub.length !== 32) continue;
+              await auth.apiFetch(`/api/admin/mcp-keys/${encodeURIComponent(mk.key_id)}/room-keys`, {
+                method: "POST",
+                body: JSON.stringify({
+                  keys: [{ epoch: nextEpoch, encrypted_room_key: sealRoomKey(newKey, pub) }],
+                }),
+              });
+            }
+          } catch {}
+          const encB = encryptBundle(nextBundle, b64uDecode(session.kekB64));
+          await auth.apiFetch("/api/users/me/bundle", {
+            method: "PUT",
+            body: JSON.stringify({ enc_key_bundle: encB, bundle_version: session.bundleVersion || 1 }),
+          });
+          auth.persistSession({ ...session, bundle: nextBundle });
+        }}
+        onSavePqcSeed={auth.handleSavePqcSeed}
+        serverMetrics={wsConn.serverMetrics}
+        clientVersion={packageJson.version}
+        telemetryHistory={telemetryHistory}
+      />
+
+      <ServerMonitorModal
+        isOpen={showServerMonitor}
+        onClose={() => setShowServerMonitor(false)}
+        wsConnected={wsConnected}
+        pingMs={wsConn.pingMs}
+        packetLossPct={call.packetLossPct}
+        serverMetrics={wsConn.serverMetrics}
+        clientVersion={packageJson.version}
+        telemetryHistory={telemetryHistory}
+        formatDuration={formatDuration}
+      />
+
+      {/* Fullscreen video / screen share overlay */}
       {call.fullscreenStream && (
         <div
           data-testid="fullscreen-overlay"
@@ -619,1031 +933,15 @@ export default function HyperCordPage() {
         </div>
       )}
 
-      <FxOverlay pee={peeActive} doodoo={doodooActive} megadoodoo={megadoodooActive} goyda={goydaActive} />
-
-      <AppSidebar
-        username={session.username}
-        userId={session.userId}
-        userRole={session.role}
-        isStagingHost={isStagingHost}
-        wsConnected={wsConnected}
-        showReconnectingBanner={wsConn.showReconnectingBanner}
-        mobileMenuOpen={mobileMenuOpen}
-        sidebarSide={sidebarSide}
-        sidebarWidth={sidebarWidth}
-        sidebarOrder={sidebarOrder}
-        dragSection={dragSection}
-        myPresenceStatus={wsConn.myPresenceStatus}
-        channels={chat.channels}
-        activeChannelId={activeChannelId}
-        unreadByChannel={chat.unreadByChannel}
-        members={chat.members}
-        callStatus={call.callStatus}
-        lastMessageAt={lastMessageAt}
-        petScared={peeActive || doodooActive || megadoodooActive}
-        pingMs={wsConn.pingMs}
-        serverLoadHigh={Boolean(wsConn.serverMetrics?.load_high)}
-        clientVersion={packageJson.version}
-        serverVersion={wsConn.serverMetrics?.version}
-        onCloseMobileMenu={() => setMobileMenuOpen(false)}
-        onSwapSidebarSide={() => {
-          const next = sidebarSide === "left" ? "right" : "left";
-          setSidebarSide(next);
-          try {
-            localStorage.setItem("hc_sidebar_side", next);
-          } catch {}
-        }}
-        onOpenSettings={(tab) => {
-          setSettingsInitialTab(tab);
-          setShowSettings(true);
-        }}
-        onPresenceChange={wsConn.changePresenceStatus}
-        onDragSectionStart={(sec) => setDragSection(sec)}
-        onDropSection={(sec) => {
-          if (!dragSection || dragSection === sec) return;
-          setSidebarOrder((prev) => {
-            const next = [...prev];
-            const fromIdx = next.indexOf(dragSection);
-            const toIdx = next.indexOf(sec);
-            if (fromIdx === -1 || toIdx === -1) return prev;
-            next.splice(fromIdx, 1);
-            next.splice(toIdx, 0, dragSection);
-            try {
-              localStorage.setItem("hc_sidebar_order", JSON.stringify(next));
-            } catch {}
-            return next;
-          });
-          setDragSection(null);
-        }}
-        onCreateChannel={async () => {
-          const name = prompt("Название канала:");
-          if (name?.trim()) {
-            await auth.apiFetch("/api/channels", { method: "POST", body: JSON.stringify({ name: name.trim() }) });
-            await chat.refreshChannels();
-          }
-        }}
-        onSelectChannel={(channelId) => {
-          setActiveChannelId(channelId);
-          chat.setUnreadBelow(0);
-          chat.setUnreadByChannel((prev) => ({ ...prev, [channelId]: 0 }));
-          chat.isAtBottomRef.current = true;
-          chat.setIsAtBottom(true);
-          auth.bcRef.current?.postMessage({ type: "channel", channelId });
-          chat.loadChannelMessages(channelId, 0).catch(() => {});
-          setTimeout(() => {
-            if (chat.feedRef.current) chat.feedRef.current.scrollTop = chat.feedRef.current.scrollHeight;
-          }, 40);
-        }}
-        onEditChannel={(c) => {
-          setEditingChannel(c);
-          setEditChannelName(c.name);
-          setEditChannelAllowed(c.allowed_users || []);
-        }}
-        onOpenBoard={() => setShowBoard(true)}
-        onOpenKanban={() => setShowKanban(true)}
-        onCreateInvite={async () => {
-          const res = (await auth.apiFetch("/api/invites", { method: "POST" })) as { invite_code: string };
-          setInviteModalCode(res.invite_code);
-        }}
-        onOpenProfile={(m) => setProfileModalUser(m)}
-        onStartCall={(uid, video) => void call.startCall(uid, video)}
-        onContextMenu={(menu) => setContextMenu(menu)}
-        onOpenMonitor={() => setShowMonitor(true)}
-        onStartWidthResize={(e) => {
-          e.preventDefault();
-          const startX = e.clientX;
-          const startW = sidebarWidth;
-          startDragResize(
-            (ev) => {
-              const dx = sidebarSide === "right" ? startX - ev.clientX : ev.clientX - startX;
-              setSidebarWidth(Math.max(200, Math.min(480, startW + dx)));
-            },
-            () => {
-              setSidebarWidth((w) => {
-                try {
-                  localStorage.setItem("hc_sidebar_width", String(w));
-                } catch {}
-                return w;
-              });
-            },
-          );
-        }}
-      />
-
-      <main className="relative flex flex-1 flex-col min-w-0">
-        {wsConn.showReconnectingBanner && (
-          <div
-            data-testid="ws-reconnecting-banner"
-            className="flex items-center justify-between bg-amber-600/90 px-4 py-1 text-xs text-white"
-          >
-            <span>Соединение с сервером потеряно. Переподключение…</span>
-            <button
-              type="button"
-              onClick={() => forceReconnectRef.current?.()}
-              className="rounded bg-black/25 px-2 py-0.5 font-semibold hover:bg-black/40"
-            >
-              Переподключить
-            </button>
-          </div>
-        )}
-        {callError && (
-          <div
-            data-testid="call-error-banner"
-            className="flex items-center justify-between bg-amber-600/90 px-4 py-1.5 text-xs text-white"
-          >
-            <span>{callError}</span>
-            <button onClick={() => setCallError(null)} className="ml-2 rounded p-0.5 hover:bg-black/20">
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
-
-        {call.incomingCall && (
-          <div
-            data-testid="incoming-call-banner"
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
-          >
-            <div className="w-80 rounded-2xl border border-zinc-700 bg-[#2b2d31] p-6 text-center shadow-2xl">
-              <div
-                style={{ backgroundColor: chat.memberMap[call.incomingCall.fromUserId]?.avatar_color || "#5865F2" }}
-                className="mx-auto mb-3 flex h-20 w-20 items-center justify-center overflow-hidden rounded-full text-3xl font-bold text-white ring-4 ring-indigo-500 animate-pulse"
-              >
-                {chat.memberMap[call.incomingCall.fromUserId]?.avatar_url ? (
-                  <img
-                    src={chat.memberMap[call.incomingCall.fromUserId]?.avatar_url}
-                    alt=""
-                    className="h-full w-full object-cover"
-                  />
-                ) : (
-                  (
-                    chat.memberMap[call.incomingCall.fromUserId]?.display_name ||
-                    chat.memberMap[call.incomingCall.fromUserId]?.username ||
-                    "?"
-                  )[0]?.toUpperCase()
-                )}
-              </div>
-              <div className="text-base font-bold text-white">
-                {chat.memberMap[call.incomingCall.fromUserId]?.display_name ||
-                  chat.memberMap[call.incomingCall.fromUserId]?.username ||
-                  "Участник"}
-              </div>
-              <div className="mt-1 text-xs text-zinc-400">
-                {call.incomingCall.video ? "Входящий видеозвонок..." : "Входящий аудиозвонок..."}
-              </div>
-              <div className="mt-5 flex items-center justify-center gap-3">
-                <button
-                  data-testid="accept-audio-call"
-                  onClick={() => call.acceptCall(false)}
-                  title="Принять (Аудио)"
-                  className="flex h-12 w-12 items-center justify-center rounded-full bg-emerald-500 text-white shadow-lg hover:bg-emerald-400"
-                >
-                  <Phone className="h-5 w-5" />
-                </button>
-                <button
-                  data-testid="accept-video-call"
-                  onClick={() => call.acceptCall(true)}
-                  title="Принять (Видео)"
-                  className="flex h-12 w-12 items-center justify-center rounded-full bg-sky-500 text-white shadow-lg hover:bg-sky-400"
-                >
-                  <Video className="h-5 w-5" />
-                </button>
-                <button
-                  data-testid="reject-call"
-                  onClick={call.rejectCall}
-                  title="Отклонить"
-                  className="flex h-12 w-12 items-center justify-center rounded-full bg-rose-600 text-white shadow-lg hover:bg-rose-500"
-                >
-                  <PhoneOff className="h-5 w-5" />
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        <ChatHeader
-          channelName={chat.channels.find((c) => c.channel_id === activeChannelId)?.name || "общий"}
-          channelNotifyMode={channelNotifyModes[activeChannelId] || "all"}
-          showMediaPlayer={showMediaPlayer}
-          showFilesDrawer={showFilesDrawer}
-          showEncryptedSearch={showEncryptedSearch}
-          pinnedCount={chat.pinnedMsgs.length}
-          searchQuery={searchQuery}
-          searchMatchCount={searchMatches.length}
-          searchMatchIdx={searchMatchIdx}
-          onOpenMobileMenu={() => setMobileMenuOpen((v) => !v)}
-          onCycleChannelNotify={() => {
-            const cur = channelNotifyModes[activeChannelId] || "all";
-            const next: ChannelNotifyMode = cur === "all" ? "mentions" : cur === "mentions" ? "muted" : "all";
-            setChannelNotifyModes(saveChannelNotifyMode(activeChannelId, next));
-          }}
-          onToggleMediaPlayer={() => setShowMediaPlayer((v) => !v)}
-          onToggleFilesDrawer={() => setShowFilesDrawer((v) => !v)}
-          onToggleEncryptedSearch={() => setShowEncryptedSearch((v) => !v)}
-          onJoinSfuCall={() => void call.joinSfuRoom(activeChannelId, false)}
-          callActive={call.callStatus !== "idle"}
-          onOpenPinnedModal={() => setShowPinnedModal(true)}
-          onSearchChange={(val) => {
-            setSearchQuery(val);
-            setSearchMatchIdx(0);
-            pendingSearchJumpRef.current = Boolean(val.trim());
-          }}
-          onSearchPrev={() => {
-            if (searchMatches.length === 0) return;
-            const nextIdx = (searchMatchIdx + 1) % searchMatches.length;
-            setSearchMatchIdx(nextIdx);
-            chat.jumpToMessage(searchMatches[searchMatches.length - 1 - nextIdx].message_id);
-          }}
-          onSearchNext={() => {
-            if (searchMatches.length === 0) return;
-            const nextIdx = (searchMatchIdx - 1 + searchMatches.length) % searchMatches.length;
-            setSearchMatchIdx(nextIdx);
-            chat.jumpToMessage(searchMatches[searchMatches.length - 1 - nextIdx].message_id);
-          }}
-          onSearchClear={() => {
-            setSearchQuery("");
-            setSearchMatchIdx(0);
-          }}
-        />
-
-        {showMediaPlayer && (
-          <SharedMediaPlayer
-            media={sharedMedia}
-            token={session.token}
-            channelId={call.callStatus === "connected" ? "global" : activeChannelId}
-            pingMs={wsConn.pingMs}
-            onSync={(action, url, title, time, queue) => {
-              sendWsEvent(wsRef.current, "media.sync", {
-                action,
-                url,
-                title,
-                time: time || 0,
-                channel_id: call.callStatus === "connected" ? "global" : activeChannelId,
-                ...(queue !== undefined ? { queue } : {}),
-              });
-            }}
-            onClose={() => setShowMediaPlayer(false)}
-          />
-        )}
-
-        {showFilesDrawer && (
-          <FilesPanel
-            messages={chat.messages}
-            fileTransfers={chat.fileTransfers}
-            filesViewMode={filesViewMode}
-            filesSearch={filesSearch}
-            filesFilter={filesFilter}
-            allFilesDeleted={chat.allFilesDeleted}
-            deletedBlobIds={chat.deletedBlobIds}
-            onChangeViewMode={setFilesViewMode}
-            onChangeSearch={setFilesSearch}
-            onChangeFilter={setFilesFilter}
-            onJumpToMessage={chat.jumpToMessage}
-            onFetchDecryptedFile={chat.fetchDecryptedFile}
-            onSaveFileAs={chat.saveFileAs}
-            onClose={() => setShowFilesDrawer(false)}
-          />
-        )}
-
-        <EncryptedSearchDrawer
-          isOpen={showEncryptedSearch}
-          kekB64={session.kekB64}
-          channels={chat.channels}
-          members={chat.members}
-          activeChannelId={activeChannelId}
-          onJumpToMessage={chat.jumpToMessage}
-          onClose={() => setShowEncryptedSearch(false)}
-        />
-
-        {activeThreadRootId && (
-          <ThreadDrawer
-            rootMessage={chat.msgMap[activeThreadRootId] || null}
-            replies={chat.messages.filter((m) => m.thread_root_id === activeThreadRootId)}
-            memberMap={chat.memberMap}
-            sessionToken={session.token}
-            onSendReply={(rootId, text) => chat.sendThreadReply(rootId, text, outbox)}
-            onOpenKanbanTask={(taskId) => {
-              setKanbanFocusTaskId(taskId);
-              setShowKanban(true);
-            }}
-            onClose={() => setActiveThreadRootId(null)}
-          />
-        )}
-
-        {chat.pinnedMsgs.length > 0 && call.callStatus === "idle" && (
-          <div
-            data-testid="pinned-banner"
-            onClick={() => chat.jumpToMessage(chat.pinnedMsgs[chat.pinnedMsgs.length - 1].message_id)}
-            className="flex cursor-pointer items-center justify-between border-b border-zinc-800 bg-[#2b2d31] px-4 py-1.5 hover:bg-[#32353b]"
-          >
-            <div className="min-w-0 flex items-center gap-2">
-              <Pin className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-              <div className="min-w-0">
-                <div className="text-[11px] font-semibold text-indigo-400">
-                  Закреплённое сообщение ({chat.pinnedMsgs.length})
-                </div>
-                <div className="truncate text-xs text-zinc-300">
-                  {chat.pinnedMsgs[chat.pinnedMsgs.length - 1].text}
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        <CallStage
-          callStatus={call.callStatus}
-          callConnectedAt={call.callConnectedAt}
-          iceState={call.iceState}
-          mediaE2eeActive={call.mediaE2eeActive}
-          mediaE2eePending={call.mediaE2EEForCallRef.current}
-          callConnectionInfo={call.callConnectionInfo}
-          floatingCall={call.floatingCall}
-          floatingPos={call.floatingPos}
-          callStageHeight={callStageHeight}
-          remoteStreams={call.remoteStreams}
-          peerUserId={call.peerUserIdRef.current}
-          memberMap={chat.memberMap}
-          streamAudioPrefs={call.streamAudioPrefs}
-          streamStats={call.streamStats}
-          pingMs={wsConn.pingMs}
-          screenOn={call.screenOn}
-          screenStream={call.screenStream}
-          camOn={call.camOn}
-          micOn={call.micOn}
-          localStream={call.localStream}
-          clientSettings={clientSettings}
-          showStreamSettings={call.showStreamSettings}
-          callInputDevices={call.callInputDevices}
-          callDeviceError={call.callDeviceError}
-          p2pPendingOffer={p2p.p2pPendingOffer}
-          p2pStatus={p2p.p2pStatus}
-          p2pReceivedFiles={p2p.p2pReceivedFiles}
-          onSetFloatingCall={call.setFloatingCall}
-          onSetFloatingPos={call.setFloatingPos}
-          onSetCallStageHeight={setCallStageHeight}
-          onRestartIce={call.restartIce}
-          onOpenFullscreen={(s) => call.setFullscreenStream(s)}
-          onOpenAudioContextMenu={(x, y, targetId, label) => setAudioContextMenu({ x, y, targetId, label })}
-          onToggleMic={call.toggleMic}
-          onToggleCam={call.toggleCam}
-          onToggleScreenShare={call.toggleScreenShare}
-          onToggleStreamSettings={() => call.setShowStreamSettings((v) => !v)}
-          onCloseStreamSettings={() => call.setShowStreamSettings(false)}
-          onChangeCallInputDevice={call.changeCallInputDevice}
-          onUpdateStreamSettings={(next) => {
-            setClientSettings(next);
-            try {
-              localStorage.setItem("hc_client_settings", JSON.stringify(next));
-            } catch {}
-            call.applyLiveCallSettings(clientSettings, next);
-          }}
-          onSendP2PFile={p2p.sendP2PFile}
-          onOpenSoundpad={() => setShowSoundpad(true)}
-          onHangup={() => call.cleanupCall(true)}
-          onP2PDecision={(accept) => p2p.p2pReceiverDecisionRef.current?.(accept)}
-          onRemoveP2PFile={(fileId) =>
-            p2p.setP2pReceivedFiles((existing) => existing.filter((file) => file.id !== fileId))
-          }
-        />
-
-        <div
-          ref={chat.feedRef}
-          data-testid="messages-feed"
-          onScroll={(e) => {
-            const el = e.currentTarget;
-            const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-            chat.isAtBottomRef.current = atBottom;
-            chat.setIsAtBottom(atBottom);
-            try {
-              localStorage.setItem(
-                `hc_scroll_${activeChannelId}`,
-                JSON.stringify({ atBottom, scrollTop: el.scrollTop }),
-              );
-            } catch {}
-            if (atBottom && chat.unreadBelow > 0) chat.setUnreadBelow(0);
-            chat.syncVisibleReadReceipts();
-            if (
-              el.scrollTop < 120 &&
-              chat.hasMoreByChannel[activeChannelId] &&
-              !chat.loadingOlder &&
-              chat.channelMsgs.length > 0
-            ) {
-              const oldestSeq = chat.channelMsgs[0].seq;
-              if (oldestSeq > 0) chat.loadChannelMessages(activeChannelId, oldestSeq).catch(() => {});
-            }
-            if (
-              atBottom &&
-              chat.hasNewerByChannel[activeChannelId] &&
-              !chat.loadingNewer &&
-              chat.channelMsgs.length > 0
-            ) {
-              const newestSeq = chat.channelMsgs[chat.channelMsgs.length - 1].seq;
-              if (newestSeq > 0) {
-                chat.loadChannelMessages(activeChannelId, newestSeq, undefined, "newer").catch(() => {});
-              }
-            }
-          }}
-          className={`flex-1 overflow-y-auto px-4 py-3 ${
-            clientSettings.fontSize === "sm" ? "text-xs" : clientSettings.fontSize === "lg" ? "text-base" : "text-sm"
-          }`}
-          style={{ overflowAnchor: "none" }}
-        >
-          <div
-            ref={chat.feedContentRef}
-            className={clientSettings.chatMode === "compact" ? "space-y-0.5" : "space-y-1.5"}
-          >
-            {chat.loadingOlder && (
-              <div data-testid="lazyload-spinner" className="py-2 text-center text-xs text-zinc-400">
-                Загрузка истории сообщений...
-              </div>
-            )}
-            {chat.initialLoading && chat.channelMsgs.length === 0 && (
-              <div data-testid="initial-loading" className="flex h-full items-center justify-center text-xs text-zinc-400">
-                <div className="flex items-center gap-2 rounded-lg border border-zinc-700/70 bg-[#2b2d31] px-4 py-2.5 shadow">
-                  <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-indigo-400 border-t-transparent" />
-                  Загрузка и расшифровка сообщений...
-                </div>
-              </div>
-            )}
-            <VirtualizedMessageList
-              ref={chat.virtualizedMessageListRef}
-              messages={chat.channelMsgs}
-              scrollElementRef={chat.feedRef}
-              isAtBottomRef={chat.isAtBottomRef}
-              rowGap={clientSettings.chatMode === "compact" ? 2 : 6}
-              renderMessage={(m, idx, visibleMessages) => (
-                <MessageRow
-                  message={m}
-                  index={idx}
-                  visibleMessages={visibleMessages}
-                  selfUserId={session.userId}
-                  selfUsername={session.username}
-                  selfRole={session.role}
-                  sessionToken={session.token}
-                  chatMode={clientSettings.chatMode}
-                  highlighted={chat.highlightedId === m.message_id}
-                  memberMap={chat.memberMap}
-                  msgMap={chat.msgMap}
-                  channelReads={chat.readUpToByChannelPeer[m.channel_id] || {}}
-                  allFilesDeleted={chat.allFilesDeleted}
-                  deletedBlobIds={chat.deletedBlobIds}
-                  fileTransfer={chat.fileTransfers[m.message_id]}
-                  threadReplyCount={chat.messages.filter((x) => x.thread_root_id === m.message_id).length}
-                  recentEmojis={recentEmojis}
-                  msgRefs={chat.msgRefs}
-                  longPressTimerRef={longPressTimerRef}
-                  touchStartRef={touchStartRef}
-                  mobileSheetOpenedAtRef={mobileSheetOpenedAtRef}
-                  onOpenCalendar={() => setShowCalendar(true)}
-                  onOpenMobileSheet={(msg, url) => {
-                    setMobileSheetLinkUrl(url);
-                    setMobileMsgSheet(msg);
-                  }}
-                  onReply={(msg) => {
-                    chat.setReplyingTo(msg);
-                    composerRef.current?.focus();
-                  }}
-                  onEdit={(msg) => {
-                    chat.setEditingMsg(msg);
-                    composerRef.current?.setDraft(msg.text);
-                    composerRef.current?.focus();
-                  }}
-                  onPin={(messageId, pinned) => {
-                    sendWsEvent(wsRef.current, "msg.pin", { message_id: messageId, pinned });
-                  }}
-                  onDelete={(messageId) => {
-                    sendWsEvent(wsRef.current, "msg.delete", { message_id: messageId });
-                  }}
-                  onContextMenu={setContextMenu}
-                  onOpenProfile={setProfileModalUser}
-                  onJumpToMessage={(id) => chat.jumpToMessage(id)}
-                  onRetryOutbox={outbox.retryOutboxMessage}
-                  onDeleteOutbox={outbox.deleteOutboxMessage}
-                  onTodoToggle={chat.toggleTodoItem}
-                  onVotePoll={chat.votePoll}
-                  onOpenThread={(msg) => setActiveThreadRootId(msg.thread_root_id || msg.message_id)}
-                  onOpenKanbanTask={(taskId) => {
-                    setKanbanFocusTaskId(taskId);
-                    setShowKanban(true);
-                  }}
-                  onToggleReaction={chat.toggleReaction}
-                  onQuickReact={(messageId, em) => {
-                    setRecentEmojis(pushRecentEmoji(em).slice(0, 5));
-                    chat.toggleReaction(messageId, em);
-                  }}
-                  onToggleEmojiPicker={(messageId) =>
-                    setEmojiPickerMsgId((cur) => (cur === messageId ? null : messageId))
-                  }
-                  onFetchDecryptedFile={chat.fetchDecryptedFile}
-                  onZoomImage={setLightboxUrl}
-                  onSaveFileAs={chat.saveFileAs}
-                />
-              )}
-            />
-            <div ref={chat.messagesEndRef} />
-          </div>
-        </div>
-
-        <div className="relative shrink-0">
-          {(chat.unreadBelow > 0 || !chat.isAtBottom) && (
-            <div className="pointer-events-none absolute -top-11 right-6 z-30 flex justify-end">
-              <button
-                data-testid="jump-to-new-pill"
-                onClick={() => {
-                  if (chat.feedRef.current) {
-                    chat.feedRef.current.scrollTo({ top: chat.feedRef.current.scrollHeight, behavior: "smooth" });
-                  }
-                  chat.isAtBottomRef.current = true;
-                  chat.setIsAtBottom(true);
-                  chat.setUnreadBelow(0);
-                }}
-                className="pointer-events-auto flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xl hover:bg-indigo-500 transition"
-              >
-                {chat.unreadBelow > 0 ? `К новым сообщениям ↓ (${chat.unreadBelow})` : "Вниз ↓"}
-              </button>
-            </div>
-          )}
-
-          <TypingIndicatorBar typingNames={typingNames} />
-
-          <ChatComposer
-            ref={composerRef}
-            sessionUserId={session.userId}
-            token={session.token}
-            activeChannelId={activeChannelId}
-            members={chat.members}
-            memberMap={chat.memberMap}
-            replyingTo={chat.replyingTo}
-            editingMsg={chat.editingMsg}
-            uploadingFile={chat.uploadingFile}
-            uploadProgress={chat.activeUploadProgress}
-            silentSend={silentSend}
-            onToggleSilentSend={() => setSilentSend((v) => !v)}
-            onCancelReplyEdit={() => {
-              chat.setReplyingTo(null);
-              chat.setEditingMsg(null);
-            }}
-            onSendText={(textToSend) => chat.sendTextMessage(textToSend, outbox)}
-            onUploadFile={chat.uploadEncryptedFile}
-            onSendTyping={(ch, active) => sendWsEvent(wsRef.current, "typing", { channel_id: ch, active })}
-            onOpenSoundpad={() => setShowSoundpad(true)}
-          />
-        </div>
-
-        {mobileMsgSheet && (
-          <MobileMessageSheet
-            message={mobileMsgSheet}
-            linkUrl={mobileSheetLinkUrl}
-            selfUserId={session.userId}
-            recentEmojis={recentEmojis}
-            openedAtRef={mobileSheetOpenedAtRef}
-            onReact={(messageId, em) => {
-              setRecentEmojis(pushRecentEmoji(em).slice(0, 5));
-              sendWsEvent(wsRef.current, "msg.react", { message_id: messageId, emoji: em });
-            }}
-            onMoreEmoji={(id) => setEmojiPickerMsgId(id)}
-            onReply={(m) => {
-              chat.setReplyingTo(m);
-              composerRef.current?.focus();
-            }}
-            onPin={(messageId, pinned) => {
-              sendWsEvent(wsRef.current, "msg.pin", { message_id: messageId, pinned });
-            }}
-            onEdit={(m) => {
-              chat.setEditingMsg(m);
-              composerRef.current?.setDraft(m.text);
-              composerRef.current?.focus();
-            }}
-            onDelete={(messageId) => {
-              sendWsEvent(wsRef.current, "msg.delete", { message_id: messageId });
-            }}
-            onClose={() => setMobileMsgSheet(null)}
-          />
-        )}
-
-        {profileModalUser && (
-          <UserProfileModal
-            user={profileModalUser}
-            selfUserId={session.userId}
-            selfRole={session.role}
-            token={session.token}
-            callIdle={call.callStatus === "idle"}
-            adminResetTempCode={auth.adminResetTempCode}
-            onAdminResetTempCode={auth.setAdminResetTempCode}
-            onMentionUser={(username) => {
-              composerRef.current?.appendText(`@${username} `);
-              composerRef.current?.focus();
-            }}
-            onStartCall={(uid, video) => call.startCall(uid, video)}
-            onClose={() => setProfileModalUser(null)}
-          />
-        )}
-
-        {editingChannel && (
-          <ChannelSettingsModal
-            channel={editingChannel}
-            channelName={editChannelName}
-            allowedUsers={editChannelAllowed}
-            members={chat.members}
-            onNameChange={setEditChannelName}
-            onToggleAllowedUser={(userId, checked) =>
-              setEditChannelAllowed((prev) => (checked ? prev.filter((id) => id !== userId) : [...prev, userId]))
-            }
-            onDelete={async () => {
-              if (!editingChannel) return;
-              if (!confirm(`Удалить канал #${editingChannel.name} и всю его историю?`)) return;
-              const res = await fetch(`/api/channels/${editingChannel.channel_id}`, {
-                method: "DELETE",
-                headers: { Authorization: `Bearer ${session.token}` },
-              });
-              if (res.ok) {
-                const removedId = editingChannel.channel_id;
-                chat.setChannels((prev) => prev.filter((c) => c.channel_id !== removedId));
-                if (activeChannelId === removedId) setActiveChannelId("general");
-                setEditingChannel(null);
-              }
-            }}
-            onSave={async () => {
-              if (!editingChannel) return;
-              const res = await fetch(`/api/channels/${editingChannel.channel_id}`, {
-                method: "PATCH",
-                headers: {
-                  "Content-Type": "application/json",
-                  Authorization: `Bearer ${session.token}`,
-                },
-                body: JSON.stringify({
-                  name: editChannelName.trim() || editingChannel.name,
-                  allowed_users: editChannelAllowed,
-                }),
-              });
-              if (res.ok) {
-                const updated = await res.json();
-                chat.setChannels((prev) =>
-                  prev.map((c) => (c.channel_id === editingChannel.channel_id ? { ...c, ...updated } : c)),
-                );
-                setEditingChannel(null);
-              }
-            }}
-            onClose={() => setEditingChannel(null)}
-          />
-        )}
-
-        {auth.totpResetPrompt && (
-          <TotpResetSetupModal
-            apiBase=""
-            token={session.token}
-            initialSecret={auth.totpResetPrompt.secret}
-            initialUri={auth.totpResetPrompt.uri}
-            onDone={() => auth.setTotpResetPrompt(null)}
-          />
-        )}
-
-        {dragging && (
-          <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center bg-black/70">
-            <div className="rounded-2xl border-2 border-dashed border-indigo-400 bg-[#2b2d31] px-8 py-6 text-lg font-semibold">
-              Отпустите файлы для зашифрованной отправки
-            </div>
-          </div>
-        )}
-      </main>
-
-      {emojiPickerMsgId && (
-        <EmojiPicker
-          onSelect={(em) => {
-            setRecentEmojis(pushRecentEmoji(em).slice(0, 5));
-            sendWsEvent(wsRef.current, "msg.react", { message_id: emojiPickerMsgId, emoji: em });
-            setEmojiPickerMsgId(null);
-          }}
-          onClose={() => setEmojiPickerMsgId(null)}
+      {auth.totpResetPrompt && (
+        <TotpResetSetupModal
+          apiBase=""
+          token={session.token}
+          initialSecret={auth.totpResetPrompt.secret}
+          initialUri={auth.totpResetPrompt.uri}
+          onDone={() => auth.setTotpResetPrompt(null)}
         />
       )}
-
-      {showCalendar && (
-        <DateCalendarModal
-          availableDays={chat.availableDays}
-          onSelectDay={(dayKey) => {
-            const first = chat.channelMsgs.find((m) => dayKeyFromUnix(m.created_at) === dayKey);
-            if (first) chat.jumpToMessage(first.message_id);
-          }}
-          onClose={() => setShowCalendar(false)}
-        />
-      )}
-
-      {inviteModalCode && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70"
-          onClick={() => setInviteModalCode(null)}
-        >
-          <div
-            className="w-96 rounded-xl border border-zinc-700 bg-[#2b2d31] p-5 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h3 className="text-lg font-bold mb-2">Пригласить участника</h3>
-            <p className="text-xs text-zinc-400 mb-3">Одноразовый код (действует 24 часа):</p>
-            <div className="flex items-center gap-2 rounded-lg border border-zinc-700 bg-[#1e1f22] px-3 py-2">
-              <code className="flex-1 font-mono text-sm text-indigo-300">{inviteModalCode}</code>
-              <button
-                onClick={async () => {
-                  if (await copyToClipboard(inviteModalCode)) {
-                    setInviteCopied(true);
-                    setTimeout(() => setInviteCopied(false), 1500);
-                  }
-                }}
-                className="text-zinc-400 hover:text-white"
-              >
-                {inviteCopied ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {showPinnedModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70"
-          onClick={() => setShowPinnedModal(false)}
-        >
-          <div
-            className="w-[480px] rounded-xl border border-zinc-700 bg-[#2b2d31] p-4 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="font-bold">Закреплённые сообщения ({chat.pinnedMsgs.length})</h3>
-              <button onClick={() => setShowPinnedModal(false)}>
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="max-h-80 space-y-2 overflow-y-auto">
-              {chat.pinnedMsgs.length === 0 ? (
-                <div className="py-8 text-center text-sm text-zinc-400">Нет закреплённых сообщений</div>
-              ) : (
-                chat.pinnedMsgs.map((m) => (
-                  <div
-                    key={m.message_id}
-                    onClick={() => {
-                      setShowPinnedModal(false);
-                      chat.jumpToMessage(m.message_id);
-                    }}
-                    className="cursor-pointer rounded-lg border border-zinc-700 bg-[#1e1f22] p-2.5 hover:border-indigo-500"
-                  >
-                    <div className="text-xs font-semibold text-indigo-300">{chat.memberMap[m.sender_user_id]?.username}</div>
-                    <div className="text-sm text-zinc-200 line-clamp-2">{m.text}</div>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      <SettingsModal
-        isOpen={showSettings}
-        onClose={() => setShowSettings(false)}
-        token={session.token}
-        blobNamesMap={Object.fromEntries(
-          chat.messages.filter((m) => m.file_blob_id && m.file_name).map((m) => [m.file_blob_id!, m.file_name!]),
-        )}
-        username={session.username}
-        userId={session.userId}
-        role={session.role}
-        safetyCodeStr={auth.currentRoomKey ? safetyCode(auth.currentRoomKey.key) : ""}
-        currentEpoch={auth.currentRoomKey?.epoch || 1}
-        initialTab={settingsInitialTab}
-        members={chat.members}
-        channels={chat.channels}
-        onMembersChanged={async () => {
-          await chat.refreshMembers(session.token);
-        }}
-        onGrantMcpKeyRoomKeys={async (keyId, e2eePubkeyB64) => {
-          const pubBytes = b64uDecode(e2eePubkeyB64);
-          if (pubBytes.length !== 32) {
-            throw new Error("Некорректный X25519 e2ee_pubkey MCP-ключа");
-          }
-          const entries = Object.entries(session.bundle.room_keys)
-            .map(([epochStr, rkB64]) => ({ epoch: Number(epochStr), rkB64 }))
-            .filter((item) => Number.isInteger(item.epoch) && item.epoch > 0 && Boolean(item.rkB64));
-          if (entries.length === 0) {
-            throw new Error("Локальные ключи комнаты отсутствуют");
-          }
-          const keysPayload = entries.map(({ epoch, rkB64 }) => ({
-            epoch,
-            encrypted_room_key: sealRoomKey(b64uDecode(rkB64), pubBytes),
-          }));
-          await auth.apiFetch(`/api/admin/mcp-keys/${encodeURIComponent(keyId)}/room-keys`, {
-            method: "POST",
-            body: JSON.stringify({ keys: keysPayload }),
-          });
-          return keysPayload.length;
-        }}
-        onGrantBotRoomKeys={async (botUserId, identityPubkeyB64) => {
-          const pubBytes = b64uDecode(identityPubkeyB64);
-          if (pubBytes.length !== 32) {
-            throw new Error("Некорректный X25519 identity_pubkey бота");
-          }
-          const entries = Object.entries(session.bundle.room_keys)
-            .map(([epochStr, rkB64]) => ({ epoch: Number(epochStr), rkB64 }))
-            .filter((item) => Number.isInteger(item.epoch) && item.epoch > 0 && Boolean(item.rkB64));
-          if (entries.length === 0) {
-            throw new Error("Локальные ключи комнаты отсутствуют");
-          }
-          const keysPayload = entries.map(({ epoch, rkB64 }) => ({
-            epoch,
-            user_id: botUserId,
-            encrypted_room_key: sealRoomKey(b64uDecode(rkB64), pubBytes),
-          }));
-          await auth.apiFetch("/api/room/keys", {
-            method: "POST",
-            body: JSON.stringify({ keys: keysPayload }),
-          });
-          return keysPayload.length;
-        }}
-        onReissueRoomKey={async () => {
-          const nextEpoch = (auth.currentRoomKey?.epoch || 0) + 1;
-          const newKey = randomBytes(32);
-          const nextBundle: UserKeyBundle = {
-            ...session.bundle,
-            room_keys: { ...session.bundle.room_keys, [String(nextEpoch)]: b64uEncode(newKey) },
-          };
-          const keysPayload = chat.members.map((m) => ({
-            epoch: nextEpoch,
-            user_id: m.user_id,
-            encrypted_room_key: sealRoomKey(newKey, b64uDecode(m.identity_pubkey)),
-          }));
-          await auth.apiFetch("/api/room/keys", { method: "POST", body: JSON.stringify({ keys: keysPayload }) });
-          // Automatically rotate new room-key epoch to active non-revoked E2EE MCP keys as well (forward secrecy).
-          try {
-            const membersRes = await auth.apiFetch("/api/room/members");
-            const activeE2EEKeys: Array<{ key_id: string; e2ee_pubkey: string }> = Array.isArray(membersRes?.e2ee_mcp_keys)
-              ? membersRes.e2ee_mcp_keys
-              : [];
-            for (const mk of activeE2EEKeys) {
-              if (!mk?.key_id || !mk?.e2ee_pubkey) continue;
-              const pub = b64uDecode(mk.e2ee_pubkey);
-              if (pub.length !== 32) continue;
-              await auth.apiFetch(`/api/admin/mcp-keys/${encodeURIComponent(mk.key_id)}/room-keys`, {
-                method: "POST",
-                body: JSON.stringify({
-                  keys: [{ epoch: nextEpoch, encrypted_room_key: sealRoomKey(newKey, pub) }],
-                }),
-              });
-            }
-          } catch {}
-          const encB = encryptBundle(nextBundle, b64uDecode(session.kekB64));
-          await auth.apiFetch("/api/users/me/bundle", {
-            method: "PUT",
-            body: JSON.stringify({ enc_key_bundle: encB, bundle_version: session.bundleVersion || 1 }),
-          });
-          auth.persistSession({ ...session, bundle: nextBundle });
-        }}
-        onLogout={async () => {
-          setShowSettings(false);
-          try {
-            await auth.apiFetch("/api/auth/logout", { method: "POST" });
-          } catch {}
-          auth.persistSession(null);
-        }}
-        onSaveProfile={async (statusText, statusColor, displayName, bio, avatarColor, avatarUrl) => {
-          await auth.apiFetch("/api/users/me/profile", {
-            method: "PUT",
-            body: JSON.stringify({
-              display_name: displayName,
-              bio,
-              avatar_color: avatarColor,
-              avatar_url: avatarUrl,
-              status_text: statusText,
-              status_color: statusColor,
-            }),
-          });
-        }}
-        onSettingsChange={(next) => {
-          const prev = clientSettingsRef.current;
-          setClientSettings(next);
-          call.applyLiveCallSettings(prev, next);
-        }}
-      />
-
-      {contextMenu && (
-        <MessageContextMenu
-          contextMenu={contextMenu}
-          selfUserId={session.userId}
-          selfRole={session.role}
-          callIdle={call.callStatus === "idle"}
-          onReact={(messageId, em) => {
-            sendWsEvent(wsRef.current, "msg.react", { message_id: messageId, emoji: em });
-          }}
-          onReply={(cm) => {
-            chat.setReplyingTo(cm);
-            composerRef.current?.focus();
-          }}
-          onOpenThread={(cm) => setActiveThreadRootId(cm.thread_root_id || cm.message_id)}
-          onCreateKanbanFromMessage={(cm) => {
-            const firstLine = (cm.text || "").split("\n")[0].slice(0, 120);
-            const author = chat.memberMap[cm.sender_user_id]?.username || cm.sender_user_id;
-            setKanbanInitialDraft({
-              title: firstLine || "Задача из чата",
-              description: `Создано из сообщения @${author}:\n\n${cm.text || ""}`,
-            });
-            setShowKanban(true);
-          }}
-          onPin={(messageId, pinned) => {
-            sendWsEvent(wsRef.current, "msg.pin", { message_id: messageId, pinned });
-          }}
-          onEdit={(cm) => {
-            chat.setEditingMsg(cm);
-            composerRef.current?.setDraft(cm.text);
-            composerRef.current?.focus();
-          }}
-          onDelete={(messageId) => {
-            sendWsEvent(wsRef.current, "msg.delete", { message_id: messageId });
-          }}
-          onOpenProfile={(m) => setProfileModalUser(m)}
-          onMentionUser={(username) => {
-            composerRef.current?.appendText(`@${username} `);
-            composerRef.current?.focus();
-          }}
-          onStartCall={(uid, video) => call.startCall(uid, video)}
-          onOpenAudioMenu={(x, y, targetId, label) => setAudioContextMenu({ x, y, targetId, label })}
-          onSelectChannel={(channelId) => {
-            setActiveChannelId(channelId);
-            chat.setUnreadByChannel((prev) => ({ ...prev, [channelId]: 0 }));
-            chat.loadChannelMessages(channelId, 0).catch(() => {});
-          }}
-          onMarkChannelRead={(channelId) => {
-            chat.setUnreadByChannel((prev) => ({ ...prev, [channelId]: 0 }));
-          }}
-          onOpenChannelSettings={(c) => {
-            setEditingChannel(c);
-            setEditChannelName(c.name);
-            setEditChannelAllowed(c.allowed_users || []);
-          }}
-          onClose={() => setContextMenu(null)}
-        />
-      )}
-
-      {audioContextMenu && (
-        <div
-          data-testid="audio-context-menu"
-          onClick={(e) => e.stopPropagation()}
-          style={{
-            left: Math.min(audioContextMenu.x, window.innerWidth - 230),
-            top: Math.min(audioContextMenu.y, window.innerHeight - 130),
-          }}
-          className="fixed z-50 w-56 rounded-xl border border-zinc-700 bg-[#2b2d31] p-3 shadow-2xl space-y-2.5 text-xs"
-        >
-          <div className="font-bold text-zinc-200 truncate">Звук: {audioContextMenu.label}</div>
-          <label className="flex items-center justify-between cursor-pointer">
-            <span className="text-zinc-300">Выключить звук</span>
-            <input
-              type="checkbox"
-              checked={Boolean(call.streamAudioPrefs[audioContextMenu.targetId]?.muted)}
-              onChange={(e) =>
-                call.setStreamAudioPrefs((prev) => ({
-                  ...prev,
-                  [audioContextMenu.targetId]: {
-                    volume: prev[audioContextMenu.targetId]?.volume ?? 1,
-                    muted: e.target.checked,
-                  },
-                }))
-              }
-              className="h-4 w-4 rounded border-zinc-700 bg-zinc-800 text-indigo-600"
-            />
-          </label>
-          <div>
-            <div className="flex justify-between text-[11px] text-zinc-400 mb-1">
-              <span>Громкость</span>
-              <span>{Math.round((call.streamAudioPrefs[audioContextMenu.targetId]?.volume ?? 1) * 100)}%</span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.05}
-              value={call.streamAudioPrefs[audioContextMenu.targetId]?.volume ?? 1}
-              onChange={(e) =>
-                call.setStreamAudioPrefs((prev) => ({
-                  ...prev,
-                  [audioContextMenu.targetId]: {
-                    muted: prev[audioContextMenu.targetId]?.muted ?? false,
-                    volume: Number(e.target.value),
-                  },
-                }))
-              }
-              className="w-full accent-indigo-500"
-            />
-          </div>
-        </div>
-      )}
-
-      <ServerMonitorModal
-        isOpen={showMonitor}
-        onClose={() => setShowMonitor(false)}
-        wsConnected={wsConnected}
-        pingMs={wsConn.pingMs}
-        packetLossPct={call.packetLossPct}
-        serverMetrics={wsConn.serverMetrics}
-        clientVersion={packageJson.version}
-        telemetryHistory={telemetryHistory}
-        formatDuration={formatDuration}
-      />
 
       {cipherEmojis && (
         <div
@@ -1652,27 +950,28 @@ export default function HyperCordPage() {
           onClick={() => setCipherEmojis(null)}
         >
           <div
-            className="w-full max-w-md rounded-2xl border border-zinc-700 bg-[#2b2d31] p-6 text-center shadow-2xl"
+            className="w-full max-w-md rounded-2xl border border-white/10 bg-[#242429] p-6 text-center shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="text-lg font-bold text-white">Отпечаток ключа шифрования (E2EE)</h3>
-            <p className="mt-1 text-xs text-zinc-400">
+            <h3 className="text-lg font-bold text-[#f3f3f6]">Отпечаток ключа шифрования (E2EE)</h3>
+            <p className="mt-1 text-xs text-[#a4a4b0]">
               Сравните этот набор эмодзи с собеседником. Если он совпадает, MITM-атака исключена:
             </p>
             <div
               data-testid="cipher-emoji-hash"
-              className="my-5 flex flex-wrap items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-[#1e1f22] p-4 text-3xl"
+              className="my-5 flex flex-wrap items-center justify-center gap-2 rounded-xl border border-white/10 bg-[#1a1a1f] p-4 text-3xl"
             >
               {cipherEmojis.map((em, idx) => (
                 <span key={idx}>{em}</span>
               ))}
             </div>
-            <div className="mb-4 text-[11px] font-mono text-emerald-400">
+            <div className="mb-4 text-[11px] font-mono text-[#78cdb3]">
               {auth.currentRoomKey ? safetyCode(auth.currentRoomKey.key) : ""}
             </div>
             <button
+              type="button"
               onClick={() => setCipherEmojis(null)}
-              className="rounded-lg bg-indigo-600 px-5 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+              className="rounded-lg bg-[#6986a8] px-5 py-2 text-xs font-semibold text-white hover:bg-[#7b97b8]"
             >
               Закрыть
             </button>
@@ -1680,162 +979,83 @@ export default function HyperCordPage() {
         </div>
       )}
 
-      <SoundpadModal
-        isOpen={showSoundpad}
-        token={session.token}
-        onPlay={(soundId, soundName) => {
-          sendWsEvent(wsRef.current, "fx.trigger", {
-            effect: "soundpad",
-            channel_id: activeChannelId,
-            sound_id: soundId,
-            sound_name: soundName,
-          });
-        }}
-        onClose={() => setShowSoundpad(false)}
-      />
-
-      <WhiteboardModal
-        isOpen={showBoard}
-        token={session.token}
-        wsConnected={wsConnected}
-        remoteEvent={wbRemoteEvent}
-        remoteCursors={wbRemoteCursors}
-        incomingStroke={incomingStroke}
-        clearSignal={boardClearSignal}
-        onUpsertElement={(el, boardId) => {
-          sendWsEvent(wsRef.current, "wb.upsert", {
-            id: el.id,
-            kind: el.kind,
-            board_id: boardId || "default",
-            data: el,
-          });
-        }}
-        onDeleteElement={(id, boardId) => {
-          sendWsEvent(wsRef.current, "wb.delete", { id, board_id: boardId || "default" });
-        }}
-        onClearBoard={(boardId) => {
-          sendWsEvent(wsRef.current, "wb.clear", { board_id: boardId || "default" });
-        }}
-        onCursorMove={(x, y, boardId) => {
-          sendWsEvent(wsRef.current, "wb.cursor", {
-            x,
-            y,
-            board_id: boardId || "default",
-            username: session.username,
-          });
-        }}
-        onSendImageToChat={async (file) => {
-          await chat.uploadEncryptedFile(file);
-        }}
-        onClose={() => setShowBoard(false)}
-      />
-
-      <KanbanBoardModal
-        isOpen={showKanban}
-        token={session.token}
-        members={chat.members}
-        syncNonce={kanbanSyncNonce}
-        focusTaskId={kanbanFocusTaskId}
-        initialDraft={kanbanInitialDraft}
-        onClearFocus={() => {
-          setKanbanFocusTaskId(null);
-          setKanbanInitialDraft(null);
-        }}
-        onClose={() => {
-          setShowKanban(false);
-          setKanbanFocusTaskId(null);
-          setKanbanInitialDraft(null);
-        }}
-      />
-
-      {showQuickSwitcher && (
-        <div
-          className="animate-backdrop-in fixed inset-0 z-50 flex items-start justify-center bg-black/75 pt-24 p-4"
-          onClick={() => setShowQuickSwitcher(false)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="animate-modal-in w-full max-w-md rounded-2xl border border-zinc-700 bg-[#2b2d31] p-4 shadow-2xl"
-          >
-            <div className="mb-2 flex items-center gap-2 rounded-lg border border-zinc-700 bg-[#1e1f22] px-3 py-2">
-              <Search className="h-4 w-4 text-zinc-400" />
-              <input
-                autoFocus
-                value={quickSwitcherQuery}
-                onChange={(e) => setQuickSwitcherQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    const q = quickSwitcherQuery.trim().toLowerCase();
-                    const first = chat.channels.find((c) => !q || c.name.toLowerCase().includes(q));
-                    if (first) {
-                      setActiveChannelId(first.channel_id);
-                      chat.loadChannelMessages(first.channel_id, 0).catch(() => {});
-                      setShowQuickSwitcher(false);
-                    }
-                  }
-                }}
-                placeholder="Быстрый переход к каналу (Ctrl+K)..."
-                className="flex-1 bg-transparent text-sm text-white outline-none"
-              />
-            </div>
-            <div className="max-h-64 space-y-1 overflow-y-auto">
-              {chat.channels
-                .filter(
-                  (c) => !quickSwitcherQuery.trim() || c.name.toLowerCase().includes(quickSwitcherQuery.trim().toLowerCase()),
-                )
-                .map((c) => (
-                  <button
-                    key={c.channel_id}
-                    onClick={() => {
-                      setActiveChannelId(c.channel_id);
-                      chat.setUnreadBelow(0);
-                      chat.setUnreadByChannel((prev) => ({ ...prev, [c.channel_id]: 0 }));
-                      chat.loadChannelMessages(c.channel_id, 0).catch(() => {});
-                      setShowQuickSwitcher(false);
-                    }}
-                    className={`flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm transition ${
-                      c.channel_id === activeChannelId ? "bg-indigo-600/30 text-white" : "text-zinc-300 hover:bg-zinc-700/60"
-                    }`}
-                  >
-                    <Hash className="h-4 w-4 text-zinc-400" />
-                    <span className="truncate">{c.name}</span>
-                  </button>
-                ))}
-            </div>
-          </div>
-        </div>
+      {soundpadEnabled && (
+        <SoundpadModal
+          isOpen={showSoundpad}
+          token={session.token}
+          onPlay={(soundId, soundName) => {
+            sendWsEvent(wsRef.current, "fx.trigger", {
+              effect: "soundpad",
+              channel_id: activeChannelId,
+              sound_id: soundId,
+              sound_name: soundName,
+            });
+          }}
+          onClose={() => setShowSoundpad(false)}
+        />
       )}
 
-      {lightboxUrl && (
-        <div
-          className="animate-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/90 p-4"
-          onClick={() => setLightboxUrl(null)}
-        >
-          <div
-            className="animate-modal-in relative flex max-h-[92vh] max-w-[92vw] flex-col items-center"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="mb-2 flex w-full items-center justify-end gap-2">
-              <a
-                href={lightboxUrl}
-                download="hypercord-image.png"
-                className="flex items-center gap-1.5 rounded-lg bg-zinc-800/90 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-600"
-              >
-                <Download className="h-4 w-4" />
-                Скачать
-              </a>
-              <button
-                onClick={() => setLightboxUrl(null)}
-                className="rounded-lg bg-zinc-800/90 p-1.5 text-zinc-300 hover:bg-zinc-700 hover:text-white"
-                title="Закрыть (Esc)"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <img src={lightboxUrl} alt="Preview" className="max-h-[85vh] max-w-[90vw] rounded-lg object-contain shadow-2xl" />
-          </div>
-        </div>
+      {whiteboardEnabled && (
+        <WhiteboardModal
+          isOpen={showBoard}
+          token={session.token}
+          wsConnected={wsConnected}
+          remoteEvent={wbRemoteEvent}
+          remoteCursors={wbRemoteCursors}
+          incomingStroke={incomingStroke}
+          clearSignal={boardClearSignal}
+          onUpsertElement={(el, boardId) => {
+            sendWsEvent(wsRef.current, "wb.upsert", {
+              id: el.id,
+              kind: el.kind,
+              board_id: boardId || "default",
+              data: el,
+            });
+          }}
+          onDeleteElement={(id, boardId) => {
+            sendWsEvent(wsRef.current, "wb.delete", { id, board_id: boardId || "default" });
+          }}
+          onClearBoard={(boardId) => {
+            sendWsEvent(wsRef.current, "wb.clear", { board_id: boardId || "default" });
+          }}
+          onCursorMove={(x, y, boardId) => {
+            sendWsEvent(wsRef.current, "wb.cursor", {
+              x,
+              y,
+              board_id: boardId || "default",
+              username: session.username,
+            });
+          }}
+          onSendImageToChat={async (file) => {
+            await chat.uploadEncryptedFile(file);
+          }}
+          onClose={() => setShowBoard(false)}
+        />
       )}
-    </div>
+
+      {kanbanEnabled && (
+        <KanbanBoardModal
+          isOpen={showKanban}
+          token={session.token}
+          selfUserId={session.userId}
+          selfRole={session.role}
+          currentRoomKey={auth.currentRoomKey}
+          roomKeysByEpoch={session.bundle.room_keys}
+          members={chat.members}
+          syncNonce={kanbanSyncNonce}
+          focusTaskId={kanbanFocusTaskId}
+          initialDraft={kanbanInitialDraft}
+          onClearFocus={() => {
+            setKanbanFocusTaskId(null);
+            setKanbanInitialDraft(null);
+          }}
+          onClose={() => {
+            setShowKanban(false);
+            setKanbanFocusTaskId(null);
+            setKanbanInitialDraft(null);
+          }}
+        />
+      )}
+    </>
   );
 }

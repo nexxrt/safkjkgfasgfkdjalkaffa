@@ -74,10 +74,14 @@ class MainActivity : AppCompatActivity() {
 
     private val runtimePermsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { _ ->
+    ) { grantResults ->
         pendingWebPermission?.let { req ->
-            req.grant(req.resources)
             pendingWebPermission = null
+            if (grantResults.isNotEmpty() && grantResults.values.all { it }) {
+                req.grant(req.resources)
+            } else {
+                req.deny()
+            }
         }
     }
 
@@ -130,7 +134,7 @@ class MainActivity : AppCompatActivity() {
                     // Cross-origin iframes can see JavascriptInterface methods but cannot
                     // read this top-level property due to the same-origin policy.
                     view.evaluateJavascript(
-                        "Object.defineProperty(window, '__hcNativeDownloadToken', { value: '$token', configurable: false, writable: false });",
+                        "Object.defineProperty(window, '__hcNativeDownloadToken', { value: '$token', configurable: true, writable: false });",
                         null,
                     )
                     deliverPendingSharedText(view)
@@ -155,6 +159,10 @@ class MainActivity : AppCompatActivity() {
         webView.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
                 runOnUiThread {
+                    if (!AndroidUrlPolicy.isTrustedAppPage(request.origin?.toString(), configuredServerUrl)) {
+                        request.deny()
+                        return@runOnUiThread
+                    }
                     val needed = mutableListOf<String>()
                     if (request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE) &&
                         ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
@@ -251,12 +259,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun deliverPendingSharedText(view: WebView) {
         val text = pendingSharedText ?: return
-        pendingSharedText = null
         val quoted = JSONObject.quote(text)
         view.evaluateJavascript(
-            "window.__hcNativeShareText && window.__hcNativeShareText($quoted);",
-            null,
-        )
+            "(function(){ if (typeof window.__hcNativeShareText === 'function') { window.__hcNativeShareText($quoted); return true; } return false; })();",
+        ) { result ->
+            if (result == "true" && pendingSharedText == text) {
+                pendingSharedText = null
+            }
+        }
     }
 
     private fun refreshInstallationId() {
@@ -357,17 +367,20 @@ class MainActivity : AppCompatActivity() {
     inner class AndroidBridge {
         @JavascriptInterface
         fun showNotification(title: String, body: String, kind: String?) {
+            if (!isTrustedAppPage) return
             NotificationHelper.showPush(this@MainActivity, title, body, kind ?: "message")
         }
 
         @JavascriptInterface
         fun getFcmToken(): String? {
+            if (!isTrustedAppPage) return null
             return getSharedPreferences(HyperCordFirebaseService.PREFS, Context.MODE_PRIVATE)
                 .getString(HyperCordFirebaseService.KEY_FCM_TOKEN, null)
         }
 
         @JavascriptInterface
         fun getInstallationId(): String? {
+            if (!isTrustedAppPage) return null
             return getSharedPreferences(HyperCordFirebaseService.PREFS, Context.MODE_PRIVATE)
                 .getString(HyperCordFirebaseService.KEY_INSTALLATION_ID, null)
         }
@@ -423,6 +436,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun setCallNotifyMode(mode: String) {
+            if (!isTrustedAppPage) return
             getSharedPreferences(HyperCordFirebaseService.PREFS, Context.MODE_PRIVATE)
                 .edit()
                 .putString(HyperCordFirebaseService.KEY_CALL_NOTIFY_MODE, mode)
@@ -431,11 +445,13 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun setCallActive(active: Boolean) {
+            if (!isTrustedAppPage) return
             inCallActive = active
         }
 
         @JavascriptInterface
         fun enterPip() {
+            if (!isTrustedAppPage) return
             runOnUiThread { enterPipInternal() }
         }
 

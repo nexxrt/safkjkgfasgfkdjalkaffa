@@ -15,11 +15,14 @@ type KanbanChecklistItem struct {
 }
 
 // KanbanAttachmentRef references a client-encrypted E2EE file blob attached to a Kanban card.
+// File decryption keys must be sealed client-side under the room key (SealedFileKey + KeyEpoch);
+// raw plaintext FileKey is never persisted by the server.
 type KanbanAttachmentRef struct {
 	BlobID                string `json:"blob_id"`
 	FileName              string `json:"file_name"`
 	FileSize              int64  `json:"file_size"`
-	FileKey               string `json:"file_key,omitempty"`
+	SealedFileKey         string `json:"sealed_file_key,omitempty"`
+	KeyEpoch              int    `json:"key_epoch,omitempty"`
 	FileID                string `json:"file_id,omitempty"`
 	FileChunkSize         int    `json:"file_chunk_size,omitempty"`
 	FileChunkCount        int    `json:"file_chunk_count,omitempty"`
@@ -212,6 +215,16 @@ type PollVote struct {
 func (s *Store) TogglePollVoteForUser(messageID string, optionIdx int, userID, role string, multi bool, now int64) (bool, error) {
 	var active bool
 	err := s.withMessageChannelAccess(messageID, userID, role, func(tx *sql.Tx) error {
+		var deleted int
+		if err := tx.QueryRow(`SELECT deleted FROM messages WHERE message_id = ?`, messageID).Scan(&deleted); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if deleted != 0 {
+			return ErrNotFound
+		}
 		var exists int
 		err := tx.QueryRow(`SELECT 1 FROM poll_votes WHERE message_id = ? AND option_idx = ? AND user_id = ?`, messageID, optionIdx, userID).Scan(&exists)
 		if err == nil {

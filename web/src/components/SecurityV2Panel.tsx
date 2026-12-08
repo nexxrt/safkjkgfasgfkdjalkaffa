@@ -30,13 +30,16 @@ interface AuditEntry {
 export function SecurityV2Panel({
   token,
   role,
+  onSavePqcSeed,
 }: {
   token?: string;
   role: string;
+  onSavePqcSeed?: (seed64: Uint8Array) => Promise<void>;
 }) {
   // TOTP recovery codes
   const [recoveryCount, setRecoveryCount] = useState<{ remaining: number; total: number } | null>(null);
   const [generatedCodes, setGeneratedCodes] = useState<string[] | null>(null);
+  const [recoveryErr, setRecoveryErr] = useState<string | null>(null);
   const [copiedCodes, setCopiedCodes] = useState(false);
 
   // Passkeys (WebAuthn)
@@ -77,16 +80,23 @@ export function SecurityV2Panel({
   const handleGenerateRecoveryCodes = async () => {
     if (!token || busy) return;
     setBusy(true);
+    setRecoveryErr(null);
     try {
       const res = await fetch("/api/users/me/totp/recovery-codes", {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
       });
-      const data = await res.json();
-      if (res.ok && Array.isArray(data.codes)) {
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setRecoveryErr(data?.error || `HTTP ${res.status}`);
+        return;
+      }
+      if (Array.isArray(data?.codes)) {
         setGeneratedCodes(data.codes);
         setRecoveryCount({ remaining: data.remaining ?? data.codes.length, total: data.total ?? data.codes.length });
       }
+    } catch (e: unknown) {
+      setRecoveryErr(e instanceof Error ? e.message : "Не удалось сгенерировать коды");
     } finally {
       setBusy(false);
     }
@@ -98,6 +108,9 @@ export function SecurityV2Panel({
     setPqcStatus(null);
     try {
       const pair = generateMLKEM1024Keypair();
+      if (onSavePqcSeed) {
+        await onSavePqcSeed(pair.seed64);
+      }
       const pubB64 = b64uEncode(pair.publicKey);
       const res = await fetch("/api/users/me/pqc-key", {
         method: "PUT",
@@ -108,7 +121,7 @@ export function SecurityV2Panel({
         const d = await res.json().catch(() => null);
         throw new Error(d?.error || `HTTP ${res.status}`);
       }
-      setPqcStatus("Гибридный постквантовый ключ FIPS 203 ML-KEM-1024 (1568 Б) зарегистрирован.");
+      setPqcStatus("Гибридный постквантовый ключ FIPS 203 ML-KEM-1024 (1568 Б) зарегистрирован и сохранён в зашифрованном хранилище.");
     } catch (e: unknown) {
       setPqcStatus(`Ошибка: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
@@ -132,6 +145,13 @@ export function SecurityV2Panel({
       const opts = await beginRes.json();
       if (!beginRes.ok) throw new Error(opts?.error || `HTTP ${beginRes.status}`);
 
+      const excludeCredentials = Array.isArray(opts.excludeCredentials)
+        ? (opts.excludeCredentials as Array<{ id: string }>).map((c) => ({
+            type: "public-key" as const,
+            id: b64uDecode(c.id) as unknown as BufferSource,
+          }))
+        : undefined;
+
       const cred = (await navigator.credentials.create({
         publicKey: {
           challenge: b64uDecode(opts.challenge) as unknown as BufferSource,
@@ -142,7 +162,8 @@ export function SecurityV2Panel({
             displayName: opts.user.displayName || opts.user.name,
           },
           pubKeyCredParams: opts.pubKeyCredParams,
-          authenticatorSelection: { userVerification: "preferred" },
+          excludeCredentials,
+          authenticatorSelection: { userVerification: "required" },
           timeout: opts.timeout || 120000,
         },
       })) as PublicKeyCredential | null;
@@ -152,6 +173,7 @@ export function SecurityV2Panel({
       const spki = att.getPublicKey?.();
       if (!spki) throw new Error("Браузер не вернул публичный ключ SPKI");
       const alg = att.getPublicKeyAlgorithm?.() ?? -7;
+      const authData = att.getAuthenticatorData?.();
 
       const finishRes = await fetch("/api/auth/passkeys/register/finish", {
         method: "POST",
@@ -163,6 +185,7 @@ export function SecurityV2Panel({
           pubkey_spki: b64uEncode(new Uint8Array(spki)),
           alg,
           client_data_json: b64uEncode(new Uint8Array(att.clientDataJSON)),
+          ...(authData ? { authenticator_data: b64uEncode(new Uint8Array(authData)) } : {}),
         }),
       });
       const finData = await finishRes.json().catch(() => null);
@@ -179,16 +202,24 @@ export function SecurityV2Panel({
 
   const handleDeletePasskey = async (credId: string) => {
     if (!token) return;
-    await fetch(`/api/auth/passkeys/${encodeURIComponent(credId)}`, {
+    const res = await fetch(`/api/auth/passkeys/${encodeURIComponent(credId)}`, {
       method: "DELETE",
       headers: { Authorization: `Bearer ${token}` },
     });
+    if (!res.ok) {
+      const d = await res.json().catch(() => null);
+      setPasskeyMsg(`Ошибка удаления Passkey: ${d?.error || `HTTP ${res.status}`}`);
+      return;
+    }
+    setPasskeyMsg(null);
     await loadStatus();
   };
 
   const handleLoadAuditLogs = async () => {
     if (!token) return;
-    setShowAudit((v) => !v);
+    const nextOpen = !showAudit;
+    setShowAudit(nextOpen);
+    if (!nextOpen) return;
     const res = await fetch("/api/admin/audit-logs?limit=50", {
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -225,6 +256,8 @@ export function SecurityV2Panel({
           </button>
         </div>
 
+        {recoveryErr && <div className="text-xs text-rose-400">{recoveryErr}</div>}
+
         {generatedCodes && (
           <div className="rounded-xl border border-amber-500/40 bg-amber-950/20 p-3 space-y-2">
             <div className="flex items-center justify-between text-xs text-amber-300">
@@ -244,7 +277,7 @@ export function SecurityV2Panel({
             </div>
             <div className="grid grid-cols-2 gap-1.5 font-mono text-xs text-amber-200">
               {generatedCodes.map((c) => (
-                <code key={c} className="rounded bg-[#1e1f22] px-2 py-1 text-center select-all">
+                <code key={c} className="rounded bg-[#1a1a1f] px-2 py-1 text-center select-all">
                   {c}
                 </code>
               ))}
@@ -254,9 +287,9 @@ export function SecurityV2Panel({
       </div>
 
       {/* 2. WebAuthn / Passkeys */}
-      <div className="space-y-2 border-t border-zinc-800 pt-4">
+      <div className="space-y-2 border-t border-white/10 pt-4">
         <div className="flex items-center gap-1.5 text-xs font-bold uppercase text-zinc-400">
-          <Fingerprint className="h-3.5 w-3.5 text-indigo-400" />
+          <Fingerprint className="h-3.5 w-3.5 text-[#89acd7]" />
           Passkeys / WebAuthn (Windows Hello / Биометрия)
         </div>
         <div className="flex gap-2">
@@ -265,24 +298,24 @@ export function SecurityV2Panel({
             value={passkeyName}
             onChange={(e) => setPasskeyName(e.target.value)}
             placeholder="Название ключа (напр. Ноутбук Windows Hello)"
-            className="flex-1 rounded-lg border border-zinc-700 bg-[#1e1f22] px-3 py-1.5 text-xs text-white placeholder-zinc-500"
+            className="flex-1 rounded-lg border border-white/10 bg-[#1a1a1f] px-3 py-1.5 text-xs text-white placeholder-zinc-500"
           />
           <button
             type="button"
             disabled={busy}
             onClick={() => void handleRegisterPasskey()}
-            className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+            className="rounded-lg bg-[#6986a8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#7b97b8] disabled:opacity-50"
           >
             Добавить Passkey
           </button>
         </div>
-        {passkeyMsg && <div className="text-xs text-indigo-300">{passkeyMsg}</div>}
+        {passkeyMsg && <div className="text-xs text-[#a4c3e8]">{passkeyMsg}</div>}
         {passkeys.length > 0 && (
           <div className="space-y-1.5">
             {passkeys.map((pk) => (
               <div
                 key={pk.cred_id}
-                className="flex items-center justify-between rounded-lg border border-zinc-700/70 bg-[#1e1f22] px-3 py-2 text-xs"
+                className="flex items-center justify-between rounded-lg border border-white/10 bg-[#1a1a1f] px-3 py-2 text-xs"
               >
                 <div>
                   <div className="font-semibold text-white">{pk.name}</div>
@@ -340,7 +373,7 @@ export function SecurityV2Panel({
             Журнал аудита безопасности и ротаций ключей ({showAudit ? "скрыть" : "показать"})
           </button>
           {showAudit && (
-            <div className="max-h-56 overflow-y-auto rounded-lg border border-zinc-700/80 bg-[#1e1f22] p-2.5 font-mono text-[11px] space-y-1">
+            <div className="max-h-56 overflow-y-auto rounded-lg border border-white/10 bg-[#1a1a1f] p-2.5 font-mono text-[11px] space-y-1">
               {auditLogs.length === 0 ? (
                 <div className="text-zinc-500">Записей аудита пока нет.</div>
               ) : (

@@ -504,9 +504,15 @@ export function SharedMediaPlayer({
               <iframe
                 ref={iframeRef}
                 key={ytId}
-                src={`https://www.youtube.com/embed/${ytId}?enablejsapi=1&autoplay=1`}
+                src={`https://www.youtube.com/embed/${ytId}?enablejsapi=1&autoplay=1&playsinline=1&rel=0${
+                  typeof window !== "undefined" && window.location.origin.startsWith("http")
+                    ? `&origin=${encodeURIComponent(window.location.origin)}`
+                    : ""
+                }`}
                 title={media.title}
-                allow="autoplay; encrypted-media"
+                referrerPolicy="strict-origin-when-cross-origin"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                allowFullScreen
                 onLoad={() => {
                   const frame = iframeRef.current;
                   if (!frame) return;

@@ -166,6 +166,7 @@ export function SettingsModal({
   onGrantMcpKeyRoomKeys,
   onMembersChanged,
   onReissueRoomKey,
+  onSavePqcSeed,
   onLogout,
   onSaveProfile,
   onSettingsChange,
@@ -186,6 +187,7 @@ export function SettingsModal({
   onGrantMcpKeyRoomKeys?: (keyId: string, e2eePubkeyB64: string) => Promise<number>;
   onMembersChanged?: () => Promise<void> | void;
   onReissueRoomKey: () => Promise<void>;
+  onSavePqcSeed?: (seed64: Uint8Array) => Promise<void>;
   onLogout: () => void;
   onSaveProfile: (statusText: string, statusColor: string, displayName: string, bio: string, avatarColor: string, avatarUrl: string) => Promise<void>;
   onSettingsChange: (settings: ClientSettings) => void;
@@ -1458,7 +1460,7 @@ export function SettingsModal({
                   <div className="text-sm font-semibold text-white">Эпоха #{currentEpoch || 1}</div>
                 </div>
 
-                <SecurityV2Panel token={token} role={role} />
+                <SecurityV2Panel token={token} role={role} onSavePqcSeed={onSavePqcSeed} />
 
                 <div className="border-t border-zinc-800 pt-4">
                   <div className="mb-3 flex items-center justify-between">

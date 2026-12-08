@@ -47,6 +47,10 @@ const (
 )
 
 func (s *Server) handleUploadSharedMedia(w http.ResponseWriter, r *http.Request) {
+	if _, perms, ok := s.currentUserPermissions(r); !ok || !perms.CanUseSharedMedia {
+		writeErr(w, http.StatusForbidden, "permission denied: can_use_shared_media")
+		return
+	}
 	channelIDs := r.URL.Query()["channel_id"]
 	if len(channelIDs) != 1 {
 		writeErr(w, http.StatusBadRequest, "channel_id is required")

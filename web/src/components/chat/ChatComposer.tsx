@@ -35,6 +35,7 @@ export interface ChatComposerProps {
   editingMsg: ChatMessage | null;
   uploadingFile: boolean;
   uploadProgress?: FileTransferProgress | null;
+  onDismissUploadProgress?: () => void;
   silentSend: boolean;
   onToggleSilentSend: () => void;
   onCancelReplyEdit: () => void;
@@ -61,6 +62,7 @@ export const ChatComposer = memo(
       editingMsg,
       uploadingFile,
       uploadProgress,
+      onDismissUploadProgress,
       silentSend,
       onToggleSilentSend,
       onCancelReplyEdit,
@@ -168,9 +170,9 @@ export const ChatComposer = memo(
       } catch {}
     }, [activeChannelId]);
 
-    // Persist channel draft
+    // Persist channel draft (never overwrite channel draft while editing an existing message)
     useEffect(() => {
-      if (!activeChannelId || !sessionUserId) return;
+      if (!activeChannelId || !sessionUserId || editingMsg) return;
       try {
         if (input) {
           localStorage.setItem(`hc_draft_${activeChannelId}`, input);
@@ -178,7 +180,7 @@ export const ChatComposer = memo(
           localStorage.removeItem(`hc_draft_${activeChannelId}`);
         }
       } catch {}
-    }, [input, activeChannelId, sessionUserId]);
+    }, [input, activeChannelId, sessionUserId, editingMsg]);
 
     // Global clipboard image paste
     useEffect(() => {
@@ -238,9 +240,15 @@ export const ChatComposer = memo(
       input.startsWith("/") && !input.includes(" ")
         ? SLASH_COMMANDS.filter((c) => c.cmd.startsWith(input.toLowerCase()))
         : [];
-    const mentionMatch = input.match(/@([a-zA-Z0-9_-]*)$/);
+    const mentionMatch = input.match(/(?:^|\s)@([a-zA-Z0-9_-]*)$/);
+    const mentionQuery = mentionMatch ? mentionMatch[1].toLowerCase() : "";
     const mentionSuggestions = mentionMatch
-      ? members.filter((m) => m.username.toLowerCase().startsWith(mentionMatch[1].toLowerCase()))
+      ? [
+          ...("all".startsWith(mentionQuery)
+            ? [{ user_id: "__all__", username: "all", display_name: "Упомянуть всех в канале" }]
+            : []),
+          ...members.filter((m) => m.username.toLowerCase().startsWith(mentionQuery)),
+        ]
       : [];
 
     const historyArr = Array.isArray(sentHistoryRef.current) ? sentHistoryRef.current : [];
@@ -318,7 +326,22 @@ export const ChatComposer = memo(
             className="border-t border-zinc-800 bg-[#2b2d31] px-4 py-1.5 text-xs text-indigo-300"
           >
             {uploadProgress ? (
-              <FileTransferBar transfer={uploadProgress} />
+              <div className="flex items-center gap-2">
+                <div className="min-w-0 flex-1">
+                  <FileTransferBar transfer={uploadProgress} />
+                </div>
+                {uploadProgress.phase === "error" && onDismissUploadProgress && (
+                  <button
+                    type="button"
+                    data-testid="dismiss-upload-error-btn"
+                    onClick={onDismissUploadProgress}
+                    className="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-white"
+                    title="Скрыть ошибку"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
             ) : (
               <div className="flex items-center gap-2">
                 <span className="h-3 w-3 animate-spin rounded-full border-2 border-indigo-400 border-t-transparent" />
@@ -443,6 +466,7 @@ export const ChatComposer = memo(
             </button>
             <textarea
               ref={textareaRef}
+              data-testid="message-input"
               rows={1}
               value={input}
               onChange={(e) => {
