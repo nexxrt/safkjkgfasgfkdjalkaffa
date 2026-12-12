@@ -21,7 +21,7 @@ RUN test -n "$TARGETOS" && test -n "$TARGETARCH" && \
     CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -ldflags="-s -w" -o /out/hypercord-kanban-bot ./cmd/kanban-bot
 
 # Stage 3: Minimal runtime image
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 ARG HYPERCORD_VERSION=dev
 ARG HYPERCORD_REVISION=unknown
 LABEL org.opencontainers.image.title="HyperCord" \
