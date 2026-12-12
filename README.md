@@ -11,6 +11,7 @@ HyperCord is a private, self-hosted, invite-only **end-to-end encrypted (E2EE)**
 - [Production Deployment](#production-deployment)
 - [Testing](#testing)
 - [Documentation](#documentation)
+- [Copyright and licensing](#copyright-and-licensing)
 
 ---
 
@@ -172,3 +173,7 @@ python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
 | [`deploy/README.md`](deploy/README.md) | Production Docker Compose, Caddy PQC TLS, coturn, SSH monitoring, and rollback deployment. |
 | [`SECURITY.md`](SECURITY.md) | Vulnerability reporting and security boundaries. |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release history and engineering notes. |
+
+## Copyright and licensing
+
+[Copyright notice](LICENSE): all rights reserved by the respective rights holders in protected first-party material, subject to applicable law, valid existing grants and GitHub's Terms of Service. Public source availability is not a general permission to redistribute or commercially exploit the software. Separately applicable licences and third-party notices, including the existing Linux crate licence declaration, are not changed by this notice.

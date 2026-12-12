@@ -1,5 +1,7 @@
 # Changelog
 
+Legal maintenance: [Copyright notice](changelogs/2026-12-12-copyright-notice.md) (no product release or licence change).
+
 Architecture maintenance: [Stage 0 boundary specification and import guard](changelogs/2026-12-07-architecture-boundaries-stage0.md) (no product release).
 
 ## [2.4.0](https://github.com/nexxrt/safkjkgfasgfkdjalkaffa/compare/v2.3.0...v2.4.0) (2026-12-08)

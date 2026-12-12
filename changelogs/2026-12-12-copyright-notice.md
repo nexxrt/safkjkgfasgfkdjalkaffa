@@ -1,0 +1,3 @@
+# Copyright notice
+
+Clarify that public availability of protected first-party source is not a general grant of redistribution or commercial-use rights. Retain all existing valid licences and statutory and GitHub permissions, including the existing MIT manifest declaration in `linux/Cargo.toml`. No public HCL licence is adopted, no founder agreement is executed, no third-party material is relicensed, and no product release or runtime behavior changes. Review against upstream main `39b98dfa84aff12210e63f7baf8805879f750fb4`; no root LICENSE was present at that revision. Review and normal repository merge rules remain applicable.
