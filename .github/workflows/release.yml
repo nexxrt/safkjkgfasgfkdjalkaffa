@@ -435,7 +435,7 @@ jobs:
           git push --force origin refs/tags/android-latest refs/tags/windows-latest refs/tags/linux-latest
 
       - name: Update Android latest release alias
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
           tag_name: android-latest
@@ -450,7 +450,7 @@ jobs:
             release/HyperCord-android.apk.sha256
 
       - name: Update Windows latest release alias
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
           tag_name: windows-latest
@@ -465,7 +465,7 @@ jobs:
             release/HyperCord-win-x64.exe.sha256
 
       - name: Update Linux latest release alias
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
           tag_name: linux-latest
@@ -480,7 +480,7 @@ jobs:
             release/HyperCord-linux-x86_64.tar.gz.sha256
 
       - name: Publish immutable versioned release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
           tag_name: ${{ needs.validate-tag.outputs.release_tag }}
